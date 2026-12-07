@@ -790,6 +790,9 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
   绑定随会话删除，该话题下一条消息新建会话；绑定该会话的自动化暂停。有 worktree 时另走
   worktree 的 409 确认。
 - `GET /api/groups/:jid/agents` 的 spawn 行带 `spawned_from_jid`（发起它的会话地址）。
+- `GET /api/groups/:jid/agents` 可带 `limit`（夹到 1–200）和 `offset`（默认 0），在上述
+  顺序（会话在前、spawn 行在后）上取一段，响应另带 `total`、`limit`、`offset`、`hasMore`；
+  不带 `limit` 时返回完整列表、不带这些字段。只带 `offset` 或值不是非负整数时返回 400。
 
 约束：
 
