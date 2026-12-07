@@ -39,6 +39,7 @@ import {
 } from '../group-acl.js';
 import { MAX_GROUP_NAME_LEN } from '../group-constants.js';
 import { sessionActivityAt, sortSessionsForList } from '../session-order.js';
+import { parseSessionPageLimit } from '../session-list-pagination.js';
 import {
   dirtyWorktreesConflict,
   findDirtySessionWorktrees,
@@ -415,12 +416,25 @@ interface GroupSessionSummaryItem {
   latest_message: { content: string; timestamp: string } | null;
 }
 
+/**
+ * Paging state of one workspace's bundled session list, in the shape of the
+ * `GET /api/groups/:jid/agents?limit&offset` response: the bundle is its
+ * first page, so the next page is `offset = sessions.length`.
+ */
+interface GroupSessionPageItem {
+  total: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+}
+
 function buildGroupsPayload(
   user: AuthUser,
-  options?: { includeSessions?: boolean },
+  options?: { includeSessions?: boolean; sessionsLimit?: number | null },
 ): {
   groups: Record<string, GroupPayloadItem>;
   sessionsByGroup?: Record<string, GroupSessionSummaryItem[]>;
+  sessionsPageByGroup?: Record<string, GroupSessionPageItem>;
 } {
   const groups = getAllRegisteredGroups();
   const chats = new Map(getAllChats().map((chat) => [chat.jid, chat]));
@@ -519,6 +533,11 @@ function buildGroupsPayload(
     : null;
   const sessionsByGroup: Record<string, GroupSessionSummaryItem[]> | undefined =
     options?.includeSessions ? {} : undefined;
+  const sessionsLimit = options?.includeSessions
+    ? (options.sessionsLimit ?? null)
+    : null;
+  const sessionsPageByGroup: Record<string, GroupSessionPageItem> | undefined =
+    sessionsLimit !== null ? {} : undefined;
 
   for (const [jid, group] of visibleEntries) {
     const isHome = !!group.is_home;
@@ -567,7 +586,19 @@ function buildGroupsPayload(
           pinned_at: sessionPins[session.id] ?? null,
         })),
       );
-      sessionsByGroup[jid] = ordered.map((session) => {
+      // Pinned sessions sort first, so a cut head holds them before any
+      // unpinned row; the rest is fetched from /agents by offset.
+      const page =
+        sessionsLimit !== null ? ordered.slice(0, sessionsLimit) : ordered;
+      if (sessionsPageByGroup && sessionsLimit !== null) {
+        sessionsPageByGroup[jid] = {
+          total: ordered.length,
+          offset: 0,
+          limit: sessionsLimit,
+          hasMore: page.length < ordered.length,
+        };
+      }
+      sessionsByGroup[jid] = page.map((session) => {
         const preview = previewByJid.get(`${jid}#agent:${session.id}`);
         return {
           id: session.id,
@@ -589,7 +620,7 @@ function buildGroupsPayload(
     }
   }
 
-  return { groups: result, sessionsByGroup };
+  return { groups: result, sessionsByGroup, sessionsPageByGroup };
 }
 
 import { removeFlowArtifacts } from '../file-manager.js';
@@ -881,12 +912,19 @@ groupRoutes.get('/', authMiddleware, (c) => {
   const includeSessionsParam = c.req.query('include_sessions');
   const includeSessions =
     includeSessionsParam === '1' || includeSessionsParam === 'true';
-  const { groups, sessionsByGroup } = buildGroupsPayload(user, {
-    includeSessions,
-  });
+  const { groups, sessionsByGroup, sessionsPageByGroup } = buildGroupsPayload(
+    user,
+    {
+      includeSessions,
+      sessionsLimit: parseSessionPageLimit(c.req.query('sessions_limit')),
+    },
+  );
   return respondJsonWithWeakEtag(c, {
     groups,
     ...(sessionsByGroup ? { sessions_by_group: sessionsByGroup } : {}),
+    ...(sessionsPageByGroup
+      ? { sessions_page_by_group: sessionsPageByGroup }
+      : {}),
     admin_host_only_mode: user.role === 'admin' && isAdminHostOnlyEffective(),
     // Where a new Host workspace without a custom directory is created;
     // null also when no root is usable (it goes to data/groups/<folder>).

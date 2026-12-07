@@ -191,6 +191,98 @@ describe('backend performance optimizations', () => {
     expect(bundledSessions[1]?.pinned_at).toBeNull();
   });
 
+  test('GET /api/groups?include_sessions=1&sessions_limit=N bundles the first page per workspace', async () => {
+    const wsJid = 'web:perf-paged-ws';
+    dbMod.setRegisteredGroup(wsJid, {
+      name: 'Perf Paged WS',
+      folder: 'perf-paged-ws',
+      trigger: '@HappyClaw',
+      added_at: '2026-12-06T00:00:00.000Z',
+      created_by: 'u-perf-admin',
+      is_home: false,
+    });
+    const ids = [1, 2, 3, 4, 5].map(
+      (n) => `3333333${n}-3333-4333-8333-33333333333${n}`,
+    );
+    ids.forEach((id, index) => {
+      const ts = `2026-12-06T00:0${index}:00.000Z`;
+      dbMod.createAgent({
+        id,
+        group_folder: 'perf-paged-ws',
+        chat_jid: wsJid,
+        name: `Paged ${index + 1}`,
+        prompt: '',
+        status: 'idle',
+        kind: 'conversation',
+        created_by: 'u-perf-admin',
+        created_at: ts,
+        last_active_at: ts,
+      });
+    });
+    // The two oldest sessions are pinned: they lead the list.
+    dbMod.pinSession('u-perf-admin', ids[0]);
+    dbMod.pinSession('u-perf-admin', ids[1]);
+
+    type Body = {
+      sessions_by_group?: Record<
+        string,
+        Array<{ id: string; pinned_at: string | null }>
+      >;
+      sessions_page_by_group?: Record<
+        string,
+        { total: number; offset: number; limit: number; hasMore: boolean }
+      >;
+    };
+    const get = async (query: string) => {
+      const res = await groupsRoutesMod.default.request(`/${query}`);
+      expect(res.status).toBe(200);
+      return (await res.json()) as Body;
+    };
+
+    const full = await get('?include_sessions=1');
+    expect(full.sessions_page_by_group).toBeUndefined();
+    const fullIds = (full.sessions_by_group?.[wsJid] ?? []).map((s) => s.id);
+    expect(fullIds).toHaveLength(5);
+    expect(new Set(fullIds.slice(0, 2))).toEqual(new Set([ids[0], ids[1]]));
+
+    const paged = await get('?include_sessions=1&sessions_limit=3');
+    const pagedSessions = paged.sessions_by_group?.[wsJid] ?? [];
+    expect(pagedSessions.map((s) => s.id)).toEqual(fullIds.slice(0, 3));
+    expect(pagedSessions.filter((s) => s.pinned_at).length).toBe(2);
+    expect(paged.sessions_page_by_group?.[wsJid]).toEqual({
+      total: 5,
+      offset: 0,
+      limit: 3,
+      hasMore: true,
+    });
+
+    const clamped = await get('?include_sessions=1&sessions_limit=999');
+    expect(clamped.sessions_by_group?.[wsJid]).toHaveLength(5);
+    expect(clamped.sessions_page_by_group?.[wsJid]).toEqual({
+      total: 5,
+      offset: 0,
+      limit: 200,
+      hasMore: false,
+    });
+
+    const exact = await get('?include_sessions=1&sessions_limit=5');
+    expect(exact.sessions_page_by_group?.[wsJid]?.hasMore).toBe(false);
+
+    const minimum = await get('?include_sessions=1&sessions_limit=0');
+    expect(minimum.sessions_by_group?.[wsJid]?.map((s) => s.id)).toEqual(
+      fullIds.slice(0, 1),
+    );
+    expect(minimum.sessions_page_by_group?.[wsJid]?.limit).toBe(1);
+
+    const fallback = await get('?include_sessions=1&sessions_limit=abc');
+    expect(fallback.sessions_page_by_group?.[wsJid]?.limit).toBe(50);
+
+    // Without include_sessions the limit is ignored.
+    const groupsOnly = await get('?sessions_limit=3');
+    expect(groupsOnly.sessions_by_group).toBeUndefined();
+    expect(groupsOnly.sessions_page_by_group).toBeUndefined();
+  });
+
   test('attachment thumbnails deduplicate concurrent renders and serve memory cache cleanly', async () => {
     const rawPng = await sharp({
       create: {

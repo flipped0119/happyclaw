@@ -45,6 +45,10 @@ import {
   unpinSession,
 } from '../db.js';
 import { sortSessionsForList } from '../session-order.js';
+import {
+  parseClampedInt,
+  parseSessionPageLimit,
+} from '../session-list-pagination.js';
 import { SessionCreateModelChoiceSchema } from '../schemas.js';
 import {
   checkSessionModelChoice,
@@ -263,24 +267,9 @@ function automationFields(
   };
 }
 
-const DEFAULT_SESSIONS_PAGE_LIMIT = 50;
-const MAX_SESSIONS_PAGE_LIMIT = 200;
-
 interface SessionListPagination {
   limit: number | null;
   offset: number;
-}
-
-function parseClampedInt(
-  raw: string,
-  fallback: number,
-  min: number,
-  max: number,
-): number {
-  if (!/^[+-]?\d+$/.test(raw)) return fallback;
-  const n = Number(raw);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(Math.max(n, min), max);
 }
 
 /**
@@ -290,17 +279,8 @@ function parseClampedInt(
 function parseSessionListPagination(
   c: Context<{ Variables: Variables }>,
 ): SessionListPagination {
-  const limitRaw = c.req.query('limit')?.trim();
   const offsetRaw = c.req.query('offset')?.trim();
-  const limit =
-    limitRaw === undefined || limitRaw === ''
-      ? null
-      : parseClampedInt(
-          limitRaw,
-          DEFAULT_SESSIONS_PAGE_LIMIT,
-          1,
-          MAX_SESSIONS_PAGE_LIMIT,
-        );
+  const limit = parseSessionPageLimit(c.req.query('limit'));
   const offset =
     offsetRaw === undefined || offsetRaw === ''
       ? 0
