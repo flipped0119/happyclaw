@@ -283,6 +283,78 @@ describe('backend performance optimizations', () => {
     expect(groupsOnly.sessions_page_by_group).toBeUndefined();
   });
 
+  test('sessions_limit cuts inside the pinned head and reports empty workspaces as complete', async () => {
+    const wsJid = 'web:perf-pinned-ws';
+    const emptyJid = 'web:perf-empty-ws';
+    for (const [jid, folder] of [
+      [wsJid, 'perf-pinned-ws'],
+      [emptyJid, 'perf-empty-ws'],
+    ] as const) {
+      dbMod.setRegisteredGroup(jid, {
+        name: folder,
+        folder,
+        trigger: '@HappyClaw',
+        added_at: '2026-12-06T00:00:00.000Z',
+        created_by: 'u-perf-admin',
+        is_home: false,
+      });
+    }
+    const ids = [1, 2, 3, 4].map(
+      (n) => `4444444${n}-4444-4444-8444-44444444444${n}`,
+    );
+    ids.forEach((id, index) => {
+      const ts = `2026-12-06T01:0${index}:00.000Z`;
+      dbMod.createAgent({
+        id,
+        group_folder: 'perf-pinned-ws',
+        chat_jid: wsJid,
+        name: `Pinned ${index + 1}`,
+        prompt: '',
+        status: 'idle',
+        kind: 'conversation',
+        created_by: 'u-perf-admin',
+        created_at: ts,
+        last_active_at: ts,
+      });
+    });
+    // Three pinned sessions, a page of two: the page holds only pinned rows
+    // and the third pinned one comes with the next page.
+    dbMod.pinSession('u-perf-admin', ids[0]);
+    dbMod.pinSession('u-perf-admin', ids[1]);
+    dbMod.pinSession('u-perf-admin', ids[2]);
+
+    const res = await groupsRoutesMod.default.request(
+      '/?include_sessions=1&sessions_limit=2',
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      sessions_by_group?: Record<
+        string,
+        Array<{ id: string; pinned_at: string | null }>
+      >;
+      sessions_page_by_group?: Record<
+        string,
+        { total: number; offset: number; limit: number; hasMore: boolean }
+      >;
+    };
+    const page = body.sessions_by_group?.[wsJid] ?? [];
+    expect(page).toHaveLength(2);
+    expect(page.every((s) => s.pinned_at !== null)).toBe(true);
+    expect(body.sessions_page_by_group?.[wsJid]).toEqual({
+      total: 4,
+      offset: 0,
+      limit: 2,
+      hasMore: true,
+    });
+    expect(body.sessions_by_group?.[emptyJid]).toEqual([]);
+    expect(body.sessions_page_by_group?.[emptyJid]).toEqual({
+      total: 0,
+      offset: 0,
+      limit: 2,
+      hasMore: false,
+    });
+  });
+
   test('attachment thumbnails deduplicate concurrent renders and serve memory cache cleanly', async () => {
     const rawPng = await sharp({
       create: {
