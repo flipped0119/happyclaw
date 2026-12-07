@@ -263,6 +263,33 @@ function automationFields(
   };
 }
 
+const SESSION_PAGE_MAX_LIMIT = 200;
+
+/**
+ * Parses the optional `limit`/`offset` of the session list. Returns null when
+ * no limit is given (full list), 'invalid' for malformed values. `limit` is
+ * clamped to 1..SESSION_PAGE_MAX_LIMIT.
+ */
+export function parseSessionPage(
+  limitRaw: string | undefined,
+  offsetRaw: string | undefined,
+): { limit: number; offset: number } | null | 'invalid' {
+  if (limitRaw === undefined || limitRaw === '') {
+    return offsetRaw === undefined || offsetRaw === '' ? null : 'invalid';
+  }
+  if (!/^\d+$/.test(limitRaw)) return 'invalid';
+  const offsetText =
+    offsetRaw === undefined || offsetRaw === '' ? '0' : offsetRaw;
+  if (!/^\d+$/.test(offsetText)) return 'invalid';
+  const limit = Math.min(
+    SESSION_PAGE_MAX_LIMIT,
+    Math.max(1, Number.parseInt(limitRaw, 10)),
+  );
+  const offset = Number.parseInt(offsetText, 10);
+  if (!Number.isSafeInteger(offset)) return 'invalid';
+  return { limit, offset };
+}
+
 router.get('/:jid/agents', authMiddleware, async (c) => {
   const jid = decodeURIComponent(c.req.param('jid'));
   const user = c.get('user');
@@ -283,17 +310,37 @@ router.get('/:jid/agents', authMiddleware, async (c) => {
   );
   // Conversation sessions first, in the shared list order; then /sw tasks.
   // Rows of the retired `task` kind stay in the database but are not listed.
-  const agents: Array<SubAgent & { pinned_at?: string | null }> = [
+  const ordered: Array<SubAgent & { pinned_at?: string | null }> = [
     ...conversations,
     ...all.filter((a) => a.kind === 'spawn'),
   ];
+  // Optional window over the ordered list. Without `limit` the full list is
+  // returned, as before; with it the response also carries total and hasMore.
+  const page = parseSessionPage(c.req.query('limit'), c.req.query('offset'));
+  if (page === 'invalid') {
+    return c.json({ error: 'Invalid limit or offset' }, 400);
+  }
+  const agents = page
+    ? ordered.slice(page.offset, page.offset + page.limit)
+    : ordered;
+  const windowConversations = agents.filter((a) => a.kind === 'conversation');
   const automationNames = automationNamesFor(user, jid, agents);
   const latestByChatJid = getLatestMessagePreviewPerChat(
-    conversations.map((a) => `${jid}#agent:${a.id}`),
+    windowConversations.map((a) => `${jid}#agent:${a.id}`),
   );
-  const linkedByAgent = getGroupsByTargetAgents(conversations.map((a) => a.id));
+  const linkedByAgent = getGroupsByTargetAgents(
+    windowConversations.map((a) => a.id),
+  );
   const worktrees = worktreesBySession(group.folder, user);
   return c.json({
+    ...(page
+      ? {
+          total: ordered.length,
+          limit: page.limit,
+          offset: page.offset,
+          hasMore: page.offset + agents.length < ordered.length,
+        }
+      : {}),
     agents: agents.map((a) => {
       const base = {
         id: a.id,

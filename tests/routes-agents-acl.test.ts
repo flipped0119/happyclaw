@@ -1020,6 +1020,67 @@ describe('formal sessions API', () => {
     expect((await list()).map((s) => s.id)).toEqual([newer, older]);
   });
 
+  test('the agent list pages with limit and offset in list order', async () => {
+    seedTestGroup();
+    asUser(OWNER_ID);
+    const getPage = async (query: string) => {
+      const res = await agentRoutes.request(
+        `/${encodeURIComponent(GROUP_JID)}/agents${query}`,
+      );
+      return { status: res.status, body: await res.json() };
+    };
+    const full = (await getPage('')).body;
+    expect(full).not.toHaveProperty('total');
+    expect(full).not.toHaveProperty('hasMore');
+    const ids = (full.agents as Array<{ id: string }>).map((a) => a.id);
+    // Make sure the window is smaller than the list.
+    while (ids.length < 3) {
+      await newSessionId(`Paged ${ids.length}`);
+      ids.splice(
+        0,
+        ids.length,
+        ...((await getPage('')).body.agents as Array<{ id: string }>).map(
+          (a) => a.id,
+        ),
+      );
+    }
+
+    const first = await getPage('?limit=2&offset=0');
+    expect(first.status).toBe(200);
+    expect(first.body.agents.map((a: { id: string }) => a.id)).toEqual(
+      ids.slice(0, 2),
+    );
+    expect(first.body).toMatchObject({
+      total: ids.length,
+      limit: 2,
+      offset: 0,
+      hasMore: true,
+    });
+
+    const last = await getPage(`?limit=2&offset=${ids.length - 1}`);
+    expect(last.body.agents.map((a: { id: string }) => a.id)).toEqual(
+      ids.slice(-1),
+    );
+    expect(last.body.hasMore).toBe(false);
+
+    const beyond = await getPage(`?limit=5&offset=${ids.length + 10}`);
+    expect(beyond.body.agents).toEqual([]);
+    expect(beyond.body.hasMore).toBe(false);
+
+    const clamped = await getPage('?limit=100000');
+    expect(clamped.body.limit).toBe(200);
+    expect((await getPage('?limit=0')).body.limit).toBe(1);
+
+    for (const bad of [
+      '?limit=abc',
+      '?limit=-1',
+      '?limit=2&offset=x',
+      '?offset=3',
+    ]) {
+      expect((await getPage(bad)).status).toBe(400);
+    }
+  });
+
   test('the agent list leaves out rows of the retired task kind', async () => {
     seedTestGroup();
     asUser(OWNER_ID);
