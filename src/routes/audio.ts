@@ -30,7 +30,9 @@ export interface AsrRuntimeConfig {
   timeoutMs: number;
 }
 
-export function resolveAsrConfig(env: NodeJS.ProcessEnv = process.env): AsrRuntimeConfig {
+export function resolveAsrConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): AsrRuntimeConfig {
   const rawUrl = (env.HAPPYCLAW_ASR_URL || '').trim();
   let validUrl: string | null = null;
   if (rawUrl) {
@@ -47,7 +49,9 @@ export function resolveAsrConfig(env: NodeJS.ProcessEnv = process.env): AsrRunti
   const rawModel = (env.HAPPYCLAW_ASR_MODEL || '').trim() || 'qwen3';
   const parsedTimeout = Number.parseInt(env.HAPPYCLAW_ASR_TIMEOUT_MS || '', 10);
   const timeoutMs =
-    Number.isFinite(parsedTimeout) && parsedTimeout >= 5_000 && parsedTimeout <= 180_000
+    Number.isFinite(parsedTimeout) &&
+    parsedTimeout >= 5_000 &&
+    parsedTimeout <= 180_000
       ? parsedTimeout
       : DEFAULT_ASR_TIMEOUT_MS;
 
@@ -85,7 +89,8 @@ audioRoutes.post('/transcribe', async (c) => {
   if (!cfg.url) {
     return c.json(
       {
-        error: 'Server voice transcription is not configured (set HAPPYCLAW_ASR_URL)',
+        error:
+          'Server voice transcription is not configured (set HAPPYCLAW_ASR_URL)',
         code: 'ASR_NOT_CONFIGURED',
       },
       503,
@@ -96,7 +101,10 @@ audioRoutes.post('/transcribe', async (c) => {
   try {
     incoming = await c.req.formData();
   } catch {
-    return c.json({ error: 'Expected multipart/form-data with audio file' }, 400);
+    return c.json(
+      { error: 'Expected multipart/form-data with audio file' },
+      400,
+    );
   }
 
   const file = incoming.get('file');
@@ -121,7 +129,11 @@ audioRoutes.post('/transcribe', async (c) => {
   const fileBytes = await audioBlob.arrayBuffer();
   const mimeType = audioBlob.type || 'audio/wav';
   const fileName = audioBlob.name || 'dictation.wav';
-  upstreamForm.append('file', new Blob([fileBytes], { type: mimeType }), fileName);
+  upstreamForm.append(
+    'file',
+    new Blob([fileBytes], { type: mimeType }),
+    fileName,
+  );
   upstreamForm.append('model', model);
   upstreamForm.append('response_format', 'json');
   if (language) upstreamForm.append('language', language);
@@ -183,7 +195,9 @@ audioRoutes.post('/transcribe', async (c) => {
     );
     return c.json(
       {
-        error: isAbort ? 'Voice transcription timed out' : 'Voice transcription service unavailable',
+        error: isAbort
+          ? 'Voice transcription timed out'
+          : 'Voice transcription service unavailable',
         code: isAbort ? 'ASR_TIMEOUT' : 'ASR_UNAVAILABLE',
       },
       isAbort ? 504 : 502,
