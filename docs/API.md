@@ -189,6 +189,12 @@ active 的 admin 可以为自己创建只读访客（`role=guest`），并授权
   `workspace_root`：没有自定义目录的新宿主机工作区建在它下面的同名子目录；只返回给 admin，
   其他角色为 `null`。工作区根目录和备用目录都不可用时也为 `null`，新工作区放在
   `data/groups/{folder}`
+- `GET /api/groups?include_sessions=1` 另带 `sessions_by_group`：每个 Web 工作区的会话
+  （只含 `kind='conversation'`），顺序与 `GET /api/groups/:jid/agents` 相同（置顶的在前，再按
+  最近活跃）。可选 `sessions_limit`（取值与解析同 `/agents` 的 `limit`，1–200）：每个工作区只带
+  前 `sessions_limit` 个，并另带 `sessions_page_by_group[jid] = { total, offset: 0, limit, hasMore }`
+  （字段同 `/agents` 的分页响应）；下一页用 `/agents?offset=<已有条数>` 取。不带
+  `sessions_limit` 时带全部会话、不带 `sessions_page_by_group`
 - `PATCH|DELETE /api/groups/:jid`
 - `PATCH /api/groups/:jid/agent-profile`
 - `POST /api/groups/:jid/stop`
