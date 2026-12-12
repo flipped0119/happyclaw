@@ -417,27 +417,14 @@ interface GroupSessionSummaryItem {
 }
 
 /**
- * Paging state of one workspace's bundled session list, in the shape of the
- * `GET /api/groups/:jid/agents?limit&offset` response: the bundle is its
- * first page, so the next page is `offset = sessions.length`.
+ * The registered groups a user sees in the workspace list, in registry order:
+ * a guest's granted workspaces, otherwise the user's own workspaces and the
+ * IM rows not folded under a home folder. Shared with the inbox routes.
  */
-interface GroupSessionPageItem {
-  total: number;
-  offset: number;
-  limit: number;
-  hasMore: boolean;
-}
-
-function buildGroupsPayload(
+export function listVisibleGroupEntries(
   user: AuthUser,
-  options?: { includeSessions?: boolean; sessionsLimit?: number | null },
-): {
-  groups: Record<string, GroupPayloadItem>;
-  sessionsByGroup?: Record<string, GroupSessionSummaryItem[]>;
-  sessionsPageByGroup?: Record<string, GroupSessionPageItem>;
-} {
-  const groups = getAllRegisteredGroups();
-  const chats = new Map(getAllChats().map((chat) => [chat.jid, chat]));
+  groups: ReturnType<typeof getAllRegisteredGroups> = getAllRegisteredGroups(),
+): Array<[string, ReturnType<typeof getAllRegisteredGroups>[string]]> {
   const isAdmin = hasHostExecutionPermission(user);
   const homeFolders = new Set(
     Object.entries(groups)
@@ -445,7 +432,6 @@ function buildGroupsPayload(
       .map(([_, group]) => group.folder),
   );
 
-  const result: Record<string, GroupPayloadItem> = {};
   const isGuest = user.role === 'guest';
   const guestGrants = isGuest
     ? new Set(listActiveGuestGrantJids(user.id))
@@ -483,6 +469,36 @@ function buildGroupsPayload(
 
     visibleEntries.push([jid, group]);
   }
+
+  return visibleEntries;
+}
+
+/**
+ * Paging state of one workspace's bundled session list, in the shape of the
+ * `GET /api/groups/:jid/agents?limit&offset` response: the bundle is its
+ * first page, so the next page is `offset = sessions.length`.
+ */
+interface GroupSessionPageItem {
+  total: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+}
+
+function buildGroupsPayload(
+  user: AuthUser,
+  options?: { includeSessions?: boolean; sessionsLimit?: number | null },
+): {
+  groups: Record<string, GroupPayloadItem>;
+  sessionsByGroup?: Record<string, GroupSessionSummaryItem[]>;
+  sessionsPageByGroup?: Record<string, GroupSessionPageItem>;
+} {
+  const groups = getAllRegisteredGroups();
+  const chats = new Map(getAllChats().map((chat) => [chat.jid, chat]));
+  const isAdmin = hasHostExecutionPermission(user);
+  const result: Record<string, GroupPayloadItem> = {};
+  const isGuest = user.role === 'guest';
+  const visibleEntries = listVisibleGroupEntries(user, groups);
 
   // A workspace is as recent as its most recent session: the latest message
   // over its sessions and their own activity. An IM row has its own chat.
