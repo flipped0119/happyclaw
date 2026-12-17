@@ -676,6 +676,8 @@ export const DELEGATE_TASK_CHAR_LIMIT = 8000;
 export const DELEGATE_CONTEXT_CHAR_LIMIT = 8000;
 /** `work_delegate.files`: paths relative to the working directory. */
 export const DELEGATE_FILES_LIMIT = 50;
+/** `work_delegate.model` and `.effort`, in characters. */
+export const DELEGATE_MODEL_CHAR_LIMIT = 200;
 /** `work_followup.message`, in characters. */
 export const DELEGATE_FOLLOWUP_CHAR_LIMIT = 4000;
 
@@ -689,6 +691,13 @@ export interface WorkDelegateRequest {
   context?: string;
   /** Files the worker should read or may change (optional). */
   files?: string[];
+  /**
+   * A model of the delegating session's current connection for the worker
+   * (optional); without it the worker runs on the session's own choice.
+   */
+  model?: string;
+  /** A reasoning effort the worker's model takes (optional). */
+  effort?: string;
 }
 
 export interface WorkDelegateResult {
@@ -730,6 +739,10 @@ export interface DelegatedWorkSummary {
   updatedAt?: string;
   endedAt?: string | null;
   originSessionName?: string | null;
+  /** The model the worker's session picked; null runs the default. */
+  model?: string | null;
+  /** The effort the worker's session picked; null runs the model default. */
+  effort?: string | null;
 }
 
 /** One clipped message from a worker session's transcript (Context by Reference). */
