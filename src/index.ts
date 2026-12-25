@@ -8066,6 +8066,7 @@ function resolveIpcOutputWorkspaceJid(chatJid: string): string | null {
 
 let rolloutPeerDrainingSessions = new Set<string>();
 let rolloutOwnedDrainingSessions: Set<string> | null = null;
+const rolloutDeferredPeerLanes = new Map<string, string>();
 
 function isIpcAgentOwnedByThisSlot(agentId: string): boolean {
   if (rolloutOwnedDrainingSessions !== null) {
@@ -17061,8 +17062,17 @@ function enqueueSessionLane(laneJid: string, taskPrefix: string): boolean {
   const agentId = agentIdOfJid(laneJid);
   const workspaceJid = agentId ? getAgent(agentId)?.chat_jid : undefined;
   if (!agentId || !workspaceJid) return false;
+  const fullLaneJid = `${workspaceJid}#agent:${agentId}`;
+  if (rolloutPeerDrainingSessions.has(agentId)) {
+    rolloutDeferredPeerLanes.set(agentId, fullLaneJid);
+    logger.info(
+      { agentId, taskPrefix },
+      'Rollout: deferring session lane while peer slot drains it',
+    );
+    return false;
+  }
   return queue.enqueueTask(
-    `${workspaceJid}#agent:${agentId}`,
+    fullLaneJid,
     `${taskPrefix}:${agentId}`,
     () => processAgentConversation(workspaceJid, agentId),
   );
@@ -20518,7 +20528,7 @@ async function main(): Promise<void> {
     };
 
     const pollTimer = setInterval(() => {
-      const activeIds = queue.getActiveQuerySessionIds();
+      const activeIds = queue.getActiveLaneSessionIds();
       rolloutOwnedDrainingSessions = new Set(activeIds);
       void tryDisconnectImIfIdle();
       const qs = queue.getStatus();
@@ -20565,10 +20575,10 @@ async function main(): Promise<void> {
   registerRolloutHooks({
     getActivity: () => {
       const qs = queue.getStatus();
-      const activeSessions = queue.getActiveQuerySessionIds();
+      const activeSessions = queue.getActiveLaneSessionIds();
       return {
         activeSessions,
-        activeQueryCount: activeSessions.length,
+        activeQueryCount: queue.getActiveQuerySessionIds().length,
         activeRunnerCount: qs.activeCount,
         imDisconnected: imDisconnectedByDrain,
       };
@@ -20576,11 +20586,25 @@ async function main(): Promise<void> {
     activateFromStandby: activateRuntime,
     beginDrain: beginRolloutDrain,
     setPeerDrainingSessions: (ids) => {
-      rolloutPeerDrainingSessions = new Set(ids);
+      const next = new Set(ids);
+      const released: Array<[string, string]> = [];
+      for (const [agentId, laneJid] of rolloutDeferredPeerLanes) {
+        if (!next.has(agentId)) {
+          released.push([agentId, laneJid]);
+        }
+      }
+      rolloutPeerDrainingSessions = next;
       logger.info(
-        { peerActiveCount: rolloutPeerDrainingSessions.size },
+        {
+          peerActiveCount: rolloutPeerDrainingSessions.size,
+          resumingDeferred: released.length,
+        },
         'Rollout: updated peer draining session exclusions',
       );
+      for (const [agentId, laneJid] of released) {
+        rolloutDeferredPeerLanes.delete(agentId);
+        enqueueSessionLane(laneJid, 'rollout-handover-resume');
+      }
     },
   });
 

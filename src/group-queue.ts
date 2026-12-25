@@ -3497,6 +3497,17 @@ export class GroupQueue {
     return ids;
   }
 
+  /** Every agent session ID with an active runner (in-flight, background-held, or closing). */
+  getActiveLaneSessionIds(): string[] {
+    const ids: string[] = [];
+    for (const [jid, state] of this.groups) {
+      if (!state.active) continue;
+      const idx = jid.indexOf('#agent:');
+      if (idx !== -1) ids.push(jid.slice(idx + '#agent:'.length));
+    }
+    return ids;
+  }
+
   /**
    * Enter blue-green rollout drain mode: refuse new cold-start tasks, retire
    * warm-idle runners immediately (`_close`), and write `_drain` to in-flight
@@ -3521,11 +3532,10 @@ export class GroupQueue {
 
     for (const [jid, state] of this.groups) {
       if (!state.active) continue;
+      const idx = jid.indexOf('#agent:');
+      if (idx !== -1) activeSessionIds.push(jid.slice(idx + '#agent:'.length));
       if (state.queryInFlight) {
         activeQueryCount += 1;
-        const idx = jid.indexOf('#agent:');
-        if (idx !== -1)
-          activeSessionIds.push(jid.slice(idx + '#agent:'.length));
         if (hasRunnerIpc(state) && !state.drainSentinelWritten) {
           if (this.writeDrainSentinel(state)) {
             state.drainSentinelWritten = true;
