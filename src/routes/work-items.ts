@@ -37,7 +37,12 @@ import {
   WorkItemError,
   type WorkItemActor,
 } from '../work-item-service.js';
-import { stageNeedsPerson, type WorkDecisionKind } from '../work-items.js';
+import {
+  buildDelegatedDigest,
+  stageNeedsPerson,
+  type WorkDecisionKind,
+  type WorkItemOrigin,
+} from '../work-items.js';
 
 const workItemRoutes = new Hono<{ Variables: Variables }>();
 
@@ -84,8 +89,12 @@ const handle = errorBoundary<AuthUser>({
 });
 
 /** Resolve `:id` to a work item in one of the caller's workspaces. */
-function ownedItemDetail(user: AuthUser, id: string) {
-  const detail = getWorkItemDetail(id);
+function ownedItemDetail(
+  user: AuthUser,
+  id: string,
+  options?: { includeMessages?: boolean; messageLimit?: number },
+) {
+  const detail = getWorkItemDetail(id, options);
   if (!detail || !ownedWorkspace(user, detail.item.workspaceJid)) return null;
   return detail;
 }
@@ -130,12 +139,21 @@ workItemRoutes.get(
     const status = c.req.query('status');
     if (status !== undefined && status !== 'open' && status !== 'ended')
       return c.json({ error: '请求格式不正确' }, 400);
-    return c.json({
-      items: listWorkItemViews(jid, {
-        status,
-        limit: parseLimit(c.req.query('limit')),
-      }),
+    const origin = c.req.query('origin');
+    if (origin !== undefined && origin !== 'team' && origin !== 'delegated')
+      return c.json({ error: '请求格式不正确' }, 400);
+    const items = listWorkItemViews(jid, {
+      status,
+      origin: origin as WorkItemOrigin | undefined,
+      limit: parseLimit(c.req.query('limit')),
     });
+    if (c.req.query('digest') === '1' || c.req.query('digest') === 'true') {
+      return c.json({
+        items,
+        digest: buildDelegatedDigest(items),
+      });
+    }
+    return c.json({ items });
   }),
 );
 
@@ -178,7 +196,15 @@ workItemRoutes.get(
   '/work-items/:id',
   authMiddleware,
   handle((c, user) => {
-    const detail = ownedItemDetail(user, param(c, 'id'));
+    const includeMessages =
+      c.req.query('includeMessages') === '1' ||
+      c.req.query('includeMessages') === 'true';
+    const messageLimit = parseLimit(c.req.query('messageLimit'));
+    const detail = ownedItemDetail(
+      user,
+      param(c, 'id'),
+      includeMessages ? { includeMessages: true, messageLimit } : undefined,
+    );
     if (!detail) return c.json({ error: ITEM_NOT_FOUND }, 404);
     return c.json(detail);
   }),

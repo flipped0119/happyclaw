@@ -1471,10 +1471,10 @@ Legacy 渠道 facade 位于 `/api/config/user-im/*`，涵盖飞书、Telegram、
   `eligible=false` 时带 `ineligibleReason`
 - `PUT /api/workspaces/:jid/team-mounts/:channelJid`，body `{ settings }`（不含
   `version`，由服务端递增）→ `{ mount }`；规则最多 20 条，说明最长 2000 字
-- `GET /api/workspaces/:jid/work-items?status=open|ended&limit=` → `{ items }`
+- `GET /api/workspaces/:jid/work-items?status=open|ended&origin=team|delegated&digest=1&limit=` → `{ items, digest? }`；`digest=1` 时附带按动作分组的一屏汇总 `{ counts, groups }`（`needs_you`、`running`、`ready`、`problem`）
 - `GET /api/workspaces/:jid/work-decisions?kind=&limit=` → `{ decisions }`
 - `GET /api/work-items?needs=me` → `{ items }`，当前用户各工作区里等人处理的工作项
-- `GET /api/work-items/:id` → `{ item, events, subscriptions }`
+- `GET /api/work-items/:id?includeMessages=1&messageLimit=` → `{ item, events, subscriptions, recentMessages? }`；`includeMessages=1` 时按需附带 Worker 最近消息节选（1–30 条，默认 10 条）
 - `POST /api/work-items/:id/stop`、`/approve` → `{ item }`
 
 只服务工作区主人，没有管理员旁路，Host 工作区要求管理员，访客 403；权限见
@@ -1485,8 +1485,9 @@ Legacy 渠道 facade 位于 `/api/config/user-im/*`，涵盖飞书、Telegram、
 工作项有两种来源（`origin`）：`team` 来自团队模式的群，`delegated` 是多任务工作区里
 某个会话用 `work_delegate` 派出的后台任务。两种工作项共用同一个工作区编号 `#seq`，
 也走同一组路由。`WorkItemView` 带 `origin`、`originAgentId`（派出它的会话）、
-`originInputId`（派出时那一轮回答的输入）和 `originSessionName`（派出它的会话名，会话
-已删除时为 `null`）。派发型工作项的 `channelJid` 是派出会话的 lane，`channelName`
+`originInputId`（派出时那一轮回答的输入）、`originSessionName`（派出它的会话名，会话
+已删除时为 `null`）、`lastEvidence`（最近一次汇报附带的验证证据）、`evidenceStatus`
+（`present` / `missing` / `not_applicable`）和 `artifacts`（产物路径/引用列表）。派发型工作项的 `channelJid` 是派出会话的 lane，`channelName`
 为 `null`。对派发型工作项调用 `POST /api/work-items/:id/stop` 时，工作项结束为
 `stopped`，Worker 停下，派出它的会话收到一条 `state="stopped"` 的 `work_report` 输入；
 `/approve` 不适用，派发型工作项一开始就可修改，调用返回 409。派出会话的 `/break` 或

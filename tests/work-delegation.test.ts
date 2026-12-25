@@ -571,26 +571,187 @@ describe('work_delegations', () => {
     expect(result).toEqual({
       ok: true,
       data: [
-        {
+        expect.objectContaining({
           workItemId: newer.id,
           seq: newer.seq,
           title: '较新',
           stage: 'working',
+          status: 'open',
+          outcome: null,
           lastReport: null,
           lastSummary: null,
+          lastEvidence: null,
+          evidenceStatus: 'not_applicable',
+          artifacts: [],
           createdAt: newer.createdAt,
-        },
-        {
+        }),
+        expect.objectContaining({
           workItemId: older.id,
           seq: older.seq,
           title: '较早',
           stage: 'answer',
+          status: 'open',
+          outcome: null,
           lastReport: 'blocked',
           lastSummary: '需要你确认预算',
+          attention: '需要你确认预算',
+          lastEvidence: null,
+          evidenceStatus: 'not_applicable',
+          artifacts: [],
           createdAt: older.createdAt,
-        },
+        }),
       ],
     });
+  });
+
+  test('includeEnded and workspace scope support One Digest across action buckets', async () => {
+    const blocked = await delegateOk(MAIN, { title: '等决定' });
+    const verified = await delegateOk(MAIN, { title: '已验证' });
+    await service.handleWorkIpc(
+      { folder: FOLDER, agentId: verified.agentId },
+      {
+        type: 'work_report',
+        state: 'ready',
+        summary: '接口已修复',
+        evidence: 'npx vitest run tests/api.test.ts -> 12 passed',
+        artifacts: ['src/api.ts', 'tests/api.test.ts'],
+      },
+    );
+    const missing = await delegateOk(MAIN, { title: '未补证' });
+    await report(missing, 'ready', '改完了');
+    const failed = await delegateOk(MAIN, { title: '失败项' });
+    const otherSession = await delegateOk(MAIN_2, { title: '另一会话任务' });
+
+    await report(blocked, 'blocked', '选方案 A 还是 B？');
+    await report(failed, 'failed', '编译报错');
+
+    const withEnded = await service.handleWorkIpc(callerOf(MAIN), {
+      type: 'work_delegations',
+      includeEnded: true,
+    });
+    expect(withEnded.ok).toBe(true);
+    const items = (withEnded as { data: Array<Record<string, unknown>> }).data;
+    expect(items.map((entry) => entry.title)).toEqual(
+      expect.arrayContaining(['等决定', '已验证', '未补证', '失败项']),
+    );
+    expect(items.map((entry) => entry.title)).not.toContain('另一会话任务');
+    expect(
+      items.find((entry) => entry.workItemId === verified.id),
+    ).toMatchObject({
+      status: 'ended',
+      outcome: 'completed',
+      evidenceStatus: 'present',
+      lastEvidence: 'npx vitest run tests/api.test.ts -> 12 passed',
+      artifacts: ['src/api.ts', 'tests/api.test.ts'],
+    });
+    expect(
+      items.find((entry) => entry.workItemId === missing.id),
+    ).toMatchObject({
+      status: 'ended',
+      outcome: 'completed',
+      evidenceStatus: 'missing',
+      lastEvidence: null,
+    });
+
+    // Workspace scope requires owner turn and includes other sessions with originSessionName.
+    expect(
+      await service.handleWorkIpc(callerOf(MAIN, null), {
+        type: 'work_delegations',
+        scope: 'workspace',
+        includeEnded: true,
+      }),
+    ).toEqual({
+      ok: false,
+      error: '只有工作区主人亲自发起的对话可以查看整个工作区的后台任务。',
+    });
+
+    const workspaceWide = await service.handleWorkIpc(callerOf(MAIN), {
+      type: 'work_delegations',
+      scope: 'workspace',
+      includeEnded: true,
+    });
+    expect(workspaceWide.ok).toBe(true);
+    const wsItems = (workspaceWide as { data: Array<Record<string, unknown>> })
+      .data;
+    expect(
+      wsItems.find((entry) => entry.workItemId === otherSession.id),
+    ).toMatchObject({
+      title: '另一会话任务',
+      originSessionName: `会话 ${MAIN_2}`,
+    });
+  });
+
+  test('item detail mode pulls timeline, artifacts, evidence and worker recentMessages on demand', async () => {
+    const item = await delegateOk(MAIN, {
+      title: '排查性能',
+      task: '分析首屏渲染慢的原因并给出修复',
+    });
+    const workerLane = laneOf(item.agentId);
+    db.storeMessageDirect(
+      'worker-out-1',
+      workerLane,
+      item.agentId,
+      'Worker',
+      '已抓取火焰图，定位到列表重复渲染。',
+      new Date(Date.now() + 1000).toISOString(),
+      true,
+    );
+    await service.handleWorkIpc(
+      { folder: FOLDER, agentId: item.agentId },
+      {
+        type: 'work_report',
+        state: 'ready',
+        summary: '已加上 memo，首屏耗时从 420ms 降到 85ms',
+        evidence: 'npm run test:perf -> p95 85ms (before 420ms)',
+        artifacts: ['web/src/List.tsx'],
+      },
+    );
+
+    // Non-owner turn (e.g. handling <work_report>) can still inspect its own delegated item.
+    const detailRes = await service.handleWorkIpc(callerOf(MAIN, null), {
+      type: 'work_delegations',
+      item: `#${item.seq}`,
+      limit: 5,
+    });
+    expect(detailRes.ok).toBe(true);
+    const detail = (
+      detailRes as {
+        data: {
+          item: Record<string, unknown>;
+          events: Array<{ kind: string; text: string }>;
+          recentMessages: Array<{ role: string; text: string }>;
+        };
+      }
+    ).data;
+    expect(detail.item).toMatchObject({
+      workItemId: item.id,
+      workerSessionId: item.agentId,
+      task: '分析首屏渲染慢的原因并给出修复',
+      evidenceStatus: 'present',
+      lastEvidence: 'npm run test:perf -> p95 85ms (before 420ms)',
+      artifacts: ['web/src/List.tsx'],
+    });
+    expect(detail.events.map((e) => e.kind)).toEqual(['input', 'report']);
+    expect(
+      detail.recentMessages.some(
+        (m) => m.role === 'assistant' && m.text.includes('定位到列表重复渲染'),
+      ),
+    ).toBe(true);
+
+    // Another session's item cannot be read by a non-owner turn, but owner turn can.
+    const other = await delegateOk(MAIN_2, { title: '别的会话详情' });
+    expect(
+      await service.handleWorkIpc(callerOf(MAIN, null), {
+        type: 'work_delegations',
+        item: `#${other.seq}`,
+      }),
+    ).toEqual({ ok: false, error: `没有找到这个后台任务：#${other.seq}。` });
+    expect(
+      await service.handleWorkIpc(callerOf(MAIN), {
+        type: 'work_delegations',
+        item: `#${other.seq}`,
+      }),
+    ).toMatchObject({ ok: true });
   });
 });
 
@@ -635,6 +796,7 @@ describe('a delegated worker reports to its session', () => {
       ['id', item.id],
       ['title', '调研竞品'],
       ['state', 'ready'],
+      ['evidence', 'missing'],
     ]);
     // The worker's own transcript shows the report.
     expect(laneMessages).toContainEqual({
@@ -646,6 +808,136 @@ describe('a delegated worker reports to its session', () => {
     expect(await report(item, 'progress')).toEqual({
       ok: false,
       error: 'This work item has ended.',
+    });
+  });
+
+  test('ready with evidence and artifacts marks evidence=present and preserves references', async () => {
+    const item = await delegateOk();
+    expect(
+      await service.handleWorkIpc(
+        { folder: FOLDER, agentId: item.agentId },
+        {
+          type: 'work_report',
+          state: 'ready',
+          summary: '三家定价已汇总',
+          evidence:
+            '核对三家官网 2026-12 定价页并跑通 scripts/check-prices.mjs',
+          artifacts: [
+            'docs/pricing.md',
+            'docs/pricing.md',
+            'scripts/check-prices.mjs',
+          ],
+        },
+      ),
+    ).toEqual({ ok: true, data: {} });
+    expect(store.getWorkItem(item.id)).toMatchObject({
+      status: 'ended',
+      outcome: 'completed',
+      lastEvidence:
+        '核对三家官网 2026-12 定价页并跑通 scripts/check-prices.mjs',
+      artifacts: ['docs/pricing.md', 'scripts/check-prices.mjs'],
+    });
+    const [input] = reportsIn(MAIN).filter((r) => attrsOf(r).id === item.id);
+    expect(gate.readTeamInput(input.attachments)?.attrs).toEqual([
+      ['item', `#${item.seq}`],
+      ['id', item.id],
+      ['title', '调研竞品'],
+      ['state', 'ready'],
+      ['evidence', 'present'],
+      ['artifacts', 'docs/pricing.md, scripts/check-prices.mjs'],
+    ]);
+    expect(input.content).toContain('【验证证据】');
+    expect(input.content).toContain('【产物引用】');
+    expect(input.content).toContain('- docs/pricing.md');
+  });
+
+  test('work_followup reopen=true bounces back unverified ready reports (bounded on report turns)', async () => {
+    const item = await delegateOk();
+    await report(item, 'ready', '已经改好了');
+    expect(store.getWorkItem(item.id)?.status).toBe('ended');
+
+    // A non-owner turn without a matching report turn is still refused.
+    expect(
+      await service.handleWorkIpc(callerOf(MAIN, null), {
+        type: 'work_followup',
+        item: `#${item.seq}`,
+        message: '补跑单测',
+        reopen: true,
+        inputTurnId: 'turn-report',
+      }),
+    ).toEqual({
+      ok: false,
+      error:
+        '只有工作区主人亲自发起的对话可以停止或跟进后台任务；请把用户的意思转告主人。',
+    });
+
+    // A matching <work_report> turn for an unverified ready item may auto-bounce ONCE.
+    const reportCaller = {
+      ...callerOf(MAIN, null),
+      reportTurnForItem: vi.fn((turnId: string | null, id: string) => {
+        return turnId === 'turn-report' && id === item.id;
+      }),
+    };
+    expect(
+      await service.handleWorkIpc(reportCaller, {
+        type: 'work_followup',
+        item: `#${item.seq}`,
+        message: '请补跑单元测试并贴出命令和结果。',
+        reopen: true,
+        inputTurnId: 'turn-report',
+      }),
+    ).toEqual({ ok: true, data: {} });
+    expect(store.getWorkItem(item.id)).toMatchObject({
+      status: 'open',
+      outcome: null,
+      endedAt: null,
+      lastReport: 'progress',
+    });
+    const bounceFollowup = rows(laneOf(item.agentId)).at(-1)!;
+    expect(
+      gate.readTeamInput(bounceFollowup.attachments)?.attrs,
+    ).toContainEqual(['reopen', 'true']);
+
+    // Worker reports ready AGAIN without evidence -> second auto-bounce is blocked (anti-loop).
+    await report(item, 'ready', '还是没跑测试');
+    expect(
+      await service.handleWorkIpc(reportCaller, {
+        type: 'work_followup',
+        item: `#${item.seq}`,
+        message: '再打回一次',
+        reopen: true,
+        inputTurnId: 'turn-report',
+      }),
+    ).toEqual({
+      ok: false,
+      error:
+        '这个后台任务已经自动打回补证过一次，不再自动重试；请在汇总中向用户说明缺少验证证据，由用户决定是否继续补证。',
+    });
+
+    // Owner personally reopening still works, and a stopped item can never reopen.
+    expect(
+      await service.handleWorkIpc(callerOf(MAIN), {
+        type: 'work_followup',
+        item: `#${item.seq}`,
+        message: '主人要求补跑 vitest',
+        reopen: true,
+      }),
+    ).toEqual({ ok: true, data: {} });
+    await service.handleWorkIpc(callerOf(MAIN), {
+      type: 'work_stop',
+      item: `#${item.seq}`,
+    });
+    expect(
+      await service.handleWorkIpc(callerOf(MAIN), {
+        type: 'work_followup',
+        item: `#${item.seq}`,
+        message: '试图重开已停止任务',
+        reopen: true,
+      }),
+    ).toEqual({
+      ok: false,
+      error:
+        '这个后台任务已被停止，不能重新打开；如需继续请重新派出一个后台任务。',
     });
   });
 

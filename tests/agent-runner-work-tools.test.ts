@@ -813,7 +813,7 @@ describe('delegation tools over IPC', () => {
     expect(textOf(result)).toBe(refusal);
   });
 
-  test('work_delegations sends nothing but its type and lists the items', async () => {
+  test('work_delegations formats One Digest by action bucket and supports on-demand item detail', async () => {
     const env = await setup(undefined, 'multi');
     const { request, result } = await exchange(
       env,
@@ -827,8 +827,13 @@ describe('delegation tools over IPC', () => {
             seq: 3,
             title: 'Run the full test suite',
             stage: 'answer',
+            status: 'open',
+            outcome: null,
             lastReport: 'blocked',
             lastSummary: 'Skip the flaky e2e test?',
+            attention: 'Skip the flaky e2e test?',
+            evidenceStatus: 'not_applicable',
+            artifacts: [],
             createdAt: '2026-11-04T01:00:00.000Z',
           },
           {
@@ -836,30 +841,116 @@ describe('delegation tools over IPC', () => {
             seq: 2,
             title: 'Rename files',
             stage: 'working',
+            status: 'open',
+            outcome: null,
             lastReport: null,
             lastSummary: null,
+            evidenceStatus: 'not_applicable',
+            artifacts: [],
             createdAt: '2026-11-04T00:00:00.000Z',
+          },
+          {
+            workItemId: 'item-7',
+            seq: 1,
+            title: 'Fix auth race',
+            stage: 'ended',
+            status: 'ended',
+            outcome: 'completed',
+            lastReport: 'ready',
+            lastSummary: 'Added lock around refresh',
+            evidenceStatus: 'missing',
+            artifacts: ['src/auth.ts'],
+            createdAt: '2026-11-03T23:00:00.000Z',
           },
         ],
       },
     );
-    expect(body(request)).toEqual({ type: 'work_delegations' });
-    expect(textOf(result)).toBe(
-      [
-        '- #3 Run the full test suite · id: item-9 · 等用户回答 · 最近回报: blocked · 派出于 2026-11-04T01:00:00.000Z · 摘要: Skip the flaky e2e test?',
-        '- #2 Rename files · id: item-8 · 进行中 · 最近回报: 无 · 派出于 2026-11-04T00:00:00.000Z',
-      ].join('\n'),
+    expect(body(request)).toEqual({
+      type: 'work_delegations',
+      includeEnded: true,
+    });
+    const digestText = textOf(result);
+    expect(digestText).toContain(
+      '后台任务一屏汇总（共 3 个：1 等你处理 · 1 运行中 · 1 已完成）',
     );
+    expect(digestText).toContain('### 等你处理（blocked）（1）');
+    expect(digestText).toContain('### 运行中（running）（1）');
+    expect(digestText).toContain('### 已完成（ready）（1）');
+    expect(digestText).not.toContain('### 异常');
+    expect(digestText).toContain('[缺少验证证据]');
+    expect(digestText).toContain('产物: src/auth.ts');
+    expect(digestText).toContain('work_delegations(item="#编号")');
+
+    // Detail mode (Context by Reference)
+    const detail = await exchange(
+      env,
+      'work_delegations',
+      { item: '#1', limit: 5 },
+      {
+        ok: true,
+        data: {
+          item: {
+            workItemId: 'item-7',
+            workerSessionId: 'worker-7',
+            seq: 1,
+            title: 'Fix auth race',
+            stage: 'ended',
+            status: 'ended',
+            outcome: 'completed',
+            lastReport: 'ready',
+            lastSummary: 'Added lock around refresh',
+            lastEvidence: null,
+            evidenceStatus: 'missing',
+            artifacts: ['src/auth.ts'],
+            task: 'Fix token refresh race condition',
+            createdAt: '2026-11-03T23:00:00.000Z',
+            endedAt: '2026-11-03T23:10:00.000Z',
+          },
+          events: [
+            {
+              id: 1,
+              workItemId: 'item-7',
+              kind: 'report',
+              state: 'ready',
+              text: 'Added lock around refresh',
+              triggerMessageId: null,
+              createdAt: '2026-11-03T23:10:00.000Z',
+            },
+          ],
+          recentMessages: [
+            {
+              id: 'm1',
+              role: 'assistant',
+              senderName: 'Worker',
+              text: 'Patched src/auth.ts',
+              timestamp: '2026-11-03T23:09:00.000Z',
+            },
+          ],
+        },
+      },
+    );
+    expect(body(detail.request)).toEqual({
+      type: 'work_delegations',
+      item: '#1',
+      limit: 5,
+      inputTurnId: 'turn-1',
+    });
+    const detailText = textOf(detail.result);
+    expect(detailText).toContain('#1 Fix auth race');
+    expect(detailText).toContain('### 验证证据（⚠️ 缺失）');
+    expect(detailText).toContain('### 产物引用\n- src/auth.ts');
+    expect(detailText).toContain('Patched src/auth.ts');
+
     const empty = await exchange(
       env,
       'work_delegations',
       {},
       { ok: true, data: [] },
     );
-    expect(textOf(empty.result)).toBe('本会话没有进行中的后台任务。');
+    expect(textOf(empty.result)).toBe('没有符合条件的后台任务。');
   });
 
-  test('work_stop and work_followup send the item and message as given', async () => {
+  test('work_stop and work_followup send the item, message, optional reopen and inputTurnId', async () => {
     const env = await setup(undefined, 'multi');
     // The host sends no report for a stop the session made itself.
     const { tools } = await env.client.listTools();
@@ -872,7 +963,11 @@ describe('delegation tools over IPC', () => {
       { item: '#3' },
       { ok: true, data: {} },
     );
-    expect(body(stop.request)).toEqual({ type: 'work_stop', item: '#3' });
+    expect(body(stop.request)).toEqual({
+      type: 'work_stop',
+      item: '#3',
+      inputTurnId: 'turn-1',
+    });
     expect(textOf(stop.result)).toBe(
       '已停止 #3，它不会再有回报。告诉用户已停止。',
     );
@@ -887,10 +982,26 @@ describe('delegation tools over IPC', () => {
       type: 'work_followup',
       item: 'item-9',
       message: 'Skip it.',
+      inputTurnId: 'turn-1',
     });
     expect(textOf(followup.result)).toBe(
       '已转给 item-9 的 Worker。它的回报会作为 <work_report> 输入回到本会话。',
     );
+
+    const reopenFollowup = await exchange(
+      env,
+      'work_followup',
+      { item: '#1', message: '请补充验证证据', reopen: true },
+      { ok: true, data: {} },
+    );
+    expect(body(reopenFollowup.request)).toEqual({
+      type: 'work_followup',
+      item: '#1',
+      message: '请补充验证证据',
+      reopen: true,
+      inputTurnId: 'turn-1',
+    });
+    expect(textOf(reopenFollowup.result)).toContain('已重新打开 #1');
 
     const tooLong = await env.client.callTool({
       name: 'work_followup',
@@ -926,11 +1037,12 @@ describe('delegation tools over IPC', () => {
 });
 
 describe("a delegated item's worker over IPC", () => {
-  test('work_report sends state and summary and says what follows', async () => {
+  test('work_report sends state, summary, optional evidence and artifacts and warns when ready lacks evidence', async () => {
     const env = await setup(DELEGATED);
     const replies: Record<string, string> = {
       progress: '已记录。',
-      ready: '已回报，任务已结束。结束本轮。',
+      ready:
+        '已回报，任务已结束（未填写 evidence 验证证据，主会话会显式标出缺证并可能打回补证）。结束本轮。',
       blocked: '已回报。结束本轮，回答会作为 <work_followup> 输入回来。',
       failed: '已回报，任务已结束。结束本轮。',
     };
@@ -948,6 +1060,26 @@ describe("a delegated item's worker over IPC", () => {
       });
       expect(textOf(result)).toBe(reply);
     }
+
+    const withEvidence = await exchange(
+      env,
+      'work_report',
+      {
+        state: 'ready',
+        summary: 'Fixed the bug',
+        evidence: 'npx vitest run -> 10 passed',
+        artifacts: ['src/fix.ts'],
+      },
+      { ok: true, data: {} },
+    );
+    expect(body(withEvidence.request)).toEqual({
+      type: 'work_report',
+      state: 'ready',
+      summary: 'Fixed the bug',
+      evidence: 'npx vitest run -> 10 passed',
+      artifacts: ['src/fix.ts'],
+    });
+    expect(textOf(withEvidence.result)).toBe('已回报，任务已结束。结束本轮。');
   });
 
   test('work_report accepts only the delegated states and no question fields', async () => {
@@ -959,7 +1091,12 @@ describe("a delegated item's worker over IPC", () => {
       properties: Record<string, { enum?: string[] }>;
     };
     expect(schema.additionalProperties).toBe(false);
-    expect(Object.keys(schema.properties)).toEqual(['state', 'summary']);
+    expect(Object.keys(schema.properties)).toEqual([
+      'state',
+      'summary',
+      'evidence',
+      'artifacts',
+    ]);
     expect(
       (
         schema.properties.summary as {

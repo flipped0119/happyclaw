@@ -24,6 +24,7 @@ import {
   getAgentBuilderInputMessage,
   getChannelMount,
   getMessageChannelTurnContext,
+  getMessagesPage,
   getRegisteredGroup,
   getRegisteredGroupNames,
   getUserById,
@@ -68,10 +69,12 @@ import {
   getWorkItemByAgent,
   getWorkItemBySource,
   countOpenDelegatedWorkItems,
+  countWorkEvents,
   countWorkItemsByChannel,
   findSubscribedWorkItems,
   getWorkItemBySeq,
   hasDelegatedWorkItems,
+  listDelegatedWorkItems,
   listOpenDelegatedWorkItems,
   getWorkItemReply,
   hasWorkEvent,
@@ -105,6 +108,7 @@ import {
 import type { TeamMountView, WorkItemDetail } from './work-items.js';
 import {
   admitMessage,
+  clipWorkExcerpt,
   countImWords,
   DELEGATE_CONTEXT_CHAR_LIMIT,
   DELEGATE_FILES_LIMIT,
@@ -113,6 +117,11 @@ import {
   DELEGATED_OPEN_PER_SESSION,
   DELEGATED_OPEN_PER_WORKSPACE,
   DELEGATED_REPORT_STATES,
+  DELEGATION_DETAIL_DEFAULT_LIMIT,
+  DELEGATION_DETAIL_MESSAGE_LIMIT,
+  DELEGATION_ENDED_DEFAULT_LIMIT,
+  DELEGATION_ENDED_LIST_LIMIT,
+  deriveWorkEvidenceStatus,
   deriveWorkStage,
   imTextLimitError,
   parseTeamSettings,
@@ -121,12 +130,17 @@ import {
   TEAM_RULE_TEXT_LIMIT,
   TEAM_LANE_POLICY,
   teamLaneWithholdsTool,
+  WORK_ARTIFACT_CHAR_LIMIT,
+  WORK_ARTIFACTS_LIMIT,
+  WORK_EVIDENCE_CHAR_LIMIT,
   WORK_IPC_TYPES,
   WORK_NOTE_WORD_LIMIT,
   WORK_REPORT_STATES,
   WORK_SUMMARY_CHAR_LIMIT,
   WORK_TITLE_CHAR_LIMIT,
   isWorkItemWritable,
+  type DelegatedWorkDetail,
+  type DelegatedWorkMessageExcerpt,
   type DelegatedWorkSummary,
   type TeamRole,
   type TeamSettings,
@@ -134,6 +148,7 @@ import {
   type WorkDecisionKind,
   type WorkDelegateResult,
   type WorkItem,
+  type WorkItemOrigin,
   type WorkItemStatus,
   type WorkIpcType,
   type WorkItemView,
@@ -335,6 +350,7 @@ function toView(
     channelName:
       item.origin === 'team' ? (groupName(item.channelJid) ?? null) : null,
     originSessionName: originSessionOf(item)?.name ?? null,
+    evidenceStatus: deriveWorkEvidenceStatus(item),
   };
 }
 
@@ -736,11 +752,48 @@ function redeliverReportsToRouter(
   }
 }
 
+/** Read recent worker lane messages on demand (Context by Reference). */
+function readWorkerMessageExcerpts(
+  item: WorkItem,
+  rawLimit?: number,
+): DelegatedWorkMessageExcerpt[] {
+  const limit =
+    typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+      ? Math.min(
+          Math.max(Math.trunc(rawLimit), 1),
+          DELEGATION_DETAIL_MESSAGE_LIMIT,
+        )
+      : DELEGATION_DETAIL_DEFAULT_LIMIT;
+  const rows = getMessagesPage(
+    laneJidOf(item.workspaceJid, item.agentId),
+    undefined,
+    limit,
+  );
+  return rows.reverse().map((row) => ({
+    id: row.id,
+    role: row.is_from_me
+      ? 'assistant'
+      : row.sender === '__system__'
+        ? 'system'
+        : 'user',
+    senderName: row.sender_name || (row.is_from_me ? 'Worker' : 'HappyClaw'),
+    text: clipWorkExcerpt(row.content ?? '', 1200),
+    timestamp: row.timestamp,
+  }));
+}
+
 export function listWorkItemViews(
   workspaceJid: string,
-  options?: { status?: WorkItemStatus; limit?: number },
+  options?: {
+    status?: WorkItemStatus;
+    origin?: WorkItemOrigin;
+    limit?: number;
+  },
 ): WorkItemView[] {
-  const items = listWorkItems(workspaceJid, options);
+  const all = listWorkItems(workspaceJid, options);
+  const items = options?.origin
+    ? all.filter((item) => item.origin === options.origin)
+    : all;
   // One read for every name the list shows, not two per item.
   const names = getRegisteredGroupNames([
     ...new Set(
@@ -754,13 +807,21 @@ export function listWorkItemViews(
   return items.map((item) => toView(item, (jid) => names.get(jid)));
 }
 
-export function getWorkItemDetail(id: string): WorkItemDetail | undefined {
+export function getWorkItemDetail(
+  id: string,
+  options?: { includeMessages?: boolean; messageLimit?: number },
+): WorkItemDetail | undefined {
   const item = getWorkItem(id);
   if (!item) return undefined;
   return {
     item: toView(item),
     events: listWorkEvents(id),
     subscriptions: listWorkItemSubscriptions(id),
+    ...(options?.includeMessages
+      ? {
+          recentMessages: readWorkerMessageExcerpts(item, options.messageLimit),
+        }
+      : {}),
   };
 }
 
@@ -992,6 +1053,17 @@ export interface WorkIpcCaller {
    * `input` is that batch's last input (null when no batch is named).
    */
   ownerTurn?: (inputTurnId: string | null) => OwnerTurn | null;
+  /**
+   * True only when every input in the calling turn is a host-composed
+   * `work_item_input` and at least one is a `<work_report>` for `workItemId`.
+   * Allows one bounded automatic bounce-back when a `ready` report lacks
+   * verification evidence, without letting non-owner human messages bypass the
+   * owner gate.
+   */
+  reportTurnForItem?: (
+    inputTurnId: string | null,
+    workItemId: string,
+  ) => boolean;
 }
 
 /** The workspace owner's own turn, as the host judged it. */
@@ -2193,6 +2265,14 @@ const DELEGATION_ERRORS = {
   notFound: (item: string) => `没有找到这个后台任务：${item}。`,
   manageNotOwner:
     '只有工作区主人亲自发起的对话可以停止或跟进后台任务；请把用户的意思转告主人。',
+  workspaceScopeNotOwner:
+    '只有工作区主人亲自发起的对话可以查看整个工作区的后台任务。',
+  cannotReopenStopped:
+    '这个后台任务已被停止，不能重新打开；如需继续请重新派出一个后台任务。',
+  workerGone:
+    'Worker 会话已不存在，不能重新打开；如需继续请重新派出一个后台任务。',
+  evidenceBounceLimit:
+    '这个后台任务已经自动打回补证过一次，不再自动重试；请在汇总中向用户说明缺少验证证据，由用户决定是否继续补证。',
   worktree: '独立 worktree 会话暂不支持派出后台任务；请在当前会话里完成。',
   stoppedBeforeStart: '这个后台任务在 Worker 启动前已被停止，没有开始执行。',
 };
@@ -2629,9 +2709,11 @@ async function delegate(
   return { workItemId: item.id, seq: item.seq };
 }
 
-function handleWorkDelegations(caller: WorkIpcCaller): DelegatedWorkSummary[] {
-  const lane = requireDelegatingLane(caller, 'manage');
-  return listOpenDelegatedWorkItems(lane.agentId).map((item) => ({
+function toDelegatedSummary(
+  item: WorkItem,
+  options?: { includeOriginSessionName?: boolean },
+): DelegatedWorkSummary {
+  return {
     workItemId: item.id,
     seq: item.seq,
     title: item.title,
@@ -2639,7 +2721,115 @@ function handleWorkDelegations(caller: WorkIpcCaller): DelegatedWorkSummary[] {
     lastReport: item.lastReport,
     lastSummary: item.lastSummary,
     createdAt: item.createdAt,
-  }));
+    status: item.status,
+    outcome: item.outcome,
+    attention: item.attention,
+    lastEvidence: item.lastEvidence ?? null,
+    evidenceStatus: deriveWorkEvidenceStatus(item),
+    artifacts: item.artifacts ?? [],
+    updatedAt: item.updatedAt,
+    endedAt: item.endedAt,
+    ...(options?.includeOriginSessionName
+      ? { originSessionName: originSessionOf(item)?.name ?? null }
+      : {}),
+  };
+}
+
+/** Resolve `#seq` or id to a delegated item in `lane.workspaceJid`. */
+function findDelegatedItemRef(
+  workspaceJid: string,
+  ref: unknown,
+): { text: string; item: WorkItem | undefined } {
+  const text = typeof ref === 'number' ? String(ref) : stringField(ref).trim();
+  const seq = /^#?(\d+)$/.exec(text);
+  const item = seq
+    ? getWorkItemBySeq(workspaceJid, Number(seq[1]))
+    : getWorkItem(text);
+  return { text, item };
+}
+
+function handleWorkDelegations(
+  caller: WorkIpcCaller,
+  payload: Record<string, unknown> = {},
+): DelegatedWorkSummary[] | DelegatedWorkDetail {
+  const lane = requireDelegatingLane(caller, 'manage');
+  const inputTurnId = stringField(payload.inputTurnId) || null;
+  if (payload.item !== undefined && payload.item !== null) {
+    const { text, item } = findDelegatedItemRef(
+      lane.workspaceJid,
+      payload.item,
+    );
+    const sameSession =
+      !!item &&
+      item.origin === 'delegated' &&
+      item.originAgentId === lane.agentId;
+    const workspaceOwned =
+      !!item &&
+      item.origin === 'delegated' &&
+      item.workspaceJid === lane.workspaceJid &&
+      !!caller.ownerTurn?.(inputTurnId);
+    if (!item || (!sameSession && !workspaceOwned)) {
+      fail(DELEGATION_ERRORS.notFound(text));
+    }
+    const events = listWorkEvents(item.id, 50);
+    const requestEvent = events.find(
+      (event) =>
+        event.kind === 'input' &&
+        event.triggerMessageId === item.sourceMessageId,
+    );
+    const messageLimit =
+      typeof payload.limit === 'number' && Number.isFinite(payload.limit)
+        ? payload.limit
+        : DELEGATION_DETAIL_DEFAULT_LIMIT;
+    return {
+      item: {
+        ...toDelegatedSummary(item, { includeOriginSessionName: !sameSession }),
+        workerSessionId: item.agentId,
+        task: requestEvent?.text ?? null,
+      },
+      events,
+      recentMessages: readWorkerMessageExcerpts(item, messageLimit),
+    };
+  }
+
+  const scope = payload.scope === 'workspace' ? 'workspace' : 'session';
+  if (scope === 'workspace') {
+    if (!caller.ownerTurn?.(inputTurnId)) {
+      fail(DELEGATION_ERRORS.workspaceScopeNotOwner);
+    }
+  }
+  const includeEnded = payload.includeEnded === true;
+  const endedLimit =
+    typeof payload.limit === 'number' && Number.isFinite(payload.limit)
+      ? Math.min(
+          Math.max(Math.trunc(payload.limit), 1),
+          DELEGATION_ENDED_LIST_LIMIT,
+        )
+      : DELEGATION_ENDED_DEFAULT_LIMIT;
+
+  const openItems =
+    scope === 'workspace'
+      ? listDelegatedWorkItems({
+          workspaceJid: lane.workspaceJid,
+          status: 'open',
+          limit: 50,
+        })
+      : listOpenDelegatedWorkItems(lane.agentId);
+  const endedItems = includeEnded
+    ? listDelegatedWorkItems({
+        ...(scope === 'workspace'
+          ? { workspaceJid: lane.workspaceJid }
+          : { originAgentId: lane.agentId }),
+        status: 'ended',
+        limit: endedLimit,
+      })
+    : [];
+
+  return [...openItems, ...endedItems].map((item) =>
+    toDelegatedSummary(item, {
+      includeOriginSessionName: scope === 'workspace',
+    }),
+  );
 }
 
 function handleWorkStop(
@@ -2650,11 +2840,90 @@ function handleWorkStop(
   return {};
 }
 
-function handleWorkFollowup(
+function parseReportArtifacts(value: unknown): string[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (
+    !Array.isArray(value) ||
+    value.some((entry) => typeof entry !== 'string')
+  ) {
+    fail('artifacts must be a list of strings.');
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of value as string[]) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if ([...trimmed].length > WORK_ARTIFACT_CHAR_LIMIT) {
+      fail(
+        `each artifact is limited to ${WORK_ARTIFACT_CHAR_LIMIT} characters.`,
+      );
+    }
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  if (out.length > WORK_ARTIFACTS_LIMIT) {
+    fail(`artifacts is limited to ${WORK_ARTIFACTS_LIMIT} items.`);
+  }
+  return out;
+}
+
+function formatDelegatedReportText(
+  summary: string,
+  evidence: string | null,
+  artifacts: string[],
+): string {
+  const parts = [summary];
+  if (evidence) parts.push(`【验证证据】\n${evidence}`);
+  if (artifacts.length > 0) {
+    parts.push(
+      `【产物引用】\n${artifacts.map((entry) => `- ${entry}`).join('\n')}`,
+    );
+  }
+  return parts.join('\n\n');
+}
+
+async function handleWorkFollowup(
   caller: WorkIpcCaller,
   payload: Record<string, unknown>,
-): Record<string, never> {
-  const item = requireOpenDelegatedItem(caller, payload);
+): Promise<Record<string, never>> {
+  const lane = requireDelegatingLane(caller, 'manage');
+  if (payload.reopen !== undefined && typeof payload.reopen !== 'boolean') {
+    fail('reopen must be a boolean.');
+  }
+  const reopen = payload.reopen === true;
+  const inputTurnId = stringField(payload.inputTurnId) || null;
+  const isOwnerTurn = !!caller.ownerTurn?.(inputTurnId);
+
+  const { text: refText, item } = findDelegatedItemRef(
+    lane.workspaceJid,
+    payload.item,
+  );
+  if (
+    !item ||
+    item.origin !== 'delegated' ||
+    item.originAgentId !== lane.agentId
+  ) {
+    if (!isOwnerTurn) fail(DELEGATION_ERRORS.manageNotOwner);
+    fail(DELEGATION_ERRORS.notFound(refText));
+  }
+
+  let autoEvidenceBounce = false;
+  if (!isOwnerTurn) {
+    const canAutoBounce =
+      reopen &&
+      item.status === 'ended' &&
+      item.outcome === 'completed' &&
+      deriveWorkEvidenceStatus(item) === 'missing' &&
+      item.mandate.requesterIsOwner &&
+      caller.reportTurnForItem?.(inputTurnId, item.id) === true;
+    if (!canAutoBounce) fail(DELEGATION_ERRORS.manageNotOwner);
+    if (countWorkEvents(item.id, 'resume', 'evidence_bounce') >= 1) {
+      fail(DELEGATION_ERRORS.evidenceBounceLimit);
+    }
+    autoEvidenceBounce = true;
+  }
+
   const message = requireText(
     payload.message,
     'message',
@@ -2664,6 +2933,124 @@ function handleWorkFollowup(
     fail('steer must be a boolean.');
   }
   const steer = payload.steer === true;
+
+  if (item.status === 'ended') {
+    if (!reopen) fail(DELEGATION_ERRORS.ended);
+    if (item.outcome === 'stopped') fail(DELEGATION_ERRORS.cannotReopenStopped);
+    if (!hasWorkerSession(item)) fail(DELEGATION_ERRORS.workerGone);
+    return delegationLocks.withLocks([lane.workspaceJid], () => {
+      const current = getWorkItem(item.id);
+      if (
+        !current ||
+        current.origin !== 'delegated' ||
+        current.originAgentId !== lane.agentId
+      ) {
+        fail(DELEGATION_ERRORS.notFound(refText));
+      }
+      if (current.status === 'ended') {
+        if (current.outcome === 'stopped') {
+          fail(DELEGATION_ERRORS.cannotReopenStopped);
+        }
+        if (!hasWorkerSession(current)) fail(DELEGATION_ERRORS.workerGone);
+        if (
+          autoEvidenceBounce &&
+          countWorkEvents(current.id, 'resume', 'evidence_bounce') >= 1
+        ) {
+          fail(DELEGATION_ERRORS.evidenceBounceLimit);
+        }
+        if (
+          countOpenDelegatedWorkItems({ originAgentId: lane.agentId }) >=
+            DELEGATED_OPEN_PER_SESSION ||
+          countOpenDelegatedWorkItems({ workspaceJid: lane.workspaceJid }) >=
+            DELEGATED_OPEN_PER_WORKSPACE
+        ) {
+          fail(DELEGATION_ERRORS.limit);
+        }
+        const owner = lane.workspace.created_by
+          ? getUserById(lane.workspace.created_by)
+          : undefined;
+        if (
+          !owner ||
+          owner.status !== 'active' ||
+          !checkBillingAccessFresh(owner.id, owner.role).allowed
+        ) {
+          fail(DELEGATION_ERRORS.billing);
+        }
+        const reopened = patchItem(current, {
+          status: 'open',
+          outcome: null,
+          endedAt: null,
+          attention: null,
+          lastReport: 'progress',
+        });
+        recordWorkEvent({
+          workItemId: current.id,
+          kind: 'resume',
+          state: autoEvidenceBounce ? 'evidence_bounce' : 'followup_reopen',
+          text: message,
+          now: now(),
+        });
+        const eventId = recordWorkEvent({
+          workItemId: current.id,
+          kind: 'input',
+          text: message,
+          now: now(),
+        });
+        injectTeamInput({
+          workspaceJid: current.workspaceJid,
+          agentId: current.agentId,
+          messageId: `work-followup-${current.id}-${eventId}`,
+          content: message,
+          item: {
+            tag: 'work_followup',
+            attrs: [
+              ['item', `#${current.seq}`],
+              ['id', current.id],
+              ['origin', 'delegated'],
+              ['reopen', 'true'],
+            ],
+            facts: { workItemId: current.id },
+          },
+          ...(steer ? { mode: 'steer' as const } : {}),
+        });
+        broadcast(reopened);
+        return {};
+      }
+      const eventId = recordWorkEvent({
+        workItemId: current.id,
+        kind: 'input',
+        text: message,
+        now: now(),
+      });
+      const updated =
+        current.attention || current.lastReport === 'blocked'
+          ? patchItem(current, {
+              attention: null,
+              ...(current.lastReport === 'blocked'
+                ? { lastReport: 'progress' as const }
+                : {}),
+            })
+          : current;
+      injectTeamInput({
+        workspaceJid: current.workspaceJid,
+        agentId: current.agentId,
+        messageId: `work-followup-${current.id}-${eventId}`,
+        content: message,
+        item: {
+          tag: 'work_followup',
+          attrs: [
+            ['item', `#${current.seq}`],
+            ['id', current.id],
+            ['origin', 'delegated'],
+          ],
+          facts: { workItemId: current.id },
+        },
+        ...(steer ? { mode: 'steer' as const } : {}),
+      });
+      broadcast(updated);
+      return {};
+    });
+  }
   const eventId = recordWorkEvent({
     workItemId: item.id,
     kind: 'input',
@@ -2723,7 +3110,24 @@ function handleDelegatedReport(
       `summary is limited to ${WORK_SUMMARY_CHAR_LIMIT} characters; put a longer result in a file and give its path.`,
     );
   }
-  const patch: WorkItemPatch = { lastReport: state, lastSummary: summary };
+  const evidence = boundedText(
+    payload.evidence,
+    'evidence',
+    WORK_EVIDENCE_CHAR_LIMIT,
+  );
+  const artifacts = parseReportArtifacts(payload.artifacts);
+  const patch: WorkItemPatch = {
+    lastReport: state,
+    lastSummary: summary,
+    ...(payload.evidence !== undefined
+      ? { lastEvidence: evidence }
+      : state === 'ready'
+        ? { lastEvidence: null }
+        : {}),
+    ...(artifacts !== undefined
+      ? { artifacts: artifacts.length > 0 ? artifacts : null }
+      : {}),
+  };
   let updated: WorkItem;
   if (state === 'ready') {
     updated = endItem(item, 'completed', { ...patch, attention: null });
@@ -2734,9 +3138,14 @@ function handleDelegatedReport(
   } else {
     updated = patchItem(item, patch);
   }
-  const eventId = recordReport(item, state, summary);
+  const reportText = formatDelegatedReportText(
+    summary,
+    evidence,
+    artifacts ?? [],
+  );
+  const eventId = recordReport(item, state, reportText);
   if (state !== 'progress') {
-    reportToOrigin(updated, { eventId, state, text: summary });
+    reportToOrigin(updated, { eventId, state, text: reportText });
   }
   broadcast(updated);
   return {};
@@ -2761,6 +3170,18 @@ function reportToOrigin(
     );
     return;
   }
+  const attrs: [string, string][] = [
+    ['item', `#${item.seq}`],
+    ['id', item.id],
+    ['title', item.title],
+    ['state', report.state],
+  ];
+  if (report.state === 'ready') {
+    attrs.push(['evidence', deriveWorkEvidenceStatus(item)]);
+  }
+  if ((item.artifacts ?? []).length > 0) {
+    attrs.push(['artifacts', item.artifacts!.join(', ')]);
+  }
   injectTeamInput({
     workspaceJid: item.workspaceJid,
     agentId: origin.id,
@@ -2774,12 +3195,7 @@ function reportToOrigin(
       : null,
     item: {
       tag: 'work_report',
-      attrs: [
-        ['item', `#${item.seq}`],
-        ['id', item.id],
-        ['title', item.title],
-        ['state', report.state],
-      ],
+      attrs,
       facts: { workItemId: item.id },
     },
   });
@@ -2953,13 +3369,13 @@ export async function handleWorkIpc(
         data = await handleWorkDelegate(caller, request);
         break;
       case 'work_delegations':
-        data = handleWorkDelegations(caller);
+        data = handleWorkDelegations(caller, request);
         break;
       case 'work_stop':
         data = handleWorkStop(caller, request);
         break;
       case 'work_followup':
-        data = handleWorkFollowup(caller, request);
+        data = await handleWorkFollowup(caller, request);
         break;
       default:
         fail('Unknown team tool.');

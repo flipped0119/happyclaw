@@ -92,6 +92,8 @@ export function initWorkItemStore(db: SqliteDatabase | null): void {
       outcome TEXT,
       last_report TEXT,
       last_summary TEXT,
+      last_evidence TEXT,
+      artifacts_json TEXT,
       attention TEXT,
       attention_message_id TEXT,
       approved_at TEXT,
@@ -186,6 +188,9 @@ export function initWorkItemStore(db: SqliteDatabase | null): void {
   );
   ensureColumn(db, 'work_items', 'origin_agent_id', 'TEXT');
   ensureColumn(db, 'work_items', 'origin_input_id', 'TEXT');
+  // Lead-style delegation enhancements: verification evidence & artifact refs.
+  ensureColumn(db, 'work_items', 'last_evidence', 'TEXT');
+  ensureColumn(db, 'work_items', 'artifacts_json', 'TEXT');
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_work_items_origin_agent
       ON work_items(origin_agent_id, status);
@@ -313,6 +318,8 @@ interface WorkItemRow {
   outcome: string | null;
   last_report: string | null;
   last_summary: string | null;
+  last_evidence: string | null;
+  artifacts_json: string | null;
   attention: string | null;
   attention_message_id: string | null;
   approved_at: string | null;
@@ -322,6 +329,18 @@ interface WorkItemRow {
   origin: string;
   origin_agent_id: string | null;
   origin_input_id: string | null;
+}
+
+function parseArtifacts(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((entry): entry is string => typeof entry === 'string')
+      : [];
+  } catch {
+    return [];
+  }
 }
 
 function mapItem(row: WorkItemRow): WorkItem {
@@ -345,6 +364,8 @@ function mapItem(row: WorkItemRow): WorkItem {
     outcome: (row.outcome ?? null) as WorkItemOutcome,
     lastReport: (row.last_report ?? null) as WorkReportState | null,
     lastSummary: row.last_summary,
+    lastEvidence: row.last_evidence ?? null,
+    artifacts: parseArtifacts(row.artifacts_json),
     attention: row.attention,
     attentionMessageId: row.attention_message_id,
     approvedAt: row.approved_at,
@@ -513,6 +534,42 @@ export function listOpenDelegatedWorkItems(originAgentId?: string): WorkItem[] {
   return rows.map(mapItem);
 }
 
+/**
+ * Delegated items of one session or workspace, optionally filtered by status,
+ * newest first.
+ */
+export function listDelegatedWorkItems(options: {
+  originAgentId?: string;
+  workspaceJid?: string;
+  status?: WorkItemStatus;
+  limit?: number;
+}): WorkItem[] {
+  const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
+  const clauses = ["origin = 'delegated'"];
+  const params: unknown[] = [];
+  if (options.originAgentId) {
+    clauses.push('origin_agent_id = ?');
+    params.push(options.originAgentId);
+  }
+  if (options.workspaceJid) {
+    clauses.push('workspace_jid = ?');
+    params.push(options.workspaceJid);
+  }
+  if (options.status) {
+    clauses.push('status = ?');
+    params.push(options.status);
+  }
+  const order =
+    options.status === 'ended'
+      ? 'COALESCE(ended_at, updated_at) DESC, seq DESC'
+      : 'updated_at DESC, seq DESC';
+  params.push(limit);
+  const rows = stmt(
+    `SELECT * FROM work_items WHERE ${clauses.join(' AND ')} ORDER BY ${order} LIMIT ?`,
+  ).all(...params) as WorkItemRow[];
+  return rows.map(mapItem);
+}
+
 /** Whether a session ever delegated an item, open or ended. */
 export function hasDelegatedWorkItems(originAgentId: string): boolean {
   return !!stmt(
@@ -553,6 +610,8 @@ export interface WorkItemPatch {
   outcome?: WorkItemOutcome;
   lastReport?: WorkReportState | null;
   lastSummary?: string | null;
+  lastEvidence?: string | null;
+  artifacts?: string[] | null;
   attention?: string | null;
   attentionMessageId?: string | null;
   approvedAt?: string | null;
@@ -565,6 +624,8 @@ const PATCH_COLUMNS: Record<keyof WorkItemPatch, string> = {
   outcome: 'outcome',
   lastReport: 'last_report',
   lastSummary: 'last_summary',
+  lastEvidence: 'last_evidence',
+  artifacts: 'artifacts_json',
   attention: 'attention',
   attentionMessageId: 'attention_message_id',
   approvedAt: 'approved_at',
@@ -584,7 +645,13 @@ export function updateWorkItem(
   ][]) {
     if (patch[key] === undefined) continue;
     sets.push(`${column} = ?`);
-    values.push(patch[key]);
+    values.push(
+      key === 'artifacts'
+        ? patch.artifacts
+          ? JSON.stringify(patch.artifacts)
+          : null
+        : patch[key],
+    );
   }
   sets.push('updated_at = ?');
   values.push(now, id);
@@ -701,6 +768,24 @@ export function hasWorkEvent(
   return !!stmt(
     'SELECT 1 FROM work_item_events WHERE work_item_id = ? AND kind = ? AND trigger_message_id = ? LIMIT 1',
   ).get(workItemId, kind, triggerMessageId);
+}
+
+/** Count events of `kind` (and optional `state`) for an item. */
+export function countWorkEvents(
+  workItemId: string,
+  kind: WorkEventKind,
+  state?: string,
+): number {
+  const row = (
+    state !== undefined
+      ? stmt(
+          'SELECT COUNT(*) AS n FROM work_item_events WHERE work_item_id = ? AND kind = ? AND state = ?',
+        ).get(workItemId, kind, state)
+      : stmt(
+          'SELECT COUNT(*) AS n FROM work_item_events WHERE work_item_id = ? AND kind = ?',
+        ).get(workItemId, kind)
+  ) as { n: number };
+  return row.n;
 }
 
 /** The item's last report that is not an undelivered marker, if any. */

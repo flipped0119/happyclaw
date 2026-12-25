@@ -30,6 +30,9 @@ import {
 import {
   DELEGATED_REPORT_STATES,
   TEAM_IM_WORD_LIMIT,
+  WORK_ARTIFACT_CHAR_LIMIT,
+  WORK_ARTIFACTS_LIMIT,
+  WORK_EVIDENCE_CHAR_LIMIT,
   WORK_NOTE_WORD_LIMIT,
   WORK_REPORT_STATES,
   WORK_SUMMARY_CHAR_LIMIT,
@@ -431,9 +434,9 @@ function delegatedWorkerTools(call: WorkIpcCall): SdkMcpToolDefinition<any>[] {
       'work_report',
       `向派出这个任务的会话回报；只有它看得到，由它转述给用户。
 - progress：内部记录进展，不唤醒任何人。
-- ready：任务完成并已核实，任务随之结束。summary 写成能直接转述的结论：结果、要点、产物路径、实际做过的检查。
-- blocked：需要用户决定或提供什么才能继续。summary 把问题和可选项写清楚，然后结束本轮；回答会作为 <work_followup> 输入回来。
-- failed：试过但没做成，任务随之结束。写清失败原因和试过什么。
+- ready：任务完成并已核实，任务随之结束。summary 写精简结论与要点；必须在 evidence 中写明验证证据（实际执行了哪些命令/测试、观测到的关键结果，或明确说明未验证/跳过的原因）；关键产物路径写进 artifacts。缺少 evidence 的 ready 回报会被显式标出并可能被打回补证。
+- blocked：需要用户决定或提供什么才能继续。summary 把问题、可选项及各选项后果写清楚，然后结束本轮；回答会作为 <work_followup> 输入回来。
+- failed：试过但没做成，任务随之结束。写清失败原因、试过什么以及已产出的部分（如有）。
 如实回报：没完成的草稿不是 ready，失败就报 failed。`,
       strict({
         state: z.enum(DELEGATED_REPORT_STATES),
@@ -443,10 +446,38 @@ function delegatedWorkerTools(call: WorkIpcCall): SdkMcpToolDefinition<any>[] {
           .min(1)
           .max(WORK_SUMMARY_CHAR_LIMIT)
           .describe(
-            `给派出任务的会话看的事实：结论、要点、产物路径、实际做过的检查。最多 ${WORK_SUMMARY_CHAR_LIMIT} 字；更长的结果写进工作目录里的文件，这里给结论和路径。`,
+            `给派出任务的会话看的精简结论与要点。最多 ${WORK_SUMMARY_CHAR_LIMIT} 字；更长的结果写进工作目录里的文件，这里只给结论并把路径放进 artifacts。`,
+          ),
+        evidence: z
+          .string()
+          .trim()
+          .max(WORK_EVIDENCE_CHAR_LIMIT)
+          .optional()
+          .describe(
+            `验证证据（state="ready" 时必填）：写明实际执行的命令/测试与观测结果，或说明无法验证/跳过的原因，最多 ${WORK_EVIDENCE_CHAR_LIMIT} 字`,
+          ),
+        artifacts: z
+          .array(z.string().trim().min(1).max(WORK_ARTIFACT_CHAR_LIMIT))
+          .max(WORK_ARTIFACTS_LIMIT)
+          .optional()
+          .describe(
+            `产物引用列表：改动或生成的文件路径（相对工作目录）、提交或 PR 链接，最多 ${WORK_ARTIFACTS_LIMIT} 项`,
           ),
       }),
-      async (args) => send('work_report', args, () => REPORTED[args.state]),
+      async ({ state, summary, evidence, artifacts }) =>
+        send(
+          'work_report',
+          {
+            state,
+            summary,
+            ...(evidence ? { evidence } : {}),
+            ...(artifacts?.length ? { artifacts } : {}),
+          },
+          () =>
+            state === 'ready' && !evidence
+              ? '已回报，任务已结束（未填写 evidence 验证证据，主会话会显式标出缺证并可能打回补证）。结束本轮。'
+              : REPORTED[state],
+        ),
     ),
   ];
 }

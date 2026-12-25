@@ -35,6 +35,7 @@ import { openWorkspaceSession } from '../../lib/chat-navigation';
 import { useWorkItemsStore } from '../../stores/work-items';
 import { extractErrorMessage } from '../../utils/error';
 import {
+  deriveWorkEvidenceStatus,
   isWorkItemWritable,
   type WorkItemView,
   type WorkReportState,
@@ -76,6 +77,7 @@ export function WorkItemDetail({
 
   const open = item.status === 'open';
   const delegated = isDelegated(item);
+  const evidenceStatus = item.evidenceStatus ?? deriveWorkEvidenceStatus(item);
   const canApprove = open && !isWorkItemWritable(item);
   const words = workOriginWords(item);
   const variant = workStageVariant(item);
@@ -197,6 +199,15 @@ export function WorkItemDetail({
           </Callout>
         )}
 
+        {delegated && evidenceStatus === 'missing' && (
+          <Callout tone="warning" role="status">
+            <span className="break-words">
+              缺少验证证据：Worker
+              报完成时未提供实际执行的检查命令与结果，可在主会话中要求补证。
+            </span>
+          </Callout>
+        )}
+
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-body">
           {delegated ? (
             <>
@@ -258,6 +269,28 @@ export function WorkItemDetail({
             </>
           )}
         </dl>
+
+        {item.lastEvidence && (
+          <section className="space-y-2">
+            <h2 className="text-label font-medium text-foreground">验证证据</h2>
+            <blockquote className="border-l-2 border-surface-border pl-3 text-body break-words whitespace-pre-wrap text-foreground">
+              {item.lastEvidence}
+            </blockquote>
+          </section>
+        )}
+
+        {item.artifacts && item.artifacts.length > 0 && (
+          <section className="space-y-2">
+            <h2 className="text-label font-medium text-foreground">
+              产物引用 · {item.artifacts.length}
+            </h2>
+            <ul className="space-y-0.5 text-caption break-all text-muted-foreground">
+              {item.artifacts.map((artifact) => (
+                <li key={artifact}>{artifact}</li>
+              ))}
+            </ul>
+          </section>
+        )}
 
         <section className="space-y-2">
           <h2 className="text-label font-medium text-foreground">

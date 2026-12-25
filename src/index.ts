@@ -9621,6 +9621,38 @@ function ownerTurnOf(
     : null;
 }
 
+/**
+ * True only when every input in the delivered turn batch is a host-composed
+ * `work_item_input` and at least one is a `<work_report>` for `workItemId`.
+ */
+function reportTurnForItemOf(
+  sourceGroup: string,
+  ipcAgentId: string,
+  inputTurnId: string | null,
+  workItemId: string,
+): boolean {
+  if (!inputTurnId) return false;
+  const turnScope = agentBuilderTurnScope(sourceGroup, ipcAgentId);
+  const turns = activeAgentBuilderTurns.deliveredTurnsThrough(
+    turnScope,
+    inputTurnId,
+  );
+  if (turns.length === 0) return false;
+  let matchedItem = false;
+  for (const turn of turns) {
+    const row = getAgentBuilderInputMessage(turn.chatJid, turn.messageId);
+    if (!row || row.source_kind !== 'work_item_input') return false;
+    const header = readTeamInput(row.attachments);
+    if (
+      header?.tag === 'work_report' &&
+      header.facts?.workItemId === workItemId
+    ) {
+      matchedItem = true;
+    }
+  }
+  return matchedItem;
+}
+
 async function processTaskIpc(
   data: {
     type: string;
@@ -9870,6 +9902,8 @@ async function processTaskIpc(
         agentId: ipcAgentId,
         ownerTurn: (inputTurnId) =>
           ownerTurnOf(sourceGroup, sourceGroupEntry, ipcAgentId, inputTurnId),
+        reportTurnForItem: (inputTurnId, workItemId) =>
+          reportTurnForItemOf(sourceGroup, ipcAgentId, inputTurnId, workItemId),
       },
       data as unknown as { type: string } & Record<string, unknown>,
     ).then((result) =>

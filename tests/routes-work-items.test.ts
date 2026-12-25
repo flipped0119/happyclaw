@@ -343,11 +343,21 @@ describe('work items', () => {
     });
     const detail = await call('GET', '/api/work-items/wi-d');
     expect(detail.status).toBe(200);
+    expect(service.getWorkItemDetail).toHaveBeenCalledWith('wi-d', undefined);
     expect(detail.body.item).toMatchObject({
       origin: 'delegated',
       originAgentId: 'main-1',
       originInputId: 'in-1',
       originSessionName: '主会话',
+    });
+    const withMessages = await call(
+      'GET',
+      '/api/work-items/wi-d?includeMessages=1&messageLimit=8',
+    );
+    expect(withMessages.status).toBe(200);
+    expect(service.getWorkItemDetail).toHaveBeenCalledWith('wi-d', {
+      includeMessages: true,
+      messageLimit: 8,
     });
     service.stopWorkItem.mockResolvedValue({
       ...delegated,
@@ -369,6 +379,60 @@ describe('work items', () => {
     expect((await call('POST', '/api/work-items/wi-d/stop')).status).toBe(403);
     expect(service.stopWorkItem).not.toHaveBeenCalled();
     as('alice');
+  });
+
+  test('workspace work-items supports origin filter and digest=1 action grouping', async () => {
+    service.listWorkItemViews.mockReturnValue([
+      item({
+        id: 'wi-b',
+        origin: 'delegated',
+        status: 'open',
+        stage: 'answer',
+        lastReport: 'blocked',
+        attention: '需要确认',
+      }),
+      item({
+        id: 'wi-r',
+        origin: 'delegated',
+        status: 'ended',
+        outcome: 'completed',
+        stage: 'ended',
+        lastReport: 'ready',
+      }),
+      item({
+        id: 'wi-f',
+        origin: 'delegated',
+        status: 'ended',
+        outcome: 'failed',
+        stage: 'ended',
+        lastReport: 'failed',
+      }),
+    ]);
+    const res = await call(
+      'GET',
+      `/api/workspaces/${enc(ALICE)}/work-items?origin=delegated&digest=1`,
+    );
+    expect(res.status).toBe(200);
+    expect(service.listWorkItemViews).toHaveBeenCalledWith(ALICE, {
+      status: undefined,
+      origin: 'delegated',
+      limit: undefined,
+    });
+    expect(res.body.digest.counts).toEqual({
+      needs_you: 1,
+      running: 0,
+      ready: 1,
+      problem: 1,
+      total: 3,
+    });
+    expect(
+      (
+        await call(
+          'GET',
+          `/api/workspaces/${enc(ALICE)}/work-items?origin=bogus`,
+        )
+      ).status,
+    ).toBe(400);
   });
 
   test('list filters are validated', async () => {

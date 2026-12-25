@@ -263,6 +263,10 @@ export interface WorkItem {
   outcome: WorkItemOutcome;
   lastReport: WorkReportState | null;
   lastSummary: string | null;
+  /** Verification evidence from the latest report (commands/results or skip reason). */
+  lastEvidence?: string | null;
+  /** Artifact references (paths, commits, links) reported by the worker. */
+  artifacts?: string[];
   /** A question waiting for a person, set by `work_report.human_action`. */
   attention: string | null;
   /** The message that raised the question, when one did. */
@@ -509,6 +513,137 @@ export const DELEGATED_REPORT_STATES = [
 
 /** A `work_report.summary`, in characters. */
 export const WORK_SUMMARY_CHAR_LIMIT = 4000;
+/** `work_report.evidence`, in characters. */
+export const WORK_EVIDENCE_CHAR_LIMIT = 2000;
+/** `work_report.artifacts`: max number of artifact references. */
+export const WORK_ARTIFACTS_LIMIT = 20;
+/** Each `work_report.artifacts` entry, in characters. */
+export const WORK_ARTIFACT_CHAR_LIMIT = 300;
+/** Max recent worker messages returned when reading an item on demand. */
+export const DELEGATION_DETAIL_MESSAGE_LIMIT = 30;
+/** Default recent worker messages returned when reading an item on demand. */
+export const DELEGATION_DETAIL_DEFAULT_LIMIT = 10;
+/** Max recent ended items included in a delegation digest. */
+export const DELEGATION_ENDED_LIST_LIMIT = 20;
+/** Default recent ended items included in a delegation digest. */
+export const DELEGATION_ENDED_DEFAULT_LIMIT = 10;
+
+/**
+ * Verification evidence state for a work item's latest report:
+ * - `present`: the worker supplied explicit verification evidence.
+ * - `missing`: the worker reported `ready` without verification evidence.
+ * - `not_applicable`: not a `ready` report and no evidence recorded.
+ */
+export type WorkEvidenceStatus = 'present' | 'missing' | 'not_applicable';
+
+export function deriveWorkEvidenceStatus(
+  item: Pick<WorkItem, 'lastReport' | 'lastEvidence'>,
+): WorkEvidenceStatus {
+  if (typeof item.lastEvidence === 'string' && item.lastEvidence.trim()) {
+    return 'present';
+  }
+  if (item.lastReport === 'ready') return 'missing';
+  return 'not_applicable';
+}
+
+/**
+ * Action-oriented digest bucket (Alma Lead "One Digest" grouping):
+ * - `needs_you`: open item waiting for a human decision/answer (`blocked` / `answer` / `approval`)
+ * - `running`: open item still in progress (`working` / `idle`)
+ * - `ready`: completed item (`ended` + `completed`)
+ * - `problem`: failed or stopped item (`failed` / `stopped`)
+ */
+export type WorkDigestBucket = 'needs_you' | 'ready' | 'running' | 'problem';
+
+export const WORK_DIGEST_BUCKET_ORDER = [
+  'needs_you',
+  'running',
+  'ready',
+  'problem',
+] as const satisfies readonly WorkDigestBucket[];
+
+export function deriveDelegatedDigestBucket(
+  item: Pick<WorkItem, 'status' | 'outcome' | 'lastReport' | 'attention'> & {
+    stage?: WorkStage;
+  },
+): WorkDigestBucket {
+  if (item.status === 'ended') {
+    if (item.outcome === 'failed' || item.outcome === 'stopped') {
+      return 'problem';
+    }
+    return 'ready';
+  }
+  if (
+    item.stage === 'answer' ||
+    item.stage === 'blocked' ||
+    item.stage === 'approval' ||
+    item.lastReport === 'blocked' ||
+    !!item.attention
+  ) {
+    return 'needs_you';
+  }
+  if (item.stage === 'failed' || item.lastReport === 'failed') {
+    return 'problem';
+  }
+  return 'running';
+}
+
+/**
+ * Group items into action-oriented digest buckets, preserving input order
+ * within each bucket.
+ */
+export function buildDelegatedDigest<
+  T extends Pick<
+    WorkItem,
+    'status' | 'outcome' | 'lastReport' | 'attention'
+  > & {
+    stage?: WorkStage;
+  },
+>(
+  items: readonly T[],
+): {
+  counts: Record<WorkDigestBucket, number> & { total: number };
+  groups: Record<WorkDigestBucket, T[]>;
+} {
+  const groups: Record<WorkDigestBucket, T[]> = {
+    needs_you: [],
+    running: [],
+    ready: [],
+    problem: [],
+  };
+  for (const item of items) {
+    groups[deriveDelegatedDigestBucket(item)].push(item);
+  }
+  return {
+    counts: {
+      needs_you: groups.needs_you.length,
+      running: groups.running.length,
+      ready: groups.ready.length,
+      problem: groups.problem.length,
+      total: items.length,
+    },
+    groups,
+  };
+}
+
+/**
+ * Clip a long text by keeping its start (1/3) and end (2/3), since reports
+ * put verification outcomes and questions at the end. Surrogate-pair safe.
+ */
+export function clipWorkExcerpt(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  const chars = [...trimmed];
+  if (chars.length <= maxChars) return trimmed;
+  const mark = '\n[…]\n';
+  const budget = Math.max(maxChars - mark.length, 6);
+  const head = Math.floor(budget / 3);
+  const tail = budget - head;
+  return (
+    chars.slice(0, head).join('').trimEnd() +
+    mark +
+    chars.slice(-tail).join('').trimStart()
+  );
+}
 
 /** Open delegated items one session may have at a time. */
 export const DELEGATED_OPEN_PER_SESSION = 3;
@@ -552,9 +687,11 @@ export interface WorkFollowupRequest {
   item: string;
   /** Passed to the worker as its next input (an answer, a correction). */
   message: string;
+  /** Reopen an ended (completed/failed) item to request verification or fixes. */
+  reopen?: boolean;
 }
 
-/** `work_delegations`: the open items this session delegated, newest first. */
+/** `work_delegations`: delegated items (open, and optionally recently ended). */
 export interface DelegatedWorkSummary {
   workItemId: string;
   seq: number;
@@ -563,6 +700,34 @@ export interface DelegatedWorkSummary {
   lastReport: WorkReportState | null;
   lastSummary: string | null;
   createdAt: string;
+  status?: WorkItemStatus;
+  outcome?: WorkItemOutcome;
+  attention?: string | null;
+  lastEvidence?: string | null;
+  evidenceStatus?: WorkEvidenceStatus;
+  artifacts?: string[];
+  updatedAt?: string;
+  endedAt?: string | null;
+  originSessionName?: string | null;
+}
+
+/** One clipped message from a worker session's transcript (Context by Reference). */
+export interface DelegatedWorkMessageExcerpt {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  senderName: string;
+  text: string;
+  timestamp: string;
+}
+
+/** `work_delegations(item=...)`: on-demand detail for a single delegated item. */
+export interface DelegatedWorkDetail {
+  item: DelegatedWorkSummary & {
+    workerSessionId: string;
+    task: string | null;
+  };
+  events: WorkEvent[];
+  recentMessages: DelegatedWorkMessageExcerpt[];
 }
 
 // ── Web ────────────────────────────────────────────────────────────────
@@ -573,6 +738,8 @@ export interface WorkItemView extends WorkItem {
   channelName: string | null;
   /** delegated: the delegating session's name, while it exists. */
   originSessionName: string | null;
+  /** Derived verification evidence state for the latest report. */
+  evidenceStatus?: WorkEvidenceStatus;
 }
 
 export type WorkEventKind =
@@ -612,6 +779,8 @@ export interface WorkItemDetail {
   item: WorkItemView;
   events: WorkEvent[];
   subscriptions: { channelJid: string; subKey: string }[];
+  /** Present when requested with `?includeMessages=1`. */
+  recentMessages?: DelegatedWorkMessageExcerpt[];
 }
 
 /** WebSocket: a work item changed; the Web refetches or merges it. */

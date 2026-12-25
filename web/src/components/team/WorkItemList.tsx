@@ -15,6 +15,7 @@ import {
   workStageVariant,
 } from '../../lib/team-mode';
 import {
+  deriveWorkEvidenceStatus,
   isWorkItemWritable,
   stageNeedsPerson,
   type WorkDecision,
@@ -72,6 +73,9 @@ function WorkItemRow({
 }) {
   const ended = item.status === 'ended';
   const readOnly = !ended && !isWorkItemWritable(item);
+  const missingEvidence =
+    item.origin === 'delegated' &&
+    (item.evidenceStatus ?? deriveWorkEvidenceStatus(item)) === 'missing';
   const where = [item.workspaceName, workItemSource(item)]
     .filter(Boolean)
     .join(' · ');
@@ -92,9 +96,10 @@ function WorkItemRow({
             aria-label="只读"
           />
         )}
-        <Badge variant={workStageVariant(item)} className="ml-auto">
-          {workStageLabel(item)}
-        </Badge>
+        <span className="ml-auto flex shrink-0 items-center gap-1">
+          {missingEvidence && <Badge variant="warning">缺验证</Badge>}
+          <Badge variant={workStageVariant(item)}>{workStageLabel(item)}</Badge>
+        </span>
       </span>
       {item.stage === 'answer' && item.attention ? (
         <span className="line-clamp-2 text-caption text-warning">

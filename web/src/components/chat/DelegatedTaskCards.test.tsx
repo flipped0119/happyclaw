@@ -117,6 +117,7 @@ describe('delegated task cards', () => {
       item(7, { originAgentId: 'other' }),
     ]);
     expect(section()?.getAttribute('aria-label')).toBe('后台任务');
+    expect(section()?.textContent).toContain('1 个等你处理');
     expect(section()?.textContent).toContain('2 个进行中');
     expect(rows().map((row) => row.textContent)).toEqual([
       expect.stringMatching(/^#1 任务 1进行中已读完接口定义/),
@@ -125,6 +126,29 @@ describe('delegated task cards', () => {
       expect.stringMatching(/^#4 任务 4失败/),
       expect.stringMatching(/^#5 任务 5已停止/),
     ]);
+  });
+
+  test('highlights missing verification evidence on completed tasks', async () => {
+    await render([
+      item(1, {
+        status: 'ended',
+        stage: 'ended',
+        outcome: 'completed',
+        lastReport: 'ready',
+        lastEvidence: null,
+        endedAt: '2026-11-01T05:00:00.000Z',
+      }),
+      item(2, {
+        status: 'ended',
+        stage: 'ended',
+        outcome: 'completed',
+        lastReport: 'ready',
+        lastEvidence: 'npm test -> 5 passed',
+        endedAt: '2026-11-01T05:01:00.000Z',
+      }),
+    ]);
+    expect(rows()[0].textContent).toContain('缺验证');
+    expect(rows()[1].textContent).not.toContain('缺验证');
   });
 
   test('ended tasks go once the person writes again; open ones stay', async () => {

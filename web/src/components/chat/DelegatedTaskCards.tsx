@@ -2,7 +2,13 @@ import { memo, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AnimatePresence, m } from 'motion/react';
 import { useShallow } from 'zustand/react/shallow';
-import { Layers, MessageSquare, MoreHorizontal, Square } from 'lucide-react';
+import {
+  FileText,
+  Layers,
+  MessageSquare,
+  MoreHorizontal,
+  Square,
+} from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/common/IconButton';
@@ -15,12 +21,17 @@ import { useIsPhone } from '../layout/phone';
 import { openWorkspaceSession } from '../../lib/chat-navigation';
 import { sessionDelegations } from '../../lib/multitask';
 import {
+  workItemHref,
   workItemTitle,
   workStageLabel,
   workStageVariant,
 } from '../../lib/team-mode';
 import { useWorkItemsStore } from '../../stores/work-items';
-import type { WorkItemView } from '../../work-items';
+import {
+  buildDelegatedDigest,
+  deriveWorkEvidenceStatus,
+  type WorkItemView,
+} from '../../work-items';
 import { confirmWorkItemAction } from '../team/work-item-actions';
 
 function DelegationRow({ item }: { item: WorkItemView }) {
@@ -30,12 +41,15 @@ function DelegationRow({ item }: { item: WorkItemView }) {
   const busy = useWorkItemsStore((s) => !!s.busy[item.id]);
   const title = workItemTitle(item);
   const summary = item.lastSummary ?? item.attention;
+  const evidenceStatus = item.evidenceStatus ?? deriveWorkEvidenceStatus(item);
+  const missingEvidence = evidenceStatus === 'missing';
   const open = () =>
     openWorkspaceSession(
       navigate,
       { jid: item.workspaceJid, folder: item.workspaceFolder },
       item.agentId,
     );
+  const openDetail = () => navigate(workItemHref(item.id));
   const stop = () => void confirmWorkItemAction(item, 'stop');
 
   return (
@@ -43,7 +57,10 @@ function DelegationRow({ item }: { item: WorkItemView }) {
       className="px-3 py-2.5 sm:px-4"
       title={title}
       badges={
-        <Badge variant={workStageVariant(item)}>{workStageLabel(item)}</Badge>
+        <>
+          <Badge variant={workStageVariant(item)}>{workStageLabel(item)}</Badge>
+          {missingEvidence && <Badge variant="warning">缺验证</Badge>}
+        </>
       }
       description={summary && <span title={summary}>{summary}</span>}
       actions={
@@ -56,6 +73,11 @@ function DelegationRow({ item }: { item: WorkItemView }) {
                   label: '查看 Worker 会话',
                   icon: MessageSquare,
                   onSelect: open,
+                },
+                {
+                  label: '查看任务详情',
+                  icon: FileText,
+                  onSelect: openDetail,
                 },
               ],
               stoppable
@@ -81,6 +103,9 @@ function DelegationRow({ item }: { item: WorkItemView }) {
           />
         ) : (
           <>
+            <Button variant="ghost" size="xs" onClick={openDetail}>
+              详情
+            </Button>
             <Button variant="ghost" size="xs" onClick={open}>
               查看
             </Button>
@@ -128,6 +153,7 @@ export const DelegatedTaskCards = memo(function DelegatedTaskCards({
     ),
   );
   const running = items.filter((item) => item.status === 'open').length;
+  const digest = buildDelegatedDigest(items);
 
   return (
     <AnimatePresence initial={false}>
@@ -141,9 +167,14 @@ export const DelegatedTaskCards = memo(function DelegatedTaskCards({
           exit={{ opacity: 0 }}
           className="mb-3"
         >
-          <h2 className="mb-1.5 flex items-center gap-1.5 px-1 text-caption text-muted-foreground">
+          <h2 className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1 text-caption text-muted-foreground">
             <Layers className="size-3.5 shrink-0" aria-hidden="true" />
             后台任务
+            {digest.counts.needs_you > 0 && (
+              <span className="text-warning tabular-nums">
+                · {digest.counts.needs_you} 个等你处理
+              </span>
+            )}
             {running > 0 && (
               <span className="tabular-nums">· {running} 个进行中</span>
             )}

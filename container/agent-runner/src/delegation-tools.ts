@@ -18,13 +18,21 @@ import { z } from 'zod';
 import { strict } from './automation-tools.js';
 import { workSender, type WorkIpcCall } from './work-tools.js';
 import {
+  buildDelegatedDigest,
+  clipWorkExcerpt,
   DELEGATE_CONTEXT_CHAR_LIMIT,
   DELEGATE_FILES_LIMIT,
   DELEGATE_FOLLOWUP_CHAR_LIMIT,
   DELEGATE_TASK_CHAR_LIMIT,
+  DELEGATION_DETAIL_MESSAGE_LIMIT,
+  deriveWorkEvidenceStatus,
+  WORK_DIGEST_BUCKET_ORDER,
   WORK_TITLE_CHAR_LIMIT,
+  type DelegatedWorkDetail,
   type DelegatedWorkSummary,
   type WorkDelegateResult,
+  type WorkDigestBucket,
+  type WorkEventKind,
   type WorkStage,
 } from './work-items.js';
 
@@ -41,16 +49,174 @@ const STAGE_LABELS: Record<WorkStage, string> = {
   ended: '已结束',
 };
 
+const OUTCOME_LABELS: Record<string, string> = {
+  completed: '已完成',
+  failed: '失败',
+  stopped: '已停止',
+  dropped: '已放弃',
+};
+
+const BUCKET_LABELS: Record<WorkDigestBucket, string> = {
+  needs_you: '等你处理（blocked）',
+  running: '运行中（running）',
+  ready: '已完成（ready）',
+  problem: '异常（failed / stopped）',
+};
+
+const BUCKET_COUNT_LABELS: Record<WorkDigestBucket, string> = {
+  needs_you: '等你处理',
+  running: '运行中',
+  ready: '已完成',
+  problem: '异常',
+};
+
+const EVENT_LABELS: Record<WorkEventKind, string> = {
+  input: '输入',
+  report: '回报',
+  resume: '重开',
+  stop: '停止',
+  ack: '确认',
+  reply: '回复',
+  handback: '交回',
+  approve: '批准',
+};
+
+function statusLabel(item: DelegatedWorkSummary): string {
+  if (item.status === 'ended' && item.outcome) {
+    return OUTCOME_LABELS[item.outcome] ?? STAGE_LABELS.ended;
+  }
+  return STAGE_LABELS[item.stage] ?? item.stage;
+}
+
+function evidenceTag(item: DelegatedWorkSummary): string | null {
+  const status =
+    item.evidenceStatus ??
+    deriveWorkEvidenceStatus({
+      lastReport: item.lastReport,
+      lastEvidence: item.lastEvidence ?? null,
+    });
+  if (status === 'present') return '已附验证';
+  if (status === 'missing') return '缺少验证证据';
+  return null;
+}
+
 function describeDelegation(item: DelegatedWorkSummary): string {
   const parts = [
     `#${item.seq} ${item.title}`,
     `id: ${item.workItemId}`,
-    STAGE_LABELS[item.stage] ?? item.stage,
-    `最近回报: ${item.lastReport ?? '无'}`,
-    `派出于 ${item.createdAt}`,
+    statusLabel(item),
   ];
-  if (item.lastSummary) parts.push(`摘要: ${item.lastSummary}`);
+  const evidence = evidenceTag(item);
+  if (evidence) parts.push(`[${evidence}]`);
+  if (item.originSessionName) parts.push(`来源会话: ${item.originSessionName}`);
+  if (item.lastReport) parts.push(`最近回报: ${item.lastReport}`);
+  if (item.artifacts && item.artifacts.length > 0) {
+    const shown = item.artifacts.slice(0, 4).join(', ');
+    const more =
+      item.artifacts.length > 4 ? ` 等 ${item.artifacts.length} 项` : '';
+    parts.push(`产物: ${shown}${more}`);
+  }
+  const summary = item.lastSummary ?? item.attention;
+  if (summary) {
+    parts.push(`摘要: ${clipWorkExcerpt(summary, 220).replace(/\n+/g, ' ')}`);
+  }
   return `- ${parts.join(' · ')}`;
+}
+
+function formatDelegationDigest(items: DelegatedWorkSummary[]): string {
+  if (items.length === 0) return '没有符合条件的后台任务。';
+  const normalized = items.map((item) => ({
+    ...item,
+    status: item.status ?? (item.stage === 'ended' ? 'ended' : 'open'),
+    outcome: item.outcome ?? null,
+    attention: item.attention ?? null,
+  }));
+  const digest = buildDelegatedDigest(normalized);
+  const countParts = WORK_DIGEST_BUCKET_ORDER.filter(
+    (bucket) => digest.counts[bucket] > 0,
+  ).map((bucket) => `${digest.counts[bucket]} ${BUCKET_COUNT_LABELS[bucket]}`);
+  const lines = [
+    `后台任务一屏汇总（共 ${digest.counts.total} 个：${countParts.join(' · ')}）`,
+  ];
+  for (const bucket of WORK_DIGEST_BUCKET_ORDER) {
+    const group = digest.groups[bucket];
+    if (group.length === 0) continue;
+    lines.push('', `### ${BUCKET_LABELS[bucket]}（${group.length}）`);
+    for (const item of group) {
+      lines.push(describeDelegation(item));
+    }
+  }
+  lines.push(
+    '',
+    '提示：按需查看单个任务的完整进展、验证证据、产物与 Worker 最近输出，请调用 work_delegations(item="#编号")。',
+  );
+  return lines.join('\n');
+}
+
+function formatDelegationDetail(detail: DelegatedWorkDetail): string {
+  const { item, events, recentMessages } = detail;
+  const lines = [
+    `#${item.seq} ${item.title}（id: ${item.workItemId}）`,
+    `状态: ${statusLabel(item)} · 最近回报: ${item.lastReport ?? '无'} · 派出于 ${item.createdAt}${item.endedAt ? ` · 结束于 ${item.endedAt}` : ''}`,
+    `Worker 会话: ${item.workerSessionId}`,
+  ];
+  if (item.originSessionName) {
+    lines.push(`来源会话: ${item.originSessionName}`);
+  }
+  const evStatus =
+    item.evidenceStatus ??
+    deriveWorkEvidenceStatus({
+      lastReport: item.lastReport,
+      lastEvidence: item.lastEvidence ?? null,
+    });
+  if (item.lastEvidence) {
+    lines.push('', '### 验证证据（已提供）', item.lastEvidence);
+  } else if (evStatus === 'missing') {
+    lines.push(
+      '',
+      '### 验证证据（⚠️ 缺失）',
+      'Worker 报 ready 时未提供验证证据（执行命令/测试结果或跳过原因）。如需补证，可用 work_followup(item="#编号", reopen=true, message="...") 打回原 Worker。',
+    );
+  }
+  if (item.artifacts && item.artifacts.length > 0) {
+    lines.push(
+      '',
+      '### 产物引用',
+      ...item.artifacts.map((artifact) => `- ${artifact}`),
+    );
+  }
+  if (item.lastSummary) {
+    lines.push('', '### 最新摘要', item.lastSummary);
+  }
+  if (item.task) {
+    lines.push('', '### 原始任务', clipWorkExcerpt(item.task, 1200));
+  }
+  if (events.length > 0) {
+    lines.push('', `### 时间线（最近 ${events.length} 条）`);
+    for (const event of events.slice(-15)) {
+      const label = EVENT_LABELS[event.kind] ?? event.kind;
+      const stateSuffix = event.state ? `(${event.state})` : '';
+      const body = event.text
+        ? ` — ${clipWorkExcerpt(event.text, 300).replace(/\n+/g, ' ')}`
+        : '';
+      lines.push(`- [${event.createdAt}] ${label}${stateSuffix}${body}`);
+    }
+  }
+  if (recentMessages.length > 0) {
+    lines.push('', `### Worker 最近输出（${recentMessages.length} 条）`);
+    for (const message of recentMessages) {
+      const role =
+        message.role === 'assistant'
+          ? 'Worker'
+          : message.role === 'system'
+            ? 'System'
+            : message.senderName || 'Input';
+      lines.push(
+        `- [${message.timestamp}] ${role}: ${message.text.replace(/\n+/g, '\n  ')}`,
+      );
+    }
+  }
+  return lines.join('\n');
 }
 
 const itemSchema = z.string().trim().min(1).describe('任务编号（如 #3）或 id');
@@ -130,14 +296,63 @@ export function createDelegationTools(
 
     tool(
       'work_delegations',
-      '列出本会话派出、还没结束的后台任务：编号、标题、阶段、最近一次回报。用户问后台进展时使用；派出后不要用它轮询。',
-      strict({}),
-      async () =>
-        send<DelegatedWorkSummary[]>('work_delegations', {}, (items) =>
-          items.length
-            ? items.map(describeDelegation).join('\n')
-            : '本会话没有进行中的后台任务。',
-        ),
+      `按需查看后台任务状态或单个任务详情（引用式上下文 + 动作分组汇总）：
+- 不传 item：返回一屏汇总，按「等你处理 / 运行中 / 已完成 / 异常」分组列出任务编号、标题、验证证据状态、产物路径与精简摘要（默认包含最近已结束任务，可传 includeEnded=false 仅看未结束任务；传 scope="workspace" 可汇总整个工作区的后台委派）。
+- 传入 item（如 "#3" 或 id）：按需拉取该任务的完整进展、验证证据、产物引用、时间线与 Worker 最近输出，不污染主对话历史。
+派出后不要用它轮询。`,
+      strict({
+        item: itemSchema
+          .optional()
+          .describe(
+            '可选：任务编号（如 #3）或 id；提供时返回该任务的详细进展、验证证据、产物与 Worker 最近输出',
+          ),
+        includeEnded: z
+          .boolean()
+          .optional()
+          .describe(
+            '列表模式是否包含最近已结束任务（ready/failed/stopped），默认 true；仅看进行中时传 false',
+          ),
+        scope: z
+          .enum(['session', 'workspace'])
+          .optional()
+          .describe(
+            '列表模式范围：默认 session（仅本会话派出）；传 workspace 查看整个工作区派出的后台任务（仅主人轮次）',
+          ),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(DELEGATION_DETAIL_MESSAGE_LIMIT)
+          .optional()
+          .describe(
+            `详情模式为拉取的 Worker 最近输出条数（1-${DELEGATION_DETAIL_MESSAGE_LIMIT}，默认 10）；列表模式为最多包含的已结束任务数（默认 10）`,
+          ),
+      }),
+      async ({ item, includeEnded, scope, limit }) => {
+        if (item) {
+          return send<DelegatedWorkDetail>(
+            'work_delegations',
+            {
+              item,
+              ...(limit !== undefined ? { limit } : {}),
+              inputTurnId: currentInputTurnId() || null,
+            },
+            formatDelegationDetail,
+          );
+        }
+        return send<DelegatedWorkSummary[]>(
+          'work_delegations',
+          {
+            includeEnded: includeEnded ?? true,
+            ...(scope ? { scope } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+            ...(scope === 'workspace'
+              ? { inputTurnId: currentInputTurnId() || null }
+              : {}),
+          },
+          formatDelegationDigest,
+        );
+      },
     ),
 
     tool(
@@ -147,14 +362,14 @@ export function createDelegationTools(
       async ({ item }) =>
         send(
           'work_stop',
-          { item },
+          { item, inputTurnId: currentInputTurnId() || null },
           () => `已停止 ${item}，它不会再有回报。告诉用户已停止。`,
         ),
     ),
 
     tool(
       'work_followup',
-      '把用户的回答、更正或补充要求转给一个进行中的后台任务，作为 Worker 的下一条输入。Worker 报告 blocked 等回答时，用它转达用户的回答。默认排在 Worker 当前这一轮之后；改了范围或方向、Worker 不应再按旧要求做下去时设 steer=true，中断它当前这一轮，让它立即读到。',
+      '把用户的回答、更正、补充要求或补证打回发给后台任务，作为 Worker 的下一条输入。Worker 报告 blocked 等回答时用它转达；默认排在 Worker 当前这一轮之后；改了范围或方向、Worker 不应再按旧要求做下去时设 steer=true，中断它当前这一轮让它立即读到；当 ready 回报缺少验证证据或需要返工时，可设 reopen=true 重新打开原任务并打回给同一个 Worker（已停止的任务不能重开）。',
       strict({
         item: itemSchema,
         message: z
@@ -171,15 +386,29 @@ export function createDelegationTools(
           .describe(
             '中断 Worker 当前这一轮、让它立即处理这条内容；默认 false，排在当前这一轮之后',
           ),
+        reopen: z
+          .boolean()
+          .optional()
+          .describe(
+            '对已报 ready 但缺少验证证据或需返工的任务设为 true，重新打开该任务交回原 Worker；默认 false',
+          ),
       }),
-      async ({ item, message, steer }) =>
+      async ({ item, message, steer, reopen }) =>
         send(
           'work_followup',
-          { item, message, ...(steer ? { steer: true } : {}) },
+          {
+            item,
+            message,
+            ...(steer ? { steer: true } : {}),
+            ...(reopen ? { reopen: true } : {}),
+            inputTurnId: currentInputTurnId() || null,
+          },
           () =>
-            steer
-              ? `已转给 ${item} 的 Worker，并中断了它当前这一轮，它会立即处理。它的回报会作为 <work_report> 输入回到本会话。`
-              : `已转给 ${item} 的 Worker。它的回报会作为 <work_report> 输入回到本会话。`,
+            reopen
+              ? `已重新打开 ${item} 并将跟进要求转给原 Worker。它的新回报会作为 <work_report> 输入回到本会话。`
+              : steer
+                ? `已转给 ${item} 的 Worker，并中断了它当前这一轮，它会立即处理。它的回报会作为 <work_report> 输入回到本会话。`
+                : `已转给 ${item} 的 Worker。它的回报会作为 <work_report> 输入回到本会话。`,
         ),
     ),
   ];
