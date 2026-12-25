@@ -526,36 +526,72 @@ export class AgentBuilderTurnRegistry {
     isOwnerInput: (input: AgentBuilderPersistedInput) => boolean,
     matchesWorkReport: (input: AgentBuilderPersistedInput) => boolean,
   ): boolean {
+    const matched = this.verifiedWorkReportItemIds(
+      folder,
+      runtimeTurnId,
+      loadPersistedInput,
+      isOwnerInput,
+      (input) => (matchesWorkReport(input) ? '__matched__' : null),
+    );
+    return matched !== null;
+  }
+
+  /**
+   * Resolve the `<work_report>` work-item IDs present in
+   * `deliveredTurnsThrough(folder, runtimeTurnId)` ONLY when:
+   * 1. At least one persisted non-automation, non-`is_from_me` `work_item_input`
+   *    in `through` yields a non-empty work-item ID (so a future queued report
+   *    cannot lend authority to an earlier turn);
+   * 2. Every input across all delivered batches (`stopped`, `active`, `queued`)
+   *    is either a non-automation, non-`is_from_me` `work_item_input` or a
+   *    verified owner human input (never a non-owner group member or automation).
+   */
+  verifiedWorkReportItemIds(
+    folder: string,
+    runtimeTurnId: string | null | undefined,
+    loadPersistedInput: (
+      chatJid: string,
+      messageId: string,
+    ) => AgentBuilderPersistedInput | null,
+    isOwnerInput: (input: AgentBuilderPersistedInput) => boolean,
+    extractWorkReportItemId: (
+      input: AgentBuilderPersistedInput,
+    ) => string | null,
+  ): string[] | null {
     const through = this.deliveredTurnsThrough(folder, runtimeTurnId);
-    if (through.length === 0) return false;
-    let matchedInThrough = false;
+    if (through.length === 0) return null;
+    const itemIds: string[] = [];
+    const seen = new Set<string>();
     for (const turn of through) {
       const input = loadPersistedInput(turn.chatJid, turn.messageId);
       if (
-        input &&
-        input.is_from_me === 0 &&
-        !turn.automationRunId &&
-        !input.automation_run_id &&
-        input.source_kind === 'work_item_input' &&
-        matchesWorkReport(input)
+        !input ||
+        input.is_from_me !== 0 ||
+        turn.automationRunId ||
+        input.automation_run_id ||
+        input.source_kind !== 'work_item_input'
       ) {
-        matchedInThrough = true;
-        break;
+        continue;
+      }
+      const id = extractWorkReportItemId(input);
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        itemIds.push(id);
       }
     }
-    if (!matchedInThrough) return false;
+    if (itemIds.length === 0) return null;
 
     const allDelivered = this.deliveredBatches(folder).flat();
-    if (allDelivered.length === 0) return false;
+    if (allDelivered.length === 0) return null;
     for (const turn of allDelivered) {
       const input = loadPersistedInput(turn.chatJid, turn.messageId);
-      if (!input || input.is_from_me !== 0) return false;
-      if (turn.automationRunId || input.automation_run_id) return false;
+      if (!input || input.is_from_me !== 0) return null;
+      if (turn.automationRunId || input.automation_run_id) return null;
       if (input.source_kind === 'work_item_input') continue;
-      if (isUnattendedTurnInput(turn, input)) return false;
-      if (!isOwnerInput(input)) return false;
+      if (isUnattendedTurnInput(turn, input)) return null;
+      if (!isOwnerInput(input)) return null;
     }
-    return true;
+    return itemIds;
   }
 
   /**
