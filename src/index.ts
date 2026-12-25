@@ -9637,11 +9637,6 @@ function reportTurnForItemOf(
   const ownerUserId = sourceGroupEntry?.created_by;
   if (!ownerUserId || !inputTurnId) return false;
   const turnScope = agentBuilderTurnScope(sourceGroup, ipcAgentId);
-  const turns = activeAgentBuilderTurns.deliveredTurnsThrough(
-    turnScope,
-    inputTurnId,
-  );
-  if (turns.length === 0) return false;
   const ownerIdentity = {
     ownerUserId,
     workspaceFolder: sourceGroup,
@@ -9650,23 +9645,19 @@ function reportTurnForItemOf(
       registeredGroups[jid] ?? getRegisteredGroup(jid),
     ownerRegistrations: () => getGroupsByOwner(ownerUserId),
   };
-  let matchedItem = false;
-  for (const turn of turns) {
-    const row = getAgentBuilderInputMessage(turn.chatJid, turn.messageId);
-    if (!row) return false;
-    if (row.source_kind === 'work_item_input') {
-      const header = readTeamInput(row.attachments);
-      if (
+  return activeAgentBuilderTurns.hasVerifiedWorkReportTurn(
+    turnScope,
+    inputTurnId,
+    getAgentBuilderInputMessage,
+    (persisted) => isWorkspaceOwnerInput(persisted, ownerIdentity),
+    (persisted) => {
+      const header = readTeamInput(persisted.attachments);
+      return (
         header?.tag === 'work_report' &&
         (workItemId === null || header.facts?.workItemId === workItemId)
-      ) {
-        matchedItem = true;
-      }
-      continue;
-    }
-    if (!isWorkspaceOwnerInput(row, ownerIdentity)) return false;
-  }
-  return matchedItem;
+      );
+    },
+  );
 }
 
 async function processTaskIpc(

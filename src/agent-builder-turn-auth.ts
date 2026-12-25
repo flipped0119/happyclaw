@@ -201,6 +201,7 @@ export interface AgentBuilderPersistedInput {
   is_from_me: number;
   source_kind: string | null;
   automation_run_id: string | null;
+  attachments?: string | null;
 }
 
 /**
@@ -504,6 +505,57 @@ export class AgentBuilderTurnRegistry {
       );
     }
     return { ...current.turn, content: current.input.content };
+  }
+
+  /**
+   * True only when:
+   * 1. `deliveredTurnsThrough(folder, runtimeTurnId)` is non-empty and contains
+   *    at least one persisted `work_item_input` matching `matchesWorkReport`
+   *    (so a future queued report cannot grant authority to an earlier turn);
+   * 2. Every input across all delivered batches (`stopped`, `active`, `queued`)
+   *    is either a non-automation, non-`is_from_me` `work_item_input` or a
+   *    verified owner human input (never a non-owner group member or automation).
+   */
+  hasVerifiedWorkReportTurn(
+    folder: string,
+    runtimeTurnId: string | null | undefined,
+    loadPersistedInput: (
+      chatJid: string,
+      messageId: string,
+    ) => AgentBuilderPersistedInput | null,
+    isOwnerInput: (input: AgentBuilderPersistedInput) => boolean,
+    matchesWorkReport: (input: AgentBuilderPersistedInput) => boolean,
+  ): boolean {
+    const through = this.deliveredTurnsThrough(folder, runtimeTurnId);
+    if (through.length === 0) return false;
+    let matchedInThrough = false;
+    for (const turn of through) {
+      const input = loadPersistedInput(turn.chatJid, turn.messageId);
+      if (
+        input &&
+        input.is_from_me === 0 &&
+        !turn.automationRunId &&
+        !input.automation_run_id &&
+        input.source_kind === 'work_item_input' &&
+        matchesWorkReport(input)
+      ) {
+        matchedInThrough = true;
+        break;
+      }
+    }
+    if (!matchedInThrough) return false;
+
+    const allDelivered = this.deliveredBatches(folder).flat();
+    if (allDelivered.length === 0) return false;
+    for (const turn of allDelivered) {
+      const input = loadPersistedInput(turn.chatJid, turn.messageId);
+      if (!input || input.is_from_me !== 0) return false;
+      if (turn.automationRunId || input.automation_run_id) return false;
+      if (input.source_kind === 'work_item_input') continue;
+      if (isUnattendedTurnInput(turn, input)) return false;
+      if (!isOwnerInput(input)) return false;
+    }
+    return true;
   }
 
   /**

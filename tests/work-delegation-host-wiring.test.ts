@@ -10,8 +10,10 @@ import { skillMutationTurnRejection } from '../src/skill-ipc-authorization.js';
 import {
   followupInputItem,
   readTeamInput,
+  TEAM_INPUT_ATTACHMENT_TYPE,
   withTeamInputAttachment,
 } from '../src/team-gate.js';
+import { isWorkspaceOwnerInput } from '../src/workspace-owner-identity.js';
 import type { WorkItem } from '../src/work-items.js';
 import { createRuntimeSourceHarness } from './helpers/runtime-source.js';
 
@@ -27,6 +29,7 @@ interface Input {
   is_from_me: number;
   source_kind: string | null;
   automation_run_id: string | null;
+  attachments?: string | null;
 }
 
 function webInput(sender: string, extra: Partial<Input> = {}): Input {
@@ -86,17 +89,24 @@ function host(inputs: Record<string, Input>) {
         .filter(([, row]) => row.created_by === userId)
         .map(([jid, row]) => ({ jid, ...row })),
     getChannelType,
+    readTeamInput,
+    isWorkspaceOwnerInput,
   };
   const harness = createRuntimeSourceHarness(globals);
   harness.install('ownerTurnRejection');
   harness.install('ownerTurnOf');
+  harness.install('reportTurnForItemOf');
   const scope = agentBuilderTurnScope(FOLDER, 'main-1');
-  const batch = (ids: string[], runtimeTurnId: string) =>
+  const batch = (
+    ids: string[],
+    runtimeTurnId: string,
+    automationRunId: string | null = null,
+  ) =>
     ids.map((messageId) => ({
       chatJid: LANE,
       messageId,
       runtimeTurnId,
-      automationRunId: null,
+      automationRunId,
     }));
   const ownerTurnOf = (inputTurnId: string | null, owner = OWNER) =>
     (
@@ -104,7 +114,19 @@ function host(inputs: Record<string, Input>) {
         ...args: unknown[]
       ) => { input: { chatJid: string; messageId: string } | null } | null
     )(FOLDER, owner ? { created_by: owner } : undefined, 'main-1', inputTurnId);
-  return { registry, scope, batch, ownerTurnOf };
+  const reportTurnForItemOf = (
+    inputTurnId: string | null,
+    workItemId: string | null,
+    owner = OWNER,
+  ) =>
+    (globals.reportTurnForItemOf as (...args: unknown[]) => boolean)(
+      FOLDER,
+      owner ? { created_by: owner } : undefined,
+      'main-1',
+      inputTurnId,
+      workItemId,
+    );
+  return { registry, scope, batch, ownerTurnOf, reportTurnForItemOf };
 }
 
 describe('the owner turn of a delegation tool (ownerTurnOf)', () => {
@@ -180,6 +202,67 @@ describe('the owner turn of a delegation tool (ownerTurnOf)', () => {
     registry.startBatch(scope, batch(['a'], 'turn-1'));
     registry.enqueueBatch(scope, batch(['b'], 'turn-2'));
     expect(ownerTurnOf('turn-1')).toBeNull();
+  });
+
+  test('reportTurnForItemOf allows pure report or owner+report turns, and rejects non-owner/automation in active or queued batches', () => {
+    const reportInput = (workItemId: string, extra: Partial<Input> = {}) =>
+      webInput('happyclaw-team', {
+        source_kind: 'work_item_input',
+        attachments: withTeamInputAttachment(null, {
+          type: TEAM_INPUT_ATTACHMENT_TYPE,
+          tag: 'work_report',
+          attrs: [
+            ['item', '#1'],
+            ['id', workItemId],
+            ['state', 'ready'],
+            ['evidence', 'missing'],
+          ],
+          facts: { workItemId },
+        }),
+        ...extra,
+      });
+
+    // 1. Pure <work_report> turn matches its item and null wildcard, not other items.
+    const pure = host({ r1: reportInput('wi-1') });
+    pure.registry.startBatch(pure.scope, pure.batch(['r1'], 'turn-1'));
+    expect(pure.reportTurnForItemOf('turn-1', 'wi-1')).toBe(true);
+    expect(pure.reportTurnForItemOf('turn-1', null)).toBe(true);
+    expect(pure.reportTurnForItemOf('turn-1', 'wi-other')).toBe(false);
+    expect(pure.reportTurnForItemOf(null, 'wi-1')).toBe(false);
+
+    // 2. Owner message followed by warm-runner <work_report> stays authorized.
+    const warm = host({
+      owner: webInput(OWNER),
+      r1: reportInput('wi-1'),
+    });
+    warm.registry.startBatch(warm.scope, warm.batch(['owner'], 'turn-1'));
+    warm.registry.enqueueBatch(warm.scope, warm.batch(['r1'], 'turn-2'));
+    expect(warm.reportTurnForItemOf('turn-2', 'wi-1')).toBe(true);
+    // An earlier turn cannot borrow a future queued <work_report>.
+    expect(warm.reportTurnForItemOf('turn-1', 'wi-1')).toBe(false);
+
+    // 3. A non-owner message, automation, or is_from_me queued AFTER the report poisons the turn.
+    for (const poisoned of [
+      { input: webInput('group-member'), autoRunId: null },
+      {
+        input: webInput(OWNER, { source_kind: 'automation_prompt' }),
+        autoRunId: null,
+      },
+      { input: webInput(OWNER), autoRunId: 'auto-run-1' },
+      { input: webInput(OWNER, { is_from_me: 1 }), autoRunId: null },
+    ]) {
+      const env = host({
+        r1: reportInput('wi-1'),
+        bad: poisoned.input,
+      });
+      env.registry.startBatch(env.scope, env.batch(['r1'], 'turn-1'));
+      env.registry.enqueueBatch(
+        env.scope,
+        env.batch(['bad'], 'turn-2', poisoned.autoRunId),
+      );
+      expect(env.reportTurnForItemOf('turn-1', 'wi-1')).toBe(false);
+      expect(env.reportTurnForItemOf('turn-1', null)).toBe(false);
+    }
   });
 });
 

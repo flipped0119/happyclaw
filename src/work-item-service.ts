@@ -3157,11 +3157,13 @@ function handleDelegatedReport(
   const patch: WorkItemPatch = {
     lastReport: state,
     lastSummary: summary,
-    ...(payload.evidence !== undefined
-      ? { lastEvidence: evidence }
-      : state === 'ready' || state === 'failed'
-        ? { lastEvidence: null }
-        : {}),
+    ...(state === 'failed'
+      ? { lastEvidence: null }
+      : payload.evidence !== undefined
+        ? { lastEvidence: evidence }
+        : state === 'ready'
+          ? { lastEvidence: null }
+          : {}),
     ...(artifacts !== undefined
       ? { artifacts: artifacts.length > 0 ? artifacts : null }
       : {}),

@@ -92,6 +92,9 @@ function evidenceTag(item: DelegatedWorkSummary): string | null {
   const status =
     item.evidenceStatus ??
     deriveWorkEvidenceStatus({
+      origin: 'delegated',
+      status: item.status,
+      outcome: item.outcome,
       lastReport: item.lastReport,
       lastEvidence: item.lastEvidence ?? null,
     });
@@ -166,6 +169,9 @@ function formatDelegationDetail(detail: DelegatedWorkDetail): string {
   const evStatus =
     item.evidenceStatus ??
     deriveWorkEvidenceStatus({
+      origin: 'delegated',
+      status: item.status,
+      outcome: item.outcome,
       lastReport: item.lastReport,
       lastEvidence: item.lastEvidence ?? null,
     });
