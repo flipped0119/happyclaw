@@ -157,6 +157,137 @@ export function memoryProposalAnswerPath(
   return `${memoryItemPath(workspaceJid, itemId)}/${answer}`;
 }
 
+export type MemoryDreamMode = 'auto' | 'propose';
+
+export type MemoryDreamRunStatus =
+  | 'running'
+  | 'changed'
+  | 'no_change'
+  | 'blocked'
+  | 'failed'
+  | 'dry_run';
+
+export type MemoryDreamUndoState =
+  | 'none'
+  | 'available'
+  | 'undone'
+  | 'conflict'
+  | 'expired';
+
+export interface MemoryDreamConfig {
+  enabled: boolean;
+  mode: MemoryDreamMode;
+  minHours: number;
+  minSessions: number;
+}
+
+export interface MemoryDreamEvidenceQuote {
+  messageId: string;
+  quote: string;
+}
+
+export interface MemoryDreamPlannedOperation {
+  op: 'create' | 'update' | 'supersede' | 'forget';
+  itemId?: string;
+  kind?: WorkspaceMemoryKind;
+  title?: string | null;
+  content?: string;
+  importance?: number;
+  reason?: string;
+  sourceMessageIds?: string[];
+  evidence?: MemoryDreamEvidenceQuote[];
+  beforeTitle?: string | null;
+  beforeContent?: string | null;
+  beforeKind?: WorkspaceMemoryKind | null;
+  beforeImportance?: number | null;
+}
+
+export interface MemoryDreamRunStats {
+  activeBefore: number;
+  activeAfter: number;
+  sessionsScanned: number;
+  messagesInspected: number;
+  created: number;
+  updated: number;
+  superseded: number;
+  forgotten: number;
+  proposed: number;
+  droppedInvalid: number;
+  droppedUnverified: number;
+  circuitBroken: boolean;
+}
+
+export interface MemoryDreamRunRecord {
+  id: string;
+  workspaceJid: string;
+  trigger: 'scheduled' | 'manual' | 'dry_run';
+  status: MemoryDreamRunStatus;
+  reason: string | null;
+  model: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  summary: string | null;
+  stats: MemoryDreamRunStats | null;
+  operations: MemoryDreamPlannedOperation[];
+  undoState: MemoryDreamUndoState;
+  undoneAt: string | null;
+}
+
+export interface WorkspaceMemoryDreamStatus {
+  workspaceJid: string;
+  config: MemoryDreamConfig;
+  state: {
+    lastConsolidatedAt: string | null;
+    lastMessageTimestamp: string | null;
+    lastStoreRevision: number;
+    lastStatus: string | null;
+    lastReason: string | null;
+    lastRunId: string | null;
+    running: boolean;
+  };
+  metrics: {
+    activeMemoryCount: number;
+    directoryChars: number;
+    directoryMaxEntries: number;
+    directoryMaxChars: number;
+    currentStoreRevision: number;
+    pendingSessions: number;
+    pendingOwnerMessages: number;
+    workspaceBusy: boolean;
+    gate: {
+      allowed: boolean;
+      reason?: string;
+      nextEligibleAt?: string | null;
+    };
+  };
+  runs: MemoryDreamRunRecord[];
+}
+
+export interface WorkspaceMemoryDreamRunResponse {
+  skipped: boolean;
+  skipReason?: string;
+  run?: MemoryDreamRunRecord;
+}
+
+export function memoryDreamPath(workspaceJid: string): string {
+  return `/api/memory/workspaces/${encodeURIComponent(workspaceJid)}/dream`;
+}
+
+export function memoryDreamConfigPath(workspaceJid: string): string {
+  return `${memoryDreamPath(workspaceJid)}/config`;
+}
+
+export function memoryDreamRunPath(workspaceJid: string): string {
+  return `${memoryDreamPath(workspaceJid)}/run`;
+}
+
+export function memoryDreamUndoPath(
+  workspaceJid: string,
+  runId: string,
+): string {
+  return `${memoryDreamPath(workspaceJid)}/runs/${encodeURIComponent(runId)}/undo`;
+}
+
 /** The Memory page opened on one item of a workspace. */
 export function memoryPageHref(workspaceJid: string, itemId?: string): string {
   const params = new URLSearchParams({ workspace: workspaceJid });

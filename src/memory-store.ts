@@ -1909,6 +1909,111 @@ export function forgetWorkspaceMemoryItem(input: {
   })();
 }
 
+/**
+ * Execute multiple workspace memory operations inside one SQLite transaction.
+ * better-sqlite3 supports nested transactions via savepoints, so store helpers
+ * called inside `fn` remain atomic as a batch.
+ */
+export function runWorkspaceMemoryTransaction<T>(fn: () => T): T {
+  const db = requireDatabase();
+  return db.transaction(fn)();
+}
+
+/**
+ * Restore a previously forgotten (`status='deleted'`) workspace memory item
+ * back to an active/non-deleted state with optimistic revision checking.
+ * Used by Memory Auto Dream batch undo so deleted items can be restored
+ * losslessly without losing audit history or causing tombstone PK collisions.
+ */
+export function restoreWorkspaceMemoryItem(input: {
+  workspaceJid: string;
+  itemId: string;
+  expectedRevision: number;
+  value: WorkspaceMemoryValue;
+  context: WorkspaceMemoryMutationContext;
+}): {
+  store: WorkspaceMemoryStore;
+  item: WorkspaceMemoryItem;
+} {
+  const db = requireDatabase();
+  return db.transaction(() => {
+    const initialStore = requireStore(input.workspaceJid);
+    const current = requireItem(initialStore, input.itemId);
+    rejectReservedMemoryItem(current);
+    rejectReservedCanonicalKey(input.value.canonicalKey);
+    if (
+      current.revision !== input.expectedRevision ||
+      current.status !== 'deleted'
+    ) {
+      throw new WorkspaceMemoryStoreError(
+        'revision_conflict',
+        'Workspace memory item revision conflict',
+        {
+          currentRevision: current.revision,
+          storeRevision: initialStore.revision,
+        },
+      );
+    }
+    const targetStatus = input.value.status ?? 'active';
+    if (targetStatus === 'active' || targetStatus === 'proposed') {
+      rejectDuplicateCanonicalKey(
+        initialStore,
+        input.value.canonicalKey,
+        targetStatus === 'proposed' ? 'proposal' : 'owner',
+        current.id,
+      );
+    }
+    const at = nowIso();
+    const nextRevision = current.revision + 1;
+    const result = db
+      .prepare(
+        `UPDATE workspace_memory_items SET
+          kind = ?, title = ?, content = ?, canonical_key = ?, status = ?,
+          importance = ?, confidence = ?, valid_from = ?, valid_until = ?,
+          expires_at = ?, revision = ?, updated_at = ?, deleted_at = NULL
+         WHERE store_id = ? AND id = ? AND revision = ? AND status = 'deleted'`,
+      )
+      .run(
+        input.value.kind,
+        normalizeNullable(input.value.title),
+        input.value.content.trim(),
+        normalizeNullable(input.value.canonicalKey),
+        targetStatus,
+        input.value.importance ?? 0.5,
+        input.value.confidence ?? 1,
+        input.value.validFrom ?? null,
+        input.value.validUntil ?? null,
+        input.value.expiresAt ?? null,
+        nextRevision,
+        at,
+        initialStore.id,
+        current.id,
+        input.expectedRevision,
+      );
+    if (result.changes !== 1) {
+      const latest = requireItem(initialStore, current.id);
+      throw new WorkspaceMemoryStoreError(
+        'revision_conflict',
+        'Workspace memory item revision conflict',
+        {
+          currentRevision: latest.revision,
+          storeRevision: requireStore(input.workspaceJid).revision,
+        },
+      );
+    }
+    db.prepare(`DELETE FROM workspace_memory_tombstones WHERE item_id = ?`).run(
+      current.id,
+    );
+    const store = bumpStore(initialStore.id, at);
+    const versionItem = requireItem(store, current.id);
+    appendVersion(versionItem, 'update', input.context, at);
+    const item = requireItem(store, current.id);
+    replaceFts(item);
+    appendAuditAndOutbox(store, item, 'update', input.context, at);
+    return { store, item };
+  })();
+}
+
 export function listWorkspaceMemoryItems(input: {
   workspaceJid: string;
   status?: WorkspaceMemoryStatus;

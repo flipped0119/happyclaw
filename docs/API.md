@@ -1722,6 +1722,15 @@ canonical key 已有 active 条目返回 409 `memory_duplicate`。
 idempotency key 被不同请求复用时返回 409 `idempotency_conflict`。校验失败返回
 400；无权访问和不存在统一返回 404，避免泄露 Workspace 是否存在。
 
+### 自动记忆整理（Auto Dream）
+
+仅工作区 owner 可访问与操作（非 owner 统一返回 404，访客被拒绝）：
+
+- `GET /api/memory/workspaces/:workspaceJid/dream`：返回当前工作区的自动整理配置、上次整理状态与水位、目录预算与门禁指标，以及最近整理历史（最多 15 条）。
+- `PATCH /api/memory/workspaces/:workspaceJid/dream/config`：更新工作区级配置 `{ enabled?, mode?: "auto" | "propose", minHours?: 1..720, minSessions?: 1..100 }`。
+- `POST /api/memory/workspaces/:workspaceJid/dream/run`：手动触发或预览整理，请求体 `{ dryRun?, force?, allowHighChurn? }`。`dryRun: true` 仅返回建议变更与原文依据，不落库也不推进水位；默认在移除/替代比例超过 40%（活跃记忆 ≥5 条）时触发熔断返回 `status: "blocked"`。
+- `POST /api/memory/workspaces/:workspaceJid/dream/runs/:runId/undo`：对已应用的整理批次执行单事务一键撤回（45 天内有效）；若批次中的任一条目在整理后被手动编辑，返回 409 `undo_conflict` 且不覆盖后续修改。
+
 旧的 `/api/memory/sources`、`/api/memory/search`、`/api/memory/file` 和
 `/api/memory/global` 已退役并返回 410。旧文件只保留用于显式离线导出/迁移，
 Web 和 Runtime 不再把它们当作第二个可写真相源。
