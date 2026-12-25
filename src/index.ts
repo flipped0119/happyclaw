@@ -420,6 +420,10 @@ import {
   registerRolloutHooks,
 } from './rollout.js';
 import {
+  initMemoryDreamScheduler,
+  stopMemoryDreamScheduler,
+} from './memory-dream-scheduler.js';
+import {
   findSessionsBySpec,
   findWorkspaceBySpec,
   formatContextMessages,
@@ -17116,10 +17120,8 @@ function enqueueSessionLane(laneJid: string, taskPrefix: string): boolean {
   if (shouldDeferOrBlockRolloutLane(fullLaneJid, taskPrefix)) {
     return false;
   }
-  return queue.enqueueTask(
-    fullLaneJid,
-    `${taskPrefix}:${agentId}`,
-    () => processAgentConversation(workspaceJid, agentId),
+  return queue.enqueueTask(fullLaneJid, `${taskPrefix}:${agentId}`, () =>
+    processAgentConversation(workspaceJid, agentId),
   );
 }
 
@@ -19355,6 +19357,7 @@ async function main(): Promise<void> {
       .catch((err: unknown) =>
         logger.warn({ err }, 'Error stopping automation scheduler'),
       );
+    stopMemoryDreamScheduler();
 
     try {
       shutdownTerminals();
@@ -20482,6 +20485,10 @@ async function main(): Promise<void> {
       // rewound/discarded and conversation recovery has normalized its cursors.
       // Otherwise an overdue run can race startup recovery with a fresh Runner.
       automationScheduler?.start();
+      // Start Workspace Memory Auto Dream only on the active slot; skip
+      // immediate stale=0 lock recovery during live handover so a peer
+      // draining slot's in-flight consolidation is not interrupted.
+      initMemoryDreamScheduler({ skipImmediateRecovery: handover });
       // Team mode: replies owed to groups before the restart are sent now (a
       // channel not connected yet is retried with backoff).
       resumePendingTeamReplies();
@@ -20539,6 +20546,7 @@ async function main(): Promise<void> {
           'Error stopping automation scheduler during drain',
         ),
       );
+    stopMemoryDreamScheduler();
 
     const drained = queue.beginRolloutDrain();
     seedRolloutEventBusOnDrain();

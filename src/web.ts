@@ -89,18 +89,10 @@ import audioRoutes from './routes/audio.js';
 import { codexGatewayApp } from './codex-gateway/gateway.js';
 import { initCodexCatalogSync } from './codex-gateway/model-catalog-sync.js';
 import { initModelCatalogSync } from './model-catalog-sync.js';
-import { initMemoryDreamScheduler } from './memory-dream-scheduler.js';
 import { CODEX_GATEWAY_ROUTE } from './codex-gateway/types.js';
 import { requestCompressionGatewayApp } from './request-compression-gateway/gateway.js';
-import {
-  getRolloutRole,
-  getRolloutSlot,
-  rolloutRoutes,
-} from './rollout.js';
-import {
-  RolloutEventBus,
-  type RolloutBusRecord,
-} from './rollout-event-bus.js';
+import { getRolloutRole, getRolloutSlot, rolloutRoutes } from './rollout.js';
+import { RolloutEventBus, type RolloutBusRecord } from './rollout-event-bus.js';
 import { REQUEST_COMPRESSION_GATEWAY_ROUTE } from './request-compression-gateway/runner-tokens.js';
 import channelAccountRoutes, {
   injectChannelAccountDeps,
@@ -2465,7 +2457,9 @@ export function seedRolloutEventBusOnDrain(): number {
       runId: run.runId,
       startedAt: run.startedAt,
       ...(restorable?.snapshot
-        ? { snapshot: restorable.snapshot as unknown as Record<string, unknown> }
+        ? {
+            snapshot: restorable.snapshot as unknown as Record<string, unknown>,
+          }
         : {}),
     });
     if (ok) seeded += 1;
@@ -2494,7 +2488,10 @@ function applyPeerRolloutBusRecord(record: RolloutBusRecord): void {
           runId,
         );
       }
-      if (typeof snap.thinkingText === 'string' && snap.thinkingText.length > 0) {
+      if (
+        typeof snap.thinkingText === 'string' &&
+        snap.thinkingText.length > 0
+      ) {
         updateStreamingSnapshot(
           chatJid,
           { eventType: 'thinking_delta', text: snap.thinkingText },
@@ -2581,9 +2578,7 @@ export function stopRolloutEventBusSubscriber(options?: {
   }
 }
 
-export function closeWebSocketsForRollout(
-  reason = 'rollout_handover',
-): number {
+export function closeWebSocketsForRollout(reason = 'rollout_handover'): number {
   let closedCount = 0;
   for (const [client] of [...wsClients.entries()]) {
     wsClients.delete(client);
@@ -4291,8 +4286,6 @@ export function startWebServer(webDeps: WebDeps): void {
   initCodexCatalogSync();
   // 第三方连接检测 magpie，magpie 连接定时同步模型目录（启动后延迟执行）。
   initModelCatalogSync();
-  // 工作区记忆自动巩固（Auto Dream）：启动先收口残留锁，再周期扫描到期工作区。
-  initMemoryDreamScheduler();
 
   httpServer = serve(
     {
