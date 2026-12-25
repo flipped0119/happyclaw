@@ -5354,6 +5354,7 @@ async function main(): Promise<void> {
             'auto_continue',
             [],
             mcpToolsConfig,
+            mcpToolsConfig.currentInputTurnId ?? undefined,
           );
           if (autoContResult.newSessionId) {
             sessionId = autoContResult.newSessionId;

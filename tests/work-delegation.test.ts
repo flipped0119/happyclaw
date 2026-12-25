@@ -431,30 +431,79 @@ describe('work_delegate', () => {
     expect(store.listOpenDelegatedWorkItems()).toEqual([]);
   });
 
-  test('three open items per session and five per workspace', async () => {
+  test('eight active items per session and twelve per workspace; blocked items free active slots', async () => {
     const limit = {
       ok: false,
       error:
-        '后台任务已达上限（每个会话最多 3 个、每个工作区最多 5 个同时进行）；请等已有任务完成，或在当前会话里完成。',
+        '后台任务已达上限（每个会话最多 8 个、每个工作区最多 12 个运行中，blocked 等待回复不占运行名额）；请等已有任务完成，或在当前会话里完成。',
     };
-    for (let i = 0; i < 3; i++) await delegateOk(MAIN);
+    const items: WorkItem[] = [];
+    for (let i = 0; i < 8; i++) items.push(await delegateOk(MAIN));
     expect(await delegate(callerOf(MAIN))).toEqual(limit);
-    // Another session still may, up to the workspace's five.
-    await delegateOk(MAIN_2);
-    await delegateOk(MAIN_2);
+    // Blocking one item frees an active slot without ending it.
+    await report(items[0], 'blocked', '请确认方案');
+    expect(store.countOpenDelegatedWorkItems({ originAgentId: MAIN })).toBe(8);
+    expect(store.countActiveDelegatedWorkItems({ originAgentId: MAIN })).toBe(
+      7,
+    );
+    await delegateOk(MAIN);
+    expect(await delegate(callerOf(MAIN))).toEqual(limit);
+    // Another session still may, up to the workspace's twelve active.
+    for (let i = 0; i < 4; i++) await delegateOk(MAIN_2);
     expect(await delegate(callerOf(MAIN_2))).toEqual(limit);
     // An ended item frees its place.
-    const [first] = store.listOpenDelegatedWorkItems(MAIN);
+    const [first] = store
+      .listOpenDelegatedWorkItems(MAIN)
+      .filter((entry) => entry.lastReport !== 'blocked');
     await report(first, 'ready');
     await delegateOk(MAIN_2);
   });
 
+  test('env overrides configure active limits (including 0 = unlimited) and total-open cap guards backlog', async () => {
+    process.env.DELEGATED_MAX_PER_SESSION = '2';
+    process.env.DELEGATED_MAX_PER_WORKSPACE = '3';
+    try {
+      await delegateOk(MAIN);
+      await delegateOk(MAIN);
+      expect(await delegate(callerOf(MAIN))).toEqual({
+        ok: false,
+        error:
+          '后台任务已达上限（每个会话最多 2 个、每个工作区最多 3 个运行中，blocked 等待回复不占运行名额）；请等已有任务完成，或在当前会话里完成。',
+      });
+      await delegateOk(MAIN_2);
+      expect(await delegate(callerOf(MAIN_2))).toMatchObject({ ok: false });
+
+      // Setting 0 removes limits.
+      process.env.DELEGATED_MAX_PER_SESSION = '0';
+      process.env.DELEGATED_MAX_PER_WORKSPACE = '0';
+      await delegateOk(MAIN);
+      await delegateOk(MAIN_2);
+    } finally {
+      delete process.env.DELEGATED_MAX_PER_SESSION;
+      delete process.env.DELEGATED_MAX_PER_WORKSPACE;
+    }
+
+    // Total open (including blocked) is still bounded at 20 per session by default.
+    settleOpenItems();
+    for (let i = 0; i < 20; i++) {
+      const created = await delegateOk(MAIN);
+      await report(created, 'blocked', `等待回答 ${i}`);
+    }
+    expect(await delegate(callerOf(MAIN))).toEqual({
+      ok: false,
+      error:
+        '未结束的后台任务过多（每个会话最多 20 个、每个工作区最多 30 个含等待中任务）；请先处理或停止积压的后台任务。',
+    });
+  });
+
   test('concurrent calls do not pass the limit together', async () => {
     const results = await Promise.all(
-      [0, 1, 2, 3, 4].map(() => delegate(callerOf(MAIN))),
+      Array.from({ length: 10 }, () => delegate(callerOf(MAIN))),
     );
-    expect(results.filter((r) => r.ok)).toHaveLength(3);
-    expect(store.countOpenDelegatedWorkItems({ originAgentId: MAIN })).toBe(3);
+    expect(results.filter((r) => r.ok)).toHaveLength(8);
+    expect(store.countActiveDelegatedWorkItems({ originAgentId: MAIN })).toBe(
+      8,
+    );
   });
 
   test('billing that does not allow a run refuses', async () => {
@@ -707,11 +756,36 @@ describe('work_delegations', () => {
       },
     );
 
-    // Non-owner turn (e.g. handling <work_report>) can still inspect its own delegated item.
-    const detailRes = await service.handleWorkIpc(callerOf(MAIN, null), {
+    // Non-owner turn without a matching <work_report> turn cannot read item details or ended history.
+    expect(
+      await service.handleWorkIpc(callerOf(MAIN, null), {
+        type: 'work_delegations',
+        item: `#${item.seq}`,
+        limit: 5,
+      }),
+    ).toEqual({
+      ok: false,
+      error:
+        '只有工作区主人亲自发起的对话（或处理对应汇报的轮次）可以查看后台任务详情与 Worker 输出。',
+    });
+    const nonOwnerList = await service.handleWorkIpc(callerOf(MAIN, null), {
+      type: 'work_delegations',
+      includeEnded: true,
+    });
+    expect(nonOwnerList).toEqual({ ok: true, data: [] });
+
+    // A matching <work_report> turn (even though non-owner) CAN inspect its reported item.
+    const reportTurnCaller = {
+      ...callerOf(MAIN, null),
+      reportTurnForItem: vi.fn((turnId: string | null, id: string | null) => {
+        return turnId === 'turn-report' && (id === null || id === item.id);
+      }),
+    };
+    const detailRes = await service.handleWorkIpc(reportTurnCaller, {
       type: 'work_delegations',
       item: `#${item.seq}`,
       limit: 5,
+      inputTurnId: 'turn-report',
     });
     expect(detailRes.ok).toBe(true);
     const detail = (
@@ -737,6 +811,23 @@ describe('work_delegations', () => {
         (m) => m.role === 'assistant' && m.text.includes('定位到列表重复渲染'),
       ),
     ).toBe(true);
+
+    // Original task survives even when there are > 50 events.
+    const longTask = await delegateOk(MAIN, {
+      title: '长事件任务',
+      task: '最初的完整任务描述',
+    });
+    for (let i = 0; i < 55; i++) {
+      await report(longTask, 'progress', `步骤 ${i}`);
+    }
+    const longDetail = await service.handleWorkIpc(callerOf(MAIN), {
+      type: 'work_delegations',
+      item: `#${longTask.seq}`,
+    });
+    expect(longDetail).toMatchObject({
+      ok: true,
+      data: { item: { task: '最初的完整任务描述' } },
+    });
 
     // Another session's item cannot be read by a non-owner turn, but owner turn can.
     const other = await delegateOk(MAIN_2, { title: '别的会话详情' });
@@ -871,34 +962,90 @@ describe('a delegated worker reports to its session', () => {
         '只有工作区主人亲自发起的对话可以停止或跟进后台任务；请把用户的意思转告主人。',
     });
 
-    // A matching <work_report> turn for an unverified ready item may auto-bounce ONCE.
+    // A matching <work_report> turn for an unverified ready item may auto-bounce ONCE,
+    // even if two parallel reopen calls race inside the same turn.
     const reportCaller = {
       ...callerOf(MAIN, null),
-      reportTurnForItem: vi.fn((turnId: string | null, id: string) => {
-        return turnId === 'turn-report' && id === item.id;
+      reportTurnForItem: vi.fn((turnId: string | null, id: string | null) => {
+        return turnId === 'turn-report' && (id === null || id === item.id);
       }),
     };
-    expect(
-      await service.handleWorkIpc(reportCaller, {
+    const [firstBounce, secondBounce] = await Promise.all([
+      service.handleWorkIpc(reportCaller, {
         type: 'work_followup',
         item: `#${item.seq}`,
         message: '请补跑单元测试并贴出命令和结果。',
         reopen: true,
         inputTurnId: 'turn-report',
       }),
-    ).toEqual({ ok: true, data: {} });
+      service.handleWorkIpc(reportCaller, {
+        type: 'work_followup',
+        item: `#${item.seq}`,
+        message: '并发第二次打回',
+        reopen: true,
+        inputTurnId: 'turn-report',
+      }),
+    ]);
+    expect([firstBounce.ok, secondBounce.ok].sort()).toEqual([false, true]);
+    const rejectedBounce = firstBounce.ok ? secondBounce : firstBounce;
+    expect(rejectedBounce).toEqual({
+      ok: false,
+      error:
+        '这个后台任务已经自动打回补证过一次，不再自动重试；请在汇总中向用户说明缺少验证证据，由用户决定是否继续补证。',
+    });
     expect(store.getWorkItem(item.id)).toMatchObject({
       status: 'open',
       outcome: null,
       endedAt: null,
       lastReport: 'progress',
+      lastEvidence: null,
     });
     const bounceFollowup = rows(laneOf(item.agentId)).at(-1)!;
     expect(
       gate.readTeamInput(bounceFollowup.attachments)?.attrs,
     ).toContainEqual(['reopen', 'true']);
+    // Resume event records a concise reason rather than duplicating the full followup text.
+    const resumeEvent = store
+      .listWorkEvents(item.id)
+      .find((e) => e.kind === 'resume');
+    expect(resumeEvent?.text).toBe('缺少验证证据，自动打回补证');
 
-    // Worker reports ready AGAIN without evidence -> second auto-bounce is blocked (anti-loop).
+    // Progress evidence followed by failure clears evidence and never marks [present].
+    await service.handleWorkIpc(
+      { folder: FOLDER, agentId: item.agentId },
+      {
+        type: 'work_report',
+        state: 'progress',
+        summary: '尝试补跑',
+        evidence: 'partial log',
+        artifacts: ['tmp/draft.md'],
+      },
+    );
+    await service.handleWorkIpc(
+      { folder: FOLDER, agentId: item.agentId },
+      {
+        type: 'work_report',
+        state: 'failed',
+        summary: '测试失败无法通过',
+        artifacts: [],
+      },
+    );
+    const failedView = service
+      .listWorkItemViews(WORKSPACE, { origin: 'delegated', limit: 50 })
+      .find((v) => v.id === item.id)!;
+    expect(failedView.lastEvidence).toBeNull();
+    expect(failedView.evidenceStatus).toBe('not_applicable');
+    expect(failedView.artifacts).toEqual([]);
+
+    // Reopen as owner, then report ready AGAIN without evidence -> second auto-bounce is still blocked.
+    expect(
+      await service.handleWorkIpc(callerOf(MAIN), {
+        type: 'work_followup',
+        item: `#${item.seq}`,
+        message: '主人要求重跑',
+        reopen: true,
+      }),
+    ).toEqual({ ok: true, data: {} });
     await report(item, 'ready', '还是没跑测试');
     expect(
       await service.handleWorkIpc(reportCaller, {
@@ -1194,6 +1341,44 @@ describe('views', () => {
     expect(service.getWorkItemDetail(item.id)?.item.originSessionName).toBe(
       `会话 ${MAIN}`,
     );
+
+    // SQL-level origin filtering works before LIMIT and team items never mark evidenceStatus=missing.
+    const teamItem = store.insertWorkItem({
+      id: 'team-view-origin-test',
+      workspaceJid: WORKSPACE,
+      workspaceFolder: FOLDER,
+      channelJid: 'feishu:oc_team_origin',
+      agentId: 'team-worker-origin',
+      title: '团队项',
+      sourceMessageId: 'om_team_origin_1',
+      sourceRouteJid: 'feishu:oc_team_origin',
+      mandate: {
+        strength: 'explicit',
+        requesterImId: null,
+        requesterName: null,
+        requesterListed: true,
+        requesterIsOwner: true,
+        matchedRules: [],
+        settingsVersion: 1,
+        writable: true,
+      },
+      now: '2099-01-01T00:00:00.000Z',
+    });
+    store.updateWorkItem(
+      teamItem.id,
+      { status: 'ended', outcome: 'completed', lastReport: 'ready' },
+      '2099-01-01T00:00:01.000Z',
+    );
+    const teamView = service
+      .listWorkItemViews(WORKSPACE, { origin: 'team', limit: 1 })
+      .find((v) => v.id === teamItem.id)!;
+    expect(teamView.evidenceStatus).toBe('not_applicable');
+    const delegatedOnly = service.listWorkItemViews(WORKSPACE, {
+      origin: 'delegated',
+      limit: 1,
+    });
+    expect(delegatedOnly).toHaveLength(1);
+    expect(delegatedOnly[0].origin).toBe('delegated');
   });
 });
 

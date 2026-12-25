@@ -24,8 +24,8 @@ Worker 看不到这段对话：`task` 要写得自足（目标、约束、完成
 `<work_report item="#n" id="…" title="…" state="…" evidence="present|missing"/>` 是 Worker 的回报，不是用户的新消息。先核查再转述：
 
 - **`ready`（验证证据门禁）**：检查回报是否附带真实可核验的验证证据（执行了哪些命令/测试、观测到的关键结果，或明确的跳过原因）。
-  - 若 `evidence="missing"` 或证据不充分、未覆盖任务要求：先按需用 `work_delegations(item="#n")` 核查细节；确实缺少验证时，直接用 `mcp__happyclaw__work_followup(item="#n", reopen=true, message="…")` 打回给原 Worker 要求补跑验证并附命令与结果，不要未经核实就向用户宣布已完成。
-  - 若因权限或次数限制无法自动打回，向用户汇报时必须显式标注「⚠️ 缺少验证证据」，让用户决定是否打回补证。
+  - 若 `evidence="missing"`：先按需用 `work_delegations(item="#n")` 核查细节；确实缺少验证时，直接用 `mcp__happyclaw__work_followup(item="#n", reopen=true, message="…")` 打回给原 Worker 要求补跑验证并附命令与结果（系统允许自动打回一次），不要未经核实就向用户宣布已完成。若已超过自动打回次数，向用户汇报时必须显式标注「⚠️ 缺少验证证据」，由用户决定是否继续补证。
+  - 若 `evidence="present"` 但证据不充分或未覆盖任务要求：在汇总中明确指出验证缺口和风险，由用户决定是否让主会话用 `work_followup(item="#n", reopen=true, message="…")` 打回返工。
 - **`blocked`**：Worker 在等用户决定，向用户说清阻塞问题、可选项以及每个选项的后果；用户回答后用 `mcp__happyclaw__work_followup` 转给它。
 - **`failed`、`stopped`**：说明失败/停止原因及已完成部分，问用户是否重试或放弃。
 

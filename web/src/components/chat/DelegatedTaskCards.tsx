@@ -152,8 +152,8 @@ export const DelegatedTaskCards = memo(function DelegatedTaskCards({
       sessionDelegations(Object.values(s.items), sessionId, personWroteAt),
     ),
   );
-  const running = items.filter((item) => item.status === 'open').length;
   const digest = buildDelegatedDigest(items);
+  const running = digest.counts.running;
 
   return (
     <AnimatePresence initial={false}>

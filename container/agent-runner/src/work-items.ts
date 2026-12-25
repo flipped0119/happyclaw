@@ -537,13 +537,20 @@ export const DELEGATION_ENDED_DEFAULT_LIMIT = 10;
 export type WorkEvidenceStatus = 'present' | 'missing' | 'not_applicable';
 
 export function deriveWorkEvidenceStatus(
-  item: Pick<WorkItem, 'lastReport' | 'lastEvidence'>,
+  item: Pick<WorkItem, 'lastReport' | 'lastEvidence'> &
+    Partial<Pick<WorkItem, 'origin' | 'status' | 'outcome'>>,
 ): WorkEvidenceStatus {
+  if (item.origin !== undefined && item.origin !== 'delegated') {
+    return 'not_applicable';
+  }
+  if (item.lastReport !== 'ready') return 'not_applicable';
+  if (item.status === 'ended' && item.outcome !== 'completed') {
+    return 'not_applicable';
+  }
   if (typeof item.lastEvidence === 'string' && item.lastEvidence.trim()) {
     return 'present';
   }
-  if (item.lastReport === 'ready') return 'missing';
-  return 'not_applicable';
+  return 'missing';
 }
 
 /**
@@ -645,10 +652,14 @@ export function clipWorkExcerpt(text: string, maxChars: number): string {
   );
 }
 
-/** Open delegated items one session may have at a time. */
-export const DELEGATED_OPEN_PER_SESSION = 3;
-/** Open delegated items one workspace may have at a time. */
-export const DELEGATED_OPEN_PER_WORKSPACE = 5;
+/** Default active (non-blocked) delegated items one session may run at once. */
+export const DELEGATED_OPEN_PER_SESSION = 8;
+/** Default active (non-blocked) delegated items one workspace may run at once. */
+export const DELEGATED_OPEN_PER_WORKSPACE = 12;
+/** Default total open (including blocked) delegated items per session. */
+export const DELEGATED_TOTAL_OPEN_PER_SESSION = 20;
+/** Default total open (including blocked) delegated items per workspace. */
+export const DELEGATED_TOTAL_OPEN_PER_WORKSPACE = 30;
 /** `work_delegate.task`, in characters. */
 export const DELEGATE_TASK_CHAR_LIMIT = 8000;
 /** `work_delegate.context`, in characters. */

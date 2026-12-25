@@ -192,8 +192,13 @@ function formatDelegationDetail(detail: DelegatedWorkDetail): string {
     lines.push('', '### 原始任务', clipWorkExcerpt(item.task, 1200));
   }
   if (events.length > 0) {
-    lines.push('', `### 时间线（最近 ${events.length} 条）`);
-    for (const event of events.slice(-15)) {
+    const shownEvents = events.slice(-15);
+    const heading =
+      events.length > shownEvents.length
+        ? `### 时间线（最近 ${shownEvents.length} / ${events.length} 条）`
+        : `### 时间线（最近 ${shownEvents.length} 条）`;
+    lines.push('', heading);
+    for (const event of shownEvents) {
       const label = EVENT_LABELS[event.kind] ?? event.kind;
       const stateSuffix = event.state ? `(${event.state})` : '';
       const body = event.text
@@ -325,7 +330,7 @@ export function createDelegationTools(
           .max(DELEGATION_DETAIL_MESSAGE_LIMIT)
           .optional()
           .describe(
-            `详情模式为拉取的 Worker 最近输出条数（1-${DELEGATION_DETAIL_MESSAGE_LIMIT}，默认 10）；列表模式为最多包含的已结束任务数（默认 10）`,
+            `详情模式为拉取的 Worker 最近输出条数（1-${DELEGATION_DETAIL_MESSAGE_LIMIT}，默认 10）；列表模式为最多包含的已结束任务数（1-20，默认 10）`,
           ),
       }),
       async ({ item, includeEnded, scope, limit }) => {
@@ -346,9 +351,7 @@ export function createDelegationTools(
             includeEnded: includeEnded ?? true,
             ...(scope ? { scope } : {}),
             ...(limit !== undefined ? { limit } : {}),
-            ...(scope === 'workspace'
-              ? { inputTurnId: currentInputTurnId() || null }
-              : {}),
+            inputTurnId: currentInputTurnId() || null,
           },
           formatDelegationDigest,
         );

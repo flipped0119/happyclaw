@@ -471,7 +471,7 @@ function delegatedWorkerTools(call: WorkIpcCall): SdkMcpToolDefinition<any>[] {
             state,
             summary,
             ...(evidence ? { evidence } : {}),
-            ...(artifacts?.length ? { artifacts } : {}),
+            ...(artifacts !== undefined ? { artifacts } : {}),
           },
           () =>
             state === 'ready' && !evidence

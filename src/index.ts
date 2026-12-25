@@ -9622,33 +9622,49 @@ function ownerTurnOf(
 }
 
 /**
- * True only when every input in the delivered turn batch is a host-composed
- * `work_item_input` and at least one is a `<work_report>` for `workItemId`.
+ * True only when every input in the delivered turn batch is either a
+ * host-composed `work_item_input` or a verified workspace-owner human input
+ * (never a non-owner group member or automation run), and at least one input
+ * is a `<work_report>` (matching `workItemId` when specified).
  */
 function reportTurnForItemOf(
   sourceGroup: string,
+  sourceGroupEntry: RegisteredGroup | undefined,
   ipcAgentId: string,
   inputTurnId: string | null,
-  workItemId: string,
+  workItemId: string | null,
 ): boolean {
-  if (!inputTurnId) return false;
+  const ownerUserId = sourceGroupEntry?.created_by;
+  if (!ownerUserId || !inputTurnId) return false;
   const turnScope = agentBuilderTurnScope(sourceGroup, ipcAgentId);
   const turns = activeAgentBuilderTurns.deliveredTurnsThrough(
     turnScope,
     inputTurnId,
   );
   if (turns.length === 0) return false;
+  const ownerIdentity = {
+    ownerUserId,
+    workspaceFolder: sourceGroup,
+    homeFolder: getUserHomeGroup(ownerUserId)?.folder,
+    registration: (jid: string) =>
+      registeredGroups[jid] ?? getRegisteredGroup(jid),
+    ownerRegistrations: () => getGroupsByOwner(ownerUserId),
+  };
   let matchedItem = false;
   for (const turn of turns) {
     const row = getAgentBuilderInputMessage(turn.chatJid, turn.messageId);
-    if (!row || row.source_kind !== 'work_item_input') return false;
-    const header = readTeamInput(row.attachments);
-    if (
-      header?.tag === 'work_report' &&
-      header.facts?.workItemId === workItemId
-    ) {
-      matchedItem = true;
+    if (!row) return false;
+    if (row.source_kind === 'work_item_input') {
+      const header = readTeamInput(row.attachments);
+      if (
+        header?.tag === 'work_report' &&
+        (workItemId === null || header.facts?.workItemId === workItemId)
+      ) {
+        matchedItem = true;
+      }
+      continue;
     }
+    if (!isWorkspaceOwnerInput(row, ownerIdentity)) return false;
   }
   return matchedItem;
 }
@@ -9903,7 +9919,13 @@ async function processTaskIpc(
         ownerTurn: (inputTurnId) =>
           ownerTurnOf(sourceGroup, sourceGroupEntry, ipcAgentId, inputTurnId),
         reportTurnForItem: (inputTurnId, workItemId) =>
-          reportTurnForItemOf(sourceGroup, ipcAgentId, inputTurnId, workItemId),
+          reportTurnForItemOf(
+            sourceGroup,
+            sourceGroupEntry,
+            ipcAgentId,
+            inputTurnId,
+            workItemId,
+          ),
       },
       data as unknown as { type: string } & Record<string, unknown>,
     ).then((result) =>

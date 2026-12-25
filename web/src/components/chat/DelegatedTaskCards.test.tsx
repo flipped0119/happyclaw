@@ -118,7 +118,8 @@ describe('delegated task cards', () => {
     ]);
     expect(section()?.getAttribute('aria-label')).toBe('后台任务');
     expect(section()?.textContent).toContain('1 个等你处理');
-    expect(section()?.textContent).toContain('2 个进行中');
+    expect(section()?.textContent).toContain('1 个进行中');
+    expect(section()?.textContent).not.toContain('2 个进行中');
     expect(rows().map((row) => row.textContent)).toEqual([
       expect.stringMatching(/^#1 任务 1进行中已读完接口定义/),
       expect.stringMatching(/^#2 任务 2等你回答要不要覆盖旧文档？/),

@@ -65,9 +65,11 @@ import {
   getTeamMountByRouter,
   listAllTeamMounts,
   getWorkDecisionForTrigger,
+  getWorkEventByTrigger,
   getWorkItem,
   getWorkItemByAgent,
   getWorkItemBySource,
+  countActiveDelegatedWorkItems,
   countOpenDelegatedWorkItems,
   countWorkEvents,
   countWorkItemsByChannel,
@@ -117,6 +119,8 @@ import {
   DELEGATED_OPEN_PER_SESSION,
   DELEGATED_OPEN_PER_WORKSPACE,
   DELEGATED_REPORT_STATES,
+  DELEGATED_TOTAL_OPEN_PER_SESSION,
+  DELEGATED_TOTAL_OPEN_PER_WORKSPACE,
   DELEGATION_DETAIL_DEFAULT_LIMIT,
   DELEGATION_DETAIL_MESSAGE_LIMIT,
   DELEGATION_ENDED_DEFAULT_LIMIT,
@@ -790,10 +794,7 @@ export function listWorkItemViews(
     limit?: number;
   },
 ): WorkItemView[] {
-  const all = listWorkItems(workspaceJid, options);
-  const items = options?.origin
-    ? all.filter((item) => item.origin === options.origin)
-    : all;
+  const items = listWorkItems(workspaceJid, options);
   // One read for every name the list shows, not two per item.
   const names = getRegisteredGroupNames([
     ...new Set(
@@ -1054,15 +1055,16 @@ export interface WorkIpcCaller {
    */
   ownerTurn?: (inputTurnId: string | null) => OwnerTurn | null;
   /**
-   * True only when every input in the calling turn is a host-composed
-   * `work_item_input` and at least one is a `<work_report>` for `workItemId`.
-   * Allows one bounded automatic bounce-back when a `ready` report lacks
-   * verification evidence, without letting non-owner human messages bypass the
-   * owner gate.
+   * True only when every input in the calling turn is either a host-composed
+   * `work_item_input` or a verified workspace-owner human input, and at least
+   * one is a `<work_report>` (for `workItemId` when non-null).
+   * Allows inspecting the reported item and one bounded automatic bounce-back
+   * when a `ready` report lacks verification evidence, without letting
+   * non-owner human messages bypass the owner gate.
    */
   reportTurnForItem?: (
     inputTurnId: string | null,
-    workItemId: string,
+    workItemId: string | null,
   ) => boolean;
 }
 
@@ -2254,17 +2256,61 @@ function restoreIfOnlyResumedBy(item: WorkItem, trigger: string): WorkItem {
 
 // ── Multi-task mode: delegated work ────────────────────────────────────
 
+function parseDelegatedLimitEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+/** Active concurrency and total-open guardrails (0 = unlimited). */
+export function delegatedConcurrencyLimits(): {
+  activePerSession: number;
+  activePerWorkspace: number;
+  totalOpenPerSession: number;
+  totalOpenPerWorkspace: number;
+} {
+  const activePerSession = parseDelegatedLimitEnv(
+    'DELEGATED_MAX_PER_SESSION',
+    DELEGATED_OPEN_PER_SESSION,
+  );
+  const activePerWorkspace = parseDelegatedLimitEnv(
+    'DELEGATED_MAX_PER_WORKSPACE',
+    DELEGATED_OPEN_PER_WORKSPACE,
+  );
+  return {
+    activePerSession,
+    activePerWorkspace,
+    totalOpenPerSession:
+      activePerSession === 0
+        ? 0
+        : Math.max(DELEGATED_TOTAL_OPEN_PER_SESSION, activePerSession),
+    totalOpenPerWorkspace:
+      activePerWorkspace === 0
+        ? 0
+        : Math.max(DELEGATED_TOTAL_OPEN_PER_WORKSPACE, activePerWorkspace),
+  };
+}
+
 /** Errors the delegating session's model reads, in the contract's words. */
 const DELEGATION_ERRORS = {
   singleTask: '当前工作区是单任务模式，不能派出后台任务；请在当前会话里完成。',
   notOwner:
     '只有工作区主人亲自发起的对话可以派出后台任务；请在当前会话里完成。',
-  limit: `后台任务已达上限（每个会话最多 ${DELEGATED_OPEN_PER_SESSION} 个、每个工作区最多 ${DELEGATED_OPEN_PER_WORKSPACE} 个同时进行）；请等已有任务完成，或在当前会话里完成。`,
+  limit: (limits: { activePerSession: number; activePerWorkspace: number }) =>
+    `后台任务已达上限（每个会话最多 ${limits.activePerSession === 0 ? '不限' : `${limits.activePerSession} 个`}、每个工作区最多 ${limits.activePerWorkspace === 0 ? '不限' : `${limits.activePerWorkspace} 个`}运行中，blocked 等待回复不占运行名额）；请等已有任务完成，或在当前会话里完成。`,
+  totalOpenLimit: (limits: {
+    totalOpenPerSession: number;
+    totalOpenPerWorkspace: number;
+  }) =>
+    `未结束的后台任务过多（每个会话最多 ${limits.totalOpenPerSession === 0 ? '不限' : `${limits.totalOpenPerSession} 个`}、每个工作区最多 ${limits.totalOpenPerWorkspace === 0 ? '不限' : `${limits.totalOpenPerWorkspace} 个`}含等待中任务）；请先处理或停止积压的后台任务。`,
   billing: '当前额度不足，不能派出后台任务。',
   ended: '这个后台任务已经结束。',
   notFound: (item: string) => `没有找到这个后台任务：${item}。`,
   manageNotOwner:
     '只有工作区主人亲自发起的对话可以停止或跟进后台任务；请把用户的意思转告主人。',
+  detailNotOwner:
+    '只有工作区主人亲自发起的对话（或处理对应汇报的轮次）可以查看后台任务详情与 Worker 输出。',
   workspaceScopeNotOwner:
     '只有工作区主人亲自发起的对话可以查看整个工作区的后台任务。',
   cannotReopenStopped:
@@ -2581,19 +2627,36 @@ async function handleWorkDelegate(
   });
 }
 
+function assertDelegatedCapacity(lane: DelegatingLane): void {
+  const limits = delegatedConcurrencyLimits();
+  if (
+    (limits.activePerSession > 0 &&
+      countActiveDelegatedWorkItems({ originAgentId: lane.agentId }) >=
+        limits.activePerSession) ||
+    (limits.activePerWorkspace > 0 &&
+      countActiveDelegatedWorkItems({ workspaceJid: lane.workspaceJid }) >=
+        limits.activePerWorkspace)
+  ) {
+    fail(DELEGATION_ERRORS.limit(limits));
+  }
+  if (
+    (limits.totalOpenPerSession > 0 &&
+      countOpenDelegatedWorkItems({ originAgentId: lane.agentId }) >=
+        limits.totalOpenPerSession) ||
+    (limits.totalOpenPerWorkspace > 0 &&
+      countOpenDelegatedWorkItems({ workspaceJid: lane.workspaceJid }) >=
+        limits.totalOpenPerWorkspace)
+  ) {
+    fail(DELEGATION_ERRORS.totalOpenLimit(limits));
+  }
+}
+
 async function delegate(
   lane: DelegatingLane,
   request: ReturnType<typeof parseDelegateRequest>,
   origin: DelegationOriginInput,
 ): Promise<WorkDelegateResult> {
-  if (
-    countOpenDelegatedWorkItems({ originAgentId: lane.agentId }) >=
-      DELEGATED_OPEN_PER_SESSION ||
-    countOpenDelegatedWorkItems({ workspaceJid: lane.workspaceJid }) >=
-      DELEGATED_OPEN_PER_WORKSPACE
-  ) {
-    fail(DELEGATION_ERRORS.limit);
-  }
+  assertDelegatedCapacity(lane);
   // The billing gate every run of the owner passes.
   const owner = lane.workspace.created_by
     ? getUserById(lane.workspace.created_by)
@@ -2748,12 +2811,20 @@ function findDelegatedItemRef(
   return { text, item };
 }
 
+function hasStrictOwnerTurn(
+  caller: WorkIpcCaller,
+  inputTurnId: string | null,
+): boolean {
+  return !!caller.ownerTurn?.(inputTurnId)?.input;
+}
+
 function handleWorkDelegations(
   caller: WorkIpcCaller,
   payload: Record<string, unknown> = {},
 ): DelegatedWorkSummary[] | DelegatedWorkDetail {
   const lane = requireDelegatingLane(caller, 'manage');
   const inputTurnId = stringField(payload.inputTurnId) || null;
+  const isStrictOwner = hasStrictOwnerTurn(caller, inputTurnId);
   if (payload.item !== undefined && payload.item !== null) {
     const { text, item } = findDelegatedItemRef(
       lane.workspaceJid,
@@ -2763,19 +2834,29 @@ function handleWorkDelegations(
       !!item &&
       item.origin === 'delegated' &&
       item.originAgentId === lane.agentId;
-    const workspaceOwned =
+    const sameWorkspace =
       !!item &&
       item.origin === 'delegated' &&
-      item.workspaceJid === lane.workspaceJid &&
-      !!caller.ownerTurn?.(inputTurnId);
-    if (!item || (!sameSession && !workspaceOwned)) {
+      item.workspaceJid === lane.workspaceJid;
+    const isReportForItem =
+      sameSession && caller.reportTurnForItem?.(inputTurnId, item.id) === true;
+    const canReadOwn = sameSession && (isStrictOwner || isReportForItem);
+    const canReadWorkspace = sameWorkspace && isStrictOwner;
+    if (!item || !sameWorkspace) {
       fail(DELEGATION_ERRORS.notFound(text));
     }
+    if (!canReadOwn && !canReadWorkspace) {
+      fail(
+        sameSession
+          ? DELEGATION_ERRORS.detailNotOwner
+          : DELEGATION_ERRORS.notFound(text),
+      );
+    }
     const events = listWorkEvents(item.id, 50);
-    const requestEvent = events.find(
-      (event) =>
-        event.kind === 'input' &&
-        event.triggerMessageId === item.sourceMessageId,
+    const requestEvent = getWorkEventByTrigger(
+      item.id,
+      'input',
+      item.sourceMessageId,
     );
     const messageLimit =
       typeof payload.limit === 'number' && Number.isFinite(payload.limit)
@@ -2794,11 +2875,13 @@ function handleWorkDelegations(
 
   const scope = payload.scope === 'workspace' ? 'workspace' : 'session';
   if (scope === 'workspace') {
-    if (!caller.ownerTurn?.(inputTurnId)) {
+    if (!isStrictOwner) {
       fail(DELEGATION_ERRORS.workspaceScopeNotOwner);
     }
   }
-  const includeEnded = payload.includeEnded === true;
+  const canReadEnded =
+    isStrictOwner || caller.reportTurnForItem?.(inputTurnId, null) === true;
+  const includeEnded = payload.includeEnded === true && canReadEnded;
   const endedLimit =
     typeof payload.limit === 'number' && Number.isFinite(payload.limit)
       ? Math.min(
@@ -2887,43 +2970,12 @@ async function handleWorkFollowup(
   caller: WorkIpcCaller,
   payload: Record<string, unknown>,
 ): Promise<Record<string, never>> {
-  const lane = requireDelegatingLane(caller, 'manage');
+  const { workspaceJid } = requireDelegatingLane(caller, 'manage');
   if (payload.reopen !== undefined && typeof payload.reopen !== 'boolean') {
     fail('reopen must be a boolean.');
   }
   const reopen = payload.reopen === true;
   const inputTurnId = stringField(payload.inputTurnId) || null;
-  const isOwnerTurn = !!caller.ownerTurn?.(inputTurnId);
-
-  const { text: refText, item } = findDelegatedItemRef(
-    lane.workspaceJid,
-    payload.item,
-  );
-  if (
-    !item ||
-    item.origin !== 'delegated' ||
-    item.originAgentId !== lane.agentId
-  ) {
-    if (!isOwnerTurn) fail(DELEGATION_ERRORS.manageNotOwner);
-    fail(DELEGATION_ERRORS.notFound(refText));
-  }
-
-  let autoEvidenceBounce = false;
-  if (!isOwnerTurn) {
-    const canAutoBounce =
-      reopen &&
-      item.status === 'ended' &&
-      item.outcome === 'completed' &&
-      deriveWorkEvidenceStatus(item) === 'missing' &&
-      item.mandate.requesterIsOwner &&
-      caller.reportTurnForItem?.(inputTurnId, item.id) === true;
-    if (!canAutoBounce) fail(DELEGATION_ERRORS.manageNotOwner);
-    if (countWorkEvents(item.id, 'resume', 'evidence_bounce') >= 1) {
-      fail(DELEGATION_ERRORS.evidenceBounceLimit);
-    }
-    autoEvidenceBounce = true;
-  }
-
   const message = requireText(
     payload.message,
     'message',
@@ -2934,158 +2986,144 @@ async function handleWorkFollowup(
   }
   const steer = payload.steer === true;
 
-  if (item.status === 'ended') {
-    if (!reopen) fail(DELEGATION_ERRORS.ended);
-    if (item.outcome === 'stopped') fail(DELEGATION_ERRORS.cannotReopenStopped);
-    if (!hasWorkerSession(item)) fail(DELEGATION_ERRORS.workerGone);
-    return delegationLocks.withLocks([lane.workspaceJid], () => {
-      const current = getWorkItem(item.id);
+  // Judge ownership, state and capacity atomically inside the workspace lock
+  // so concurrent follow-ups / auto-bounces cannot slip past the gate.
+  return delegationLocks.withLocks([workspaceJid], () => {
+    const lane = requireDelegatingLane(caller, 'manage');
+    const isOwnerTurn = reopen
+      ? hasStrictOwnerTurn(caller, inputTurnId)
+      : !!caller.ownerTurn?.(inputTurnId);
+    const { text: refText, item } = findDelegatedItemRef(
+      lane.workspaceJid,
+      payload.item,
+    );
+    if (
+      !item ||
+      item.origin !== 'delegated' ||
+      item.originAgentId !== lane.agentId
+    ) {
+      if (!isOwnerTurn) fail(DELEGATION_ERRORS.manageNotOwner);
+      fail(DELEGATION_ERRORS.notFound(refText));
+    }
+
+    if (!isOwnerTurn) {
+      const bouncedAlready =
+        countWorkEvents(item.id, 'resume', 'evidence_bounce') >= 1;
       if (
-        !current ||
-        current.origin !== 'delegated' ||
-        current.originAgentId !== lane.agentId
+        reopen &&
+        bouncedAlready &&
+        caller.reportTurnForItem?.(inputTurnId, item.id) === true
       ) {
-        fail(DELEGATION_ERRORS.notFound(refText));
+        fail(DELEGATION_ERRORS.evidenceBounceLimit);
       }
-      if (current.status === 'ended') {
-        if (current.outcome === 'stopped') {
-          fail(DELEGATION_ERRORS.cannotReopenStopped);
-        }
-        if (!hasWorkerSession(current)) fail(DELEGATION_ERRORS.workerGone);
-        if (
-          autoEvidenceBounce &&
-          countWorkEvents(current.id, 'resume', 'evidence_bounce') >= 1
-        ) {
-          fail(DELEGATION_ERRORS.evidenceBounceLimit);
-        }
-        if (
-          countOpenDelegatedWorkItems({ originAgentId: lane.agentId }) >=
-            DELEGATED_OPEN_PER_SESSION ||
-          countOpenDelegatedWorkItems({ workspaceJid: lane.workspaceJid }) >=
-            DELEGATED_OPEN_PER_WORKSPACE
-        ) {
-          fail(DELEGATION_ERRORS.limit);
-        }
-        const owner = lane.workspace.created_by
-          ? getUserById(lane.workspace.created_by)
-          : undefined;
-        if (
-          !owner ||
-          owner.status !== 'active' ||
-          !checkBillingAccessFresh(owner.id, owner.role).allowed
-        ) {
-          fail(DELEGATION_ERRORS.billing);
-        }
-        const reopened = patchItem(current, {
-          status: 'open',
-          outcome: null,
-          endedAt: null,
-          attention: null,
-          lastReport: 'progress',
-        });
-        recordWorkEvent({
-          workItemId: current.id,
-          kind: 'resume',
-          state: autoEvidenceBounce ? 'evidence_bounce' : 'followup_reopen',
-          text: message,
-          now: now(),
-        });
-        const eventId = recordWorkEvent({
-          workItemId: current.id,
-          kind: 'input',
-          text: message,
-          now: now(),
-        });
-        injectTeamInput({
-          workspaceJid: current.workspaceJid,
-          agentId: current.agentId,
-          messageId: `work-followup-${current.id}-${eventId}`,
-          content: message,
-          item: {
-            tag: 'work_followup',
-            attrs: [
-              ['item', `#${current.seq}`],
-              ['id', current.id],
-              ['origin', 'delegated'],
-              ['reopen', 'true'],
-            ],
-            facts: { workItemId: current.id },
-          },
-          ...(steer ? { mode: 'steer' as const } : {}),
-        });
-        broadcast(reopened);
-        return {};
+      const canAutoBounce =
+        reopen &&
+        item.status === 'ended' &&
+        item.outcome === 'completed' &&
+        deriveWorkEvidenceStatus(item) === 'missing' &&
+        item.mandate.requesterIsOwner &&
+        caller.reportTurnForItem?.(inputTurnId, item.id) === true;
+      if (!canAutoBounce) fail(DELEGATION_ERRORS.manageNotOwner);
+    }
+
+    if (item.status === 'ended') {
+      if (!reopen) fail(DELEGATION_ERRORS.ended);
+      if (item.outcome === 'stopped') {
+        fail(DELEGATION_ERRORS.cannotReopenStopped);
       }
+      if (!hasWorkerSession(item)) fail(DELEGATION_ERRORS.workerGone);
+      assertDelegatedCapacity(lane);
+      const owner = lane.workspace.created_by
+        ? getUserById(lane.workspace.created_by)
+        : undefined;
+      if (
+        !owner ||
+        owner.status !== 'active' ||
+        !checkBillingAccessFresh(owner.id, owner.role).allowed
+      ) {
+        fail(DELEGATION_ERRORS.billing);
+      }
+      const autoEvidenceBounce = !isOwnerTurn;
+      const reopened = patchItem(item, {
+        status: 'open',
+        outcome: null,
+        endedAt: null,
+        attention: null,
+        lastReport: 'progress',
+        lastEvidence: null,
+      });
+      recordWorkEvent({
+        workItemId: item.id,
+        kind: 'resume',
+        state: autoEvidenceBounce ? 'evidence_bounce' : 'followup_reopen',
+        text: autoEvidenceBounce
+          ? '缺少验证证据，自动打回补证'
+          : '重新打开并跟进',
+        now: now(),
+      });
       const eventId = recordWorkEvent({
-        workItemId: current.id,
+        workItemId: item.id,
         kind: 'input',
         text: message,
         now: now(),
       });
-      const updated =
-        current.attention || current.lastReport === 'blocked'
-          ? patchItem(current, {
-              attention: null,
-              ...(current.lastReport === 'blocked'
-                ? { lastReport: 'progress' as const }
-                : {}),
-            })
-          : current;
       injectTeamInput({
-        workspaceJid: current.workspaceJid,
-        agentId: current.agentId,
-        messageId: `work-followup-${current.id}-${eventId}`,
+        workspaceJid: item.workspaceJid,
+        agentId: item.agentId,
+        messageId: `work-followup-${item.id}-${eventId}`,
         content: message,
         item: {
           tag: 'work_followup',
           attrs: [
-            ['item', `#${current.seq}`],
-            ['id', current.id],
+            ['item', `#${item.seq}`],
+            ['id', item.id],
             ['origin', 'delegated'],
+            ['reopen', 'true'],
           ],
-          facts: { workItemId: current.id },
+          facts: { workItemId: item.id },
         },
         ...(steer ? { mode: 'steer' as const } : {}),
       });
-      broadcast(updated);
+      broadcast(reopened);
       return {};
+    }
+
+    const eventId = recordWorkEvent({
+      workItemId: item.id,
+      kind: 'input',
+      text: message,
+      now: now(),
     });
-  }
-  const eventId = recordWorkEvent({
-    workItemId: item.id,
-    kind: 'input',
-    text: message,
-    now: now(),
+    // The question it was blocked on is answered (or overtaken): the item is
+    // working again, no longer waiting for a person.
+    const updated =
+      item.attention || item.lastReport === 'blocked'
+        ? patchItem(item, {
+            attention: null,
+            ...(item.lastReport === 'blocked'
+              ? { lastReport: 'progress' as const }
+              : {}),
+          })
+        : item;
+    injectTeamInput({
+      workspaceJid: item.workspaceJid,
+      agentId: item.agentId,
+      messageId: `work-followup-${item.id}-${eventId}`,
+      content: message,
+      item: {
+        tag: 'work_followup',
+        attrs: [
+          ['item', `#${item.seq}`],
+          ['id', item.id],
+          ['origin', 'delegated'],
+        ],
+        facts: { workItemId: item.id },
+      },
+      ...(steer ? { mode: 'steer' as const } : {}),
+    });
+    broadcast(updated);
+    return {};
   });
-  // The question it was blocked on is answered (or overtaken): the item is
-  // working again, no longer waiting for a person.
-  const updated =
-    item.attention || item.lastReport === 'blocked'
-      ? patchItem(item, {
-          attention: null,
-          ...(item.lastReport === 'blocked'
-            ? { lastReport: 'progress' as const }
-            : {}),
-        })
-      : item;
-  injectTeamInput({
-    workspaceJid: item.workspaceJid,
-    agentId: item.agentId,
-    messageId: `work-followup-${item.id}-${eventId}`,
-    content: message,
-    item: {
-      tag: 'work_followup',
-      attrs: [
-        ['item', `#${item.seq}`],
-        ['id', item.id],
-        ['origin', 'delegated'],
-      ],
-      facts: { workItemId: item.id },
-    },
-    ...(steer ? { mode: 'steer' as const } : {}),
-  });
-  broadcast(updated);
-  return {};
 }
 
 /**
@@ -3121,7 +3159,7 @@ function handleDelegatedReport(
     lastSummary: summary,
     ...(payload.evidence !== undefined
       ? { lastEvidence: evidence }
-      : state === 'ready'
+      : state === 'ready' || state === 'failed'
         ? { lastEvidence: null }
         : {}),
     ...(artifacts !== undefined
@@ -3140,8 +3178,8 @@ function handleDelegatedReport(
   }
   const reportText = formatDelegatedReportText(
     summary,
-    evidence,
-    artifacts ?? [],
+    state === 'failed' ? null : (updated.lastEvidence ?? null),
+    updated.artifacts ?? [],
   );
   const eventId = recordReport(item, state, reportText);
   if (state !== 'progress') {
@@ -3179,8 +3217,11 @@ function reportToOrigin(
   if (report.state === 'ready') {
     attrs.push(['evidence', deriveWorkEvidenceStatus(item)]);
   }
-  if ((item.artifacts ?? []).length > 0) {
-    attrs.push(['artifacts', item.artifacts!.join(', ')]);
+  const artifacts = item.artifacts ?? [];
+  if (artifacts.length > 0) {
+    const shown = artifacts.slice(0, 3).join(', ');
+    const more = artifacts.length > 3 ? ` (+${artifacts.length - 3})` : '';
+    attrs.push(['artifacts', `${shown}${more}`]);
   }
   injectTeamInput({
     workspaceJid: item.workspaceJid,
@@ -3237,7 +3278,10 @@ function stopDelegatedItem(
 
 /** End a delegated item failed, and tell its delegating session why. */
 function failDelegatedItem(item: WorkItem, text: string): void {
-  const failed = endItem(item, 'failed', { attention: null });
+  const failed = endItem(item, 'failed', {
+    attention: null,
+    lastEvidence: null,
+  });
   const eventId = recordWorkEvent({
     workItemId: item.id,
     kind: 'report',

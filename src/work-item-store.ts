@@ -474,18 +474,27 @@ export function getWorkItemsByAgents(
 
 export function listWorkItems(
   workspaceJid: string,
-  options: { status?: WorkItemStatus; limit?: number } = {},
+  options: {
+    status?: WorkItemStatus;
+    origin?: WorkItemOrigin;
+    limit?: number;
+  } = {},
 ): WorkItem[] {
   const limit = Math.min(Math.max(options.limit ?? 200, 1), 500);
-  const rows = (
-    options.status
-      ? stmt(
-          'SELECT * FROM work_items WHERE workspace_jid = ? AND status = ? ORDER BY updated_at DESC LIMIT ?',
-        ).all(workspaceJid, options.status, limit)
-      : stmt(
-          'SELECT * FROM work_items WHERE workspace_jid = ? ORDER BY updated_at DESC LIMIT ?',
-        ).all(workspaceJid, limit)
-  ) as WorkItemRow[];
+  const clauses = ['workspace_jid = ?'];
+  const params: unknown[] = [workspaceJid];
+  if (options.status) {
+    clauses.push('status = ?');
+    params.push(options.status);
+  }
+  if (options.origin) {
+    clauses.push('origin = ?');
+    params.push(options.origin);
+  }
+  params.push(limit);
+  const rows = stmt(
+    `SELECT * FROM work_items WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`,
+  ).all(...params) as WorkItemRow[];
   return rows.map(mapItem);
 }
 
@@ -588,6 +597,26 @@ export function countOpenDelegatedWorkItems(
         ).get(scope.originAgentId)
       : stmt(
           "SELECT COUNT(*) AS n FROM work_items WHERE workspace_jid = ? AND status = 'open' AND origin = 'delegated'",
+        ).get(scope.workspaceJid)
+  ) as { n: number };
+  return row.n;
+}
+
+/**
+ * Active (non-blocked) open delegated items of a session or workspace.
+ * Items waiting on a human answer (`last_report = 'blocked'`) are idle and do
+ * not consume active concurrency slots.
+ */
+export function countActiveDelegatedWorkItems(
+  scope: { originAgentId: string } | { workspaceJid: string },
+): number {
+  const row = (
+    'originAgentId' in scope
+      ? stmt(
+          "SELECT COUNT(*) AS n FROM work_items WHERE origin_agent_id = ? AND status = 'open' AND origin = 'delegated' AND COALESCE(last_report, '') <> 'blocked'",
+        ).get(scope.originAgentId)
+      : stmt(
+          "SELECT COUNT(*) AS n FROM work_items WHERE workspace_jid = ? AND status = 'open' AND origin = 'delegated' AND COALESCE(last_report, '') <> 'blocked'",
         ).get(scope.workspaceJid)
   ) as { n: number };
   return row.n;
@@ -768,6 +797,38 @@ export function hasWorkEvent(
   return !!stmt(
     'SELECT 1 FROM work_item_events WHERE work_item_id = ? AND kind = ? AND trigger_message_id = ? LIMIT 1',
   ).get(workItemId, kind, triggerMessageId);
+}
+
+/** First event of `kind` for this trigger (e.g. the original task assignment). */
+export function getWorkEventByTrigger(
+  workItemId: string,
+  kind: WorkEventKind,
+  triggerMessageId: string,
+): WorkEvent | undefined {
+  const row = stmt(
+    'SELECT * FROM work_item_events WHERE work_item_id = ? AND kind = ? AND trigger_message_id = ? ORDER BY id ASC LIMIT 1',
+  ).get(workItemId, kind, triggerMessageId) as
+    | {
+        id: number;
+        work_item_id: string;
+        kind: WorkEventKind;
+        state: string | null;
+        text: string;
+        trigger_message_id: string | null;
+        created_at: string;
+      }
+    | undefined;
+  return row
+    ? {
+        id: row.id,
+        workItemId: row.work_item_id,
+        kind: row.kind,
+        state: row.state,
+        text: row.text,
+        triggerMessageId: row.trigger_message_id,
+        createdAt: row.created_at,
+      }
+    : undefined;
 }
 
 /** Count events of `kind` (and optional `state`) for an item. */

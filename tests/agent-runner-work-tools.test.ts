@@ -868,6 +868,7 @@ describe('delegation tools over IPC', () => {
     expect(body(request)).toEqual({
       type: 'work_delegations',
       includeEnded: true,
+      inputTurnId: 'turn-1',
     });
     const digestText = textOf(result);
     expect(digestText).toContain(

@@ -79,8 +79,11 @@ Agent Profile（身份、四段 Prompt、能力策略）
   `work_stop` 造成的停止（`state="stopped"`），以 `work_item_input` 注入派出它的会话，排在当前轮次
   之后、不 steer，回复沿用派出那一轮所回答输入的来源路由；派出的会话转述给用户，用
   `work_followup` 把用户的回答转给 Worker。派发、停止和跟进都只接受工作区主人亲自发起的轮次
-  （与 `install_skill` 同一闸门；派发请求不带 `inputTurnId` 时按非主人拒绝），每个会话最多 3 个、
-  每个工作区最多 5 个未结束，并受计费闸门约束；处理回报的那一轮不算主人亲自发起。独立 worktree
+  （与 `install_skill` 同一闸门；派发请求不带 `inputTurnId` 时按非主人拒绝），默认每个会话最多 8 个、
+  每个工作区最多 12 个活跃运行中（在派发与重开时检查，`blocked` 等待回答不占活跃名额且回复
+  `blocked` 任务可直接唤醒不受阻，并受每会话 20 / 每工作区 30 的总未结束上限保护；可通过
+  `DELEGATED_MAX_PER_SESSION` / `DELEGATED_MAX_PER_WORKSPACE` 覆盖，`0` 表示不限制），并受计费闸门约束；处理回报的那一轮不算主人亲自发起（仅对缺验证证据的 `ready`
+  回报允许一次自动 `work_followup(..., reopen=true)` 打回补证）。独立 worktree
   会话与自动化运行会话不能派发。Worker 的 summary 不超过 4000 字，更长的结果写进文件。Worker
   一轮结束却没交回 ready、failed 或 blocked，或运行失败、被计费拒绝时，任务记为失败并告知派出的
   会话；`/break` 与停止不会取消排队中的派发回报（会话没有在跑的查询时立即交出处理），`/clear`、
