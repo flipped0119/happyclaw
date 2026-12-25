@@ -91,6 +91,7 @@ import workItemRoutes from './routes/work-items.js';
 import { codexGatewayApp } from './codex-gateway/gateway.js';
 import { initCodexCatalogSync } from './codex-gateway/model-catalog-sync.js';
 import { initModelCatalogSync } from './model-catalog-sync.js';
+import { initMemoryDreamScheduler } from './memory-dream-scheduler.js';
 import { CODEX_GATEWAY_ROUTE } from './codex-gateway/types.js';
 import channelAccountRoutes, {
   injectChannelAccountDeps,
@@ -4001,6 +4002,8 @@ export function startWebServer(webDeps: WebDeps): void {
   initCodexCatalogSync();
   // 第三方连接检测 magpie，magpie 连接定时同步模型目录（启动后延迟执行）。
   initModelCatalogSync();
+  // 工作区记忆自动巩固（Auto Dream）：启动先收口残留锁，再周期扫描到期工作区。
+  initMemoryDreamScheduler();
 
   httpServer = serve(
     {
