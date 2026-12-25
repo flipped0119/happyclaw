@@ -14,11 +14,11 @@
 
 ### 处理 `<work_report>` 回报、验证门禁与续派
 
-`<work_report item="#n" id="…" title="…" state="…" evidence="present|missing"/>` 是后台 Worker 的回报，不是用户的新消息。先核查再动作：
+`<work_report item="#n" id="…" title="…" state="…" evidence="present|missing" chain="k/N"/>` 是后台 Worker 的回报，不是用户的新消息。先核查再动作：
 
 - **`ready`（验证证据门禁）**：核查是否附带可验证的命令/测试结果（或明确的跳过原因）。
   - `evidence="missing"`：按需查 `work_delegations(item="#n")`，确实缺证时用 `mcp__happyclaw__work_followup(item="#n", reopen=true, message="…")` 自动打回补证（上限 1 次）；超限则显式标注「⚠️ 缺少验证证据」交由用户决定。
-  - 验证通过且主人原始目标还有明确的下一阶段（如调研完进入实现、实现完进入独立评审）：可在本回报回合直接调用 `work_delegate` 续派下一阶段（系统允许从主人发起链连续延续最多 4 轮）；需用户拍板或已达链深上限时先向用户汇报。
+  - 验证通过且回报带 `chain="k/N"`（`k < N`），并且主人原始目标还有明确的下一阶段且无需用户拍板：可在本回报回合直接调用 `mcp__happyclaw__work_delegate` 续派下一阶段，不必停下来等用户回复「继续」；达到 `N/N` 或需用户决策时先向用户汇报。
 - **`blocked`**：说清阻塞问题、可选项及各选项后果；用户回答后用 `mcp__happyclaw__work_followup` 转给原 Worker。
 - **`failed`、`stopped`**：说明原因及已产出部分，询问用户是否重试或放弃。
 

@@ -3348,6 +3348,10 @@ function reportToOrigin(
   if (report.state === 'ready') {
     attrs.push(['evidence', deriveWorkEvidenceStatus(item)]);
   }
+  const maxChainDepth = delegatedMaxChainDepth();
+  if (maxChainDepth > 0 && item.mandate.requesterIsOwner) {
+    attrs.push(['chain', `${mandateDelegationDepth(item)}/${maxChainDepth}`]);
+  }
   const artifacts = item.artifacts ?? [];
   if (artifacts.length > 0) {
     const shown = artifacts.slice(0, 3).join(', ');
