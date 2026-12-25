@@ -105,6 +105,10 @@ import {
   resetWorkspaceMemoryData,
 } from './memory-store.js';
 import {
+  deleteWorkspaceMemoryDreamData,
+  initMemoryDreamStore,
+} from './memory-dream-store.js';
+import {
   bindOwnerProfileDatabase,
   createOwnerProfileSchema,
   HAPPYCLAW_OWNER_INTRODUCTION_FLOW_KEY,
@@ -958,6 +962,7 @@ export function initDatabase(
   // even when legacy FK violations forced foreign_keys=OFF.
   createWorkspaceMemorySchema(db);
   bindWorkspaceMemoryDatabase(db);
+  initMemoryDreamStore(db);
 
   // Auth tables
   db.exec(`
@@ -8113,6 +8118,7 @@ function syncWorkspaceFromRegisteredGroup(
 
 function deleteWorkspaceMirror(jid: string, folder?: string): void {
   deleteWorkspaceMemoryData(jid);
+  deleteWorkspaceMemoryDreamData(jid);
   prepareCached(
     'DELETE FROM guest_workspace_grants WHERE workspace_jid = ?',
   ).run(jid);
@@ -8374,6 +8380,7 @@ export function reconcileCanonicalRuntimeProjections(): void {
          )`).all() as Array<{ jid: string }>;
     for (const workspace of ghostWorkspaces) {
       deleteWorkspaceMemoryData(workspace.jid);
+      deleteWorkspaceMemoryDreamData(workspace.jid);
     }
     db.exec(`
       DELETE FROM workspaces
@@ -10219,6 +10226,7 @@ export function deleteGroupData(
     ).run(folder);
     // 3b. 删除 canonical workspace/session 镜像
     deleteWorkspaceMemoryData(jid);
+    deleteWorkspaceMemoryDreamData(jid);
     prepareCached('DELETE FROM workspaces WHERE jid = ?').run(jid);
     prepareCached(
       'DELETE FROM workspace_runtime_sessions WHERE group_folder = ?',
@@ -13904,6 +13912,7 @@ export function closeDatabase(): void {
   _sqlStmtCacheDb = null;
   bindChannelReliabilityDatabase(null);
   bindWorkspaceMemoryDatabase(null);
+  initMemoryDreamStore(null);
   bindOwnerProfileDatabase(null);
   initRuntimeStateStore(null);
   initAuthFactorStore(null);

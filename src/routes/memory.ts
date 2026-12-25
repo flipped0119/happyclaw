@@ -5,6 +5,8 @@ import type { Variables } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
 import {
   WorkspaceMemoryCreateSchema,
+  WorkspaceMemoryDreamConfigPatchSchema,
+  WorkspaceMemoryDreamRunSchema,
   WorkspaceMemoryForgetSchema,
   WorkspaceMemoryProposalAnswerSchema,
   WorkspaceMemoryListQuerySchema,
@@ -23,6 +25,13 @@ import {
   updateWorkspaceMemory,
   WorkspaceMemoryServiceError,
 } from '../memory-service.js';
+import {
+  getWorkspaceMemoryDreamStatus,
+  MemoryDreamServiceError,
+  runWorkspaceMemoryDream,
+  undoWorkspaceMemoryDreamRun,
+  updateWorkspaceMemoryDreamConfig,
+} from '../memory-dream-service.js';
 import { logger } from '../logger.js';
 import type { AuthUser } from '../types.js';
 
@@ -37,6 +46,26 @@ function validationError(c: Context, details: unknown) {
 }
 
 function serviceError(c: Context, error: unknown): Response {
+  if (error instanceof MemoryDreamServiceError) {
+    if (error.code === 'not_found') {
+      return c.json({ error: 'Workspace memory not found' }, 404);
+    }
+    if (
+      error.code === 'already_running' ||
+      error.code === 'undo_conflict' ||
+      error.code === 'undo_unavailable' ||
+      error.code === 'undo_expired'
+    ) {
+      return c.json(
+        { error: error.code, message: error.message, ...error.details },
+        409,
+      );
+    }
+    if (error.code === 'model_unavailable') {
+      return c.json({ error: error.code, message: error.message }, 422);
+    }
+    return c.json({ error: error.code, message: error.message }, 400);
+  }
   if (error instanceof WorkspaceMemoryServiceError) {
     if (error.code === 'not_found') {
       return c.json({ error: 'Workspace memory not found' }, 404);
@@ -231,6 +260,72 @@ for (const answer of ['confirm', 'reject'] as const) {
     },
   );
 }
+
+// Workspace Memory Auto Dream (periodic & on-demand consolidation).
+memoryRoutes.get('/workspaces/:workspaceJid/dream', (c) => {
+  try {
+    const user = c.get('user') as AuthUser;
+    return c.json(
+      getWorkspaceMemoryDreamStatus({
+        actor: actor(user),
+        workspaceJid: c.req.param('workspaceJid'),
+      }),
+    );
+  } catch (error) {
+    return serviceError(c, error);
+  }
+});
+
+memoryRoutes.patch('/workspaces/:workspaceJid/dream/config', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const parsed = WorkspaceMemoryDreamConfigPatchSchema.safeParse(body);
+  if (!parsed.success) return validationError(c, parsed.error.format());
+  try {
+    const user = c.get('user') as AuthUser;
+    const config = updateWorkspaceMemoryDreamConfig({
+      actor: actor(user),
+      workspaceJid: c.req.param('workspaceJid'),
+      patch: parsed.data,
+    });
+    return c.json({ config });
+  } catch (error) {
+    return serviceError(c, error);
+  }
+});
+
+memoryRoutes.post('/workspaces/:workspaceJid/dream/run', async (c) => {
+  const rawBody = await c.req.json().catch(() => ({}));
+  const parsed = WorkspaceMemoryDreamRunSchema.safeParse(rawBody ?? {});
+  if (!parsed.success) return validationError(c, parsed.error.format());
+  try {
+    const user = c.get('user') as AuthUser;
+    const result = await runWorkspaceMemoryDream({
+      actor: actor(user),
+      workspaceJid: c.req.param('workspaceJid'),
+      trigger: parsed.data.dryRun ? 'dry_run' : 'manual',
+      dryRun: parsed.data.dryRun ?? false,
+      force: parsed.data.force ?? true,
+      allowHighChurn: parsed.data.allowHighChurn ?? false,
+    });
+    return c.json(result);
+  } catch (error) {
+    return serviceError(c, error);
+  }
+});
+
+memoryRoutes.post('/workspaces/:workspaceJid/dream/runs/:runId/undo', (c) => {
+  try {
+    const user = c.get('user') as AuthUser;
+    const result = undoWorkspaceMemoryDreamRun({
+      actor: actor(user),
+      workspaceJid: c.req.param('workspaceJid'),
+      runId: c.req.param('runId'),
+    });
+    return c.json(result);
+  } catch (error) {
+    return serviceError(c, error);
+  }
+});
 
 const legacyMemoryGone = (c: Context) =>
   c.json(

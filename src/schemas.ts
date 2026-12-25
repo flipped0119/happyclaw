@@ -815,6 +815,26 @@ export const WorkspaceMemoryVersionsQuerySchema = z
   })
   .strict();
 
+export const WorkspaceMemoryDreamConfigPatchSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    mode: z.enum(['auto', 'propose']).optional(),
+    minHours: z.number().int().min(1).max(720).optional(),
+    minSessions: z.number().int().min(1).max(100).optional(),
+  })
+  .strict()
+  .refine((value) => Object.keys(value).length > 0, {
+    message: 'At least one configuration field is required',
+  });
+
+export const WorkspaceMemoryDreamRunSchema = z
+  .object({
+    dryRun: z.boolean().optional(),
+    force: z.boolean().optional(),
+    allowHighChurn: z.boolean().optional(),
+  })
+  .strict();
+
 export const HappyClawOwnerProfileMutationSchema = z.discriminatedUnion(
   'action',
   [

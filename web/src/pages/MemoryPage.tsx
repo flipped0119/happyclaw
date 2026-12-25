@@ -24,6 +24,7 @@ import {
   RefreshCw,
   Save,
   Search,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -92,6 +93,7 @@ import {
   type WorkspaceMemoryVersionsResult,
   type WorkspaceSummary,
 } from '@/features/workspace-memory/model';
+import { MemoryDreamDialog } from '@/features/workspace-memory/MemoryDreamDialog';
 
 type KindFilter = 'all' | WorkspaceMemoryKind;
 /** Memory in effect, or proposals waiting for the owner's answer. */
@@ -298,6 +300,7 @@ export function MemoryPage() {
   const showDetail = isMobile && !!requestedItem;
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [dreamOpen, setDreamOpen] = useState(false);
   const [createDraft, setCreateDraft] = useState<Draft>(EMPTY_DRAFT);
   const [creating, setCreating] = useState(false);
   const createIdempotencyKey = useRef('');
@@ -449,6 +452,7 @@ export function MemoryPage() {
       setLoadingMoreVersions(false);
       setDetailLoading(false);
       setCreateOpen(false);
+      setDreamOpen(false);
       setCreating(false);
       setForgetOpen(false);
       setForgetting(false);
@@ -1342,6 +1346,15 @@ export function MemoryPage() {
         title: '记忆',
         groups: [
           [
+            ...(!isGuest && canModify && selectedWorkspaceJid
+              ? [
+                  {
+                    label: '自动整理',
+                    icon: Sparkles,
+                    onSelect: () => setDreamOpen(true),
+                  },
+                ]
+              : []),
             {
               label: '刷新',
               icon: RefreshCw,
@@ -1390,13 +1403,23 @@ export function MemoryPage() {
                 </Label>
                 {workspaceSelect('w-48 sm:w-56')}
                 {!isGuest && (
-                  <Button
-                    onClick={openCreate}
-                    disabled={!selectedWorkspaceJid || !canModify}
-                  >
-                    <Plus />
-                    新建记忆
-                  </Button>
+                  <>
+                    <Button
+                      variant="outline"
+                      onClick={() => setDreamOpen(true)}
+                      disabled={!selectedWorkspaceJid || !canModify}
+                    >
+                      <Sparkles />
+                      自动整理
+                    </Button>
+                    <Button
+                      onClick={openCreate}
+                      disabled={!selectedWorkspaceJid || !canModify}
+                    >
+                      <Plus />
+                      新建记忆
+                    </Button>
+                  </>
                 )}
               </>
             }
@@ -2035,6 +2058,16 @@ export function MemoryPage() {
         confirmVariant="danger"
         loading={forgetting}
       />
+
+      {!isGuest && canModify && selectedWorkspaceJid && (
+        <MemoryDreamDialog
+          open={dreamOpen}
+          onOpenChange={setDreamOpen}
+          workspaceJid={selectedWorkspaceJid}
+          workspaceName={selectedWorkspace?.name || selectedWorkspaceJid}
+          onMutated={() => refreshMemoryView()}
+        />
+      )}
     </PageContainer>
   );
 }
