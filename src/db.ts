@@ -131,7 +131,10 @@ import {
   initWebPushStore,
   moveWebPushSubscriptionsToSession,
 } from './web-push-store.js';
-import { initApnsPushStore } from './apns-push-store.js';
+import {
+  initApnsPushStore,
+  moveApnsPushSubscriptionsToSession,
+} from './apns-push-store.js';
 import {
   DEFAULT_WORK_MODE,
   parseWorkMode,
@@ -11417,6 +11420,7 @@ export function replaceUserSessions(
 ): void {
   db.transaction(() => {
     moveWebPushSubscriptionsToSession(userId, currentSessionId, next.id);
+    moveApnsPushSubscriptionsToSession(userId, currentSessionId, next.id);
     deleteUserSessionsByUserId(userId);
     createUserSession(next);
   })();
