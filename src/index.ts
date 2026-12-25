@@ -257,6 +257,7 @@ import {
   getWorkspaceMemory,
   getWorkspaceMemorySnapshot,
   searchWorkspaceMemory,
+  summarizeMemorySnapshotForLog,
   updateWorkspaceMemory,
   WorkspaceMemoryServiceError,
 } from './memory-service.js';
@@ -10183,8 +10184,7 @@ async function processTaskIpc(
               {
                 sourceGroup,
                 workspaceJid,
-                storeRevision: snapshot.storeRevision,
-                retrievalTrace: snapshot.retrievalTrace,
+                ...summarizeMemorySnapshotForLog(snapshot),
               },
               'Workspace Memory snapshot retrieved for runtime turn',
             );
