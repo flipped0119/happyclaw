@@ -209,10 +209,12 @@ export const TeamSettingsBodySchema = z.object({
   }),
 });
 
+import { ATTACHMENT_REF_RE } from './attachment-store.js';
+
 // 单张图片附件上限 5MB（base64 编码后约 6.67MB）
 const MAX_IMAGE_BASE64_LENGTH = (5 * 1024 * 1024 * 4) / 3; // ~6.67M chars
 
-export const MessageAttachmentSchema = z.object({
+const InlineImageAttachmentSchema = z.object({
   type: z.literal('image'),
   data: z.string().min(1).max(MAX_IMAGE_BASE64_LENGTH),
   mimeType: z
@@ -223,7 +225,23 @@ export const MessageAttachmentSchema = z.object({
     // 做请求体放大攻击。
     .max(128)
     .optional(),
+  name: z.string().max(255).optional(),
 });
+
+const ReferencedAttachmentSchema = z.object({
+  type: z.enum(['image', 'file']),
+  ref: z.string().regex(ATTACHMENT_REF_RE, 'Invalid attachment reference'),
+  mimeType: z.string().min(1).max(128).optional(),
+  name: z.string().max(255).optional(),
+  size: z.number().int().nonnegative().optional(),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+});
+
+export const MessageAttachmentSchema = z.union([
+  InlineImageAttachmentSchema,
+  ReferencedAttachmentSchema,
+]);
 
 // 单条消息文本上限 64 KB：覆盖正常超长粘贴 / 长 prompt（远超普通 IM 的 4-5KB
 // 限制），但又远低于 WS frame 上限和 attachments 上限，配合 ws maxPayload 72MiB

@@ -87,6 +87,7 @@ import bugReportRoutes from './routes/bug-report.js';
 import guestRoutes from './routes/guests.js';
 import workItemRoutes from './routes/work-items.js';
 import audioRoutes from './routes/audio.js';
+import attachmentRoutes from './routes/attachments.js';
 import { codexGatewayApp } from './codex-gateway/gateway.js';
 import { initCodexCatalogSync } from './codex-gateway/model-catalog-sync.js';
 import { initModelCatalogSync } from './model-catalog-sync.js';
@@ -215,8 +216,9 @@ import {
   formatFreshWindowHandoff,
 } from './fresh-window.js';
 import {
-  normalizeImageAttachments,
+  prepareMessageAttachmentsForStorage,
   toAgentImages,
+  type ImageAttachmentInput,
 } from './message-attachments.js';
 import { listPendingUsageLimitWaits } from './usage-limit-wait.js';
 
@@ -403,6 +405,7 @@ app.route('/api/channel-accounts', channelAccountRoutes);
 app.route('/api/guests', guestRoutes);
 app.route('/api/push', pushRoutes); // Web Push subscriptions of the signed-in account
 app.route('/api/audio', audioRoutes); // Authenticated OpenAI-compatible ASR transcription proxy
+app.route('/api/attachments', attachmentRoutes); // Content-addressed binary & chunked attachment uploads
 app.route('/api', workItemRoutes); // Team mode: /api/workspaces/:jid/team-mounts|work-items|work-decisions, /api/work-items
 // 不挂在 /api/* 下：网关用 provider gateway token 鉴权（x-api-key），
 // 不是浏览器 Cookie 会话，不需要也不应该套用 /api/* 的 CORS/Cookie 中间件。
@@ -644,7 +647,7 @@ async function runSessionResetCommand(
 }
 
 type WebSendOutcome = {
-  status: 200 | 404 | 409 | 500;
+  status: 200 | 400 | 404 | 409 | 500;
   body: Record<string, unknown>;
 };
 
@@ -673,7 +676,9 @@ const inFlightWebSends = new Map<
 function webSendFingerprint(
   agentId: string | undefined,
   content: string,
-  attachments: Array<{ data: string; mimeType?: string }> | undefined,
+  attachments:
+    | Array<{ data?: string; ref?: string; mimeType?: string }>
+    | undefined,
   followUpBehavior: FollowUpMode,
 ): string {
   // Field by field with length prefixes: unambiguous, and the (possibly
@@ -686,7 +691,7 @@ function webSendFingerprint(
   field(content);
   for (const att of attachments ?? []) {
     field(att.mimeType ?? '');
-    field(att.data);
+    field(att.ref ? `ref:${att.ref}` : (att.data ?? ''));
   }
   return hash.digest('hex');
 }
@@ -910,7 +915,7 @@ async function handleAgentConversationMessage(
   content: string,
   userId: string,
   displayName: string,
-  attachments?: Array<{ type: 'image'; data: string; mimeType?: string }>,
+  attachments?: ImageAttachmentInput[],
   followUpBehavior: FollowUpMode = 'queue',
   idempotency?: WebSendIdempotency,
 ): Promise<
@@ -922,7 +927,7 @@ async function handleAgentConversationMessage(
       disposition: 'started' | 'queued' | 'steered';
       runId?: string;
     }
-  | { ok: false; status: 404 | 500; error: string }
+  | { ok: false; status: 400 | 404 | 500; error: string }
 > {
   if (!deps) {
     return { ok: false, status: 500, error: 'Server not initialized' };
@@ -955,17 +960,25 @@ async function handleAgentConversationMessage(
   // Store message with virtual chat_jid
   const messageId = crypto.randomUUID();
   const timestamp = new Date().toISOString();
-  const normalizedAttachments = normalizeImageAttachments(attachments, {
-    onMimeMismatch: ({ declaredMime, detectedMime }) => {
-      logger.warn(
-        { chatJid, messageId, agentId, declaredMime, detectedMime },
-        'Agent conversation attachment MIME mismatch detected, using detected MIME',
-      );
+  const preparedAttachments = prepareMessageAttachmentsForStorage(
+    userId,
+    attachments,
+    {
+      onMimeMismatch: ({ declaredMime, detectedMime }) => {
+        logger.warn(
+          { chatJid, messageId, agentId, declaredMime, detectedMime },
+          'Agent conversation attachment MIME mismatch detected, using detected MIME',
+        );
+      },
     },
-  });
+  );
+  if (!preparedAttachments.ok) {
+    return { ok: false, status: 400, error: preparedAttachments.error };
+  }
+  const normalizedAttachments = preparedAttachments.agentImages;
   const attachmentsStr =
-    normalizedAttachments.length > 0
-      ? JSON.stringify(normalizedAttachments)
+    preparedAttachments.storedAttachments.length > 0
+      ? JSON.stringify(preparedAttachments.storedAttachments)
       : undefined;
   const activeRunId = deps.queue.getActiveQueryId(virtualChatJid);
   const effectiveFollowUpBehavior: FollowUpMode = followUpBehavior;
@@ -2864,7 +2877,8 @@ export function broadcastNewMessage(
 ): void {
   const needsThumbnail =
     typeof msg.attachments === 'string' &&
-    msg.attachments.length > BROADCAST_THUMBNAIL_MIN_ATTACHMENT_CHARS;
+    (msg.attachments.length > BROADCAST_THUMBNAIL_MIN_ATTACHMENT_CHARS ||
+      msg.attachments.includes('"ref"'));
   dispatchMessageBroadcast(
     chatJid,
     msg,

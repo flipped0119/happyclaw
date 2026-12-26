@@ -13,6 +13,7 @@ import {
   GROUPS_DIR,
   STORE_DIR,
   CONVERSATION_AGENT_ARCHIVE_DAYS,
+  TURN_TRACE_RETENTION_DAYS,
   TIMEZONE,
   isDockerAvailable,
 } from './config.js';
@@ -212,6 +213,7 @@ import {
   getLastAgentMessageIdForTurn,
   pruneOrphanMessageIngestSequences,
   pruneOrphanTurnTraces,
+  pruneExpiredTurnTraces,
   getSessionInteractionMode,
   setSessionInteractionMode,
   listAgentsByJid,
@@ -19886,6 +19888,21 @@ async function main(): Promise<void> {
         }
       } catch (err) {
         logger.error({ err }, 'Failed channel reliability retention pass');
+      }
+      if (TURN_TRACE_RETENTION_DAYS > 0) {
+        try {
+          const prunedTraces = pruneExpiredTurnTraces(
+            TURN_TRACE_RETENTION_DAYS,
+          );
+          if (prunedTraces > 0) {
+            logger.info(
+              { prunedTraces, retentionDays: TURN_TRACE_RETENTION_DAYS },
+              'Pruned expired turn traces',
+            );
+          }
+        } catch (err) {
+          logger.error({ err }, 'Failed to prune expired turn traces');
+        }
       }
     };
     trackTimer(setTimeout(runChannelReliabilityCleanup, 5 * 60 * 1000));

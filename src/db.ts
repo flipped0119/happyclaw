@@ -5756,6 +5756,30 @@ export function pruneOrphanTurnTraces(): number {
 }
 
 /**
+ * Drop turn traces older than `retentionDays` days while keeping messages intact
+ * (Issue #1028). Uses `idx_turn_traces_created`. `retentionDays <= 0` disables
+ * age-based pruning.
+ */
+export function pruneExpiredTurnTraces(
+  retentionDays: number,
+  nowMs = Date.now(),
+): number {
+  if (
+    !isDatabaseInitialized() ||
+    !Number.isFinite(retentionDays) ||
+    retentionDays <= 0
+  ) {
+    return 0;
+  }
+  const cutoff = new Date(
+    nowMs - retentionDays * 24 * 60 * 60 * 1000,
+  ).toISOString();
+  return prepareCached('DELETE FROM turn_traces WHERE created_at < ?').run(
+    cutoff,
+  ).changes;
+}
+
+/**
  * Drop the trace of one turn when that turn no longer has any message in the
  * chat (the last message of the turn was deleted). Cheap enough to run after
  * every single-message delete.
