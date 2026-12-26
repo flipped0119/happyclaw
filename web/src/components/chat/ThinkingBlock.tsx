@@ -1,4 +1,12 @@
-import { useId, useLayoutEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type WheelEvent as ReactWheelEvent,
+} from 'react';
 import { ChevronRight, Sparkles } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { FinalMarkdown, StreamingMarkdown } from './StreamingMarkdown';
@@ -56,35 +64,95 @@ export function ThinkingBody({
     live ? streamingMarkdownInterval(text) : 0,
   );
   const scrollRef = useRef<HTMLElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   // Text that is still arriving is followed to its end, unless the reader
-  // scrolled up to re-read.
+  // explicitly scrolled up to re-read.
   const following = useRef(true);
+  const lastScrollTop = useRef(0);
+  const userUpAt = useRef(Number.NEGATIVE_INFINITY);
+  const noteUserUp = useCallback(() => {
+    userUpAt.current = performance.now();
+  }, []);
+
+  const follow = useCallback(() => {
+    const el = scrollRef.current;
+    if (!live || !el || !following.current) return;
+    if (el.scrollTop >= el.scrollHeight - el.clientHeight - 0.5) {
+      lastScrollTop.current = el.scrollTop;
+      return;
+    }
+    el.scrollTop = el.scrollHeight;
+    lastScrollTop.current = el.scrollTop;
+  }, [live]);
+
   useLayoutEffect(() => {
+    follow();
+  }, [shown, follow]);
+
+  // StreamingMarkdown renders asynchronously after `shown` updates, so observe
+  // the inner content box to keep following as lines actually lay out.
+  useEffect(() => {
     const el = scrollRef.current;
-    if (live && el && following.current) el.scrollTop = el.scrollHeight;
-  }, [shown, live]);
-  const handleScroll = () => {
-    const el = scrollRef.current;
-    if (el) {
-      following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
+    const inner = contentRef.current;
+    if (!live || !el || !inner || typeof ResizeObserver === 'undefined') {
+      return;
+    }
+    const observer = new ResizeObserver(follow);
+    observer.observe(inner);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [live, follow]);
+
+  const handleWheel = (event: ReactWheelEvent<HTMLElement>) => {
+    if (event.deltaY < 0) {
+      noteUserUp();
+    } else if (event.deltaY > 0) {
+      userUpAt.current = Number.NEGATIVE_INFINITY;
     }
   };
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const movedUp = el.scrollTop < lastScrollTop.current - 1;
+    lastScrollTop.current = el.scrollTop;
+    const recentUser = performance.now() - userUpAt.current < 200;
+    if (gap < 30) {
+      following.current = true;
+    } else if (recentUser && movedUp) {
+      following.current = false;
+    } else if (following.current) {
+      follow();
+    }
+  };
+
   return (
     <ClampedDetail
       id={id}
       ref={scrollRef}
       onScroll={handleScroll}
+      onWheel={handleWheel}
+      onTouchStart={noteUserUp}
+      onTouchMove={noteUserUp}
+      onPointerDown={noteUserUp}
       data-hc-thinking-body=""
       title="思考"
       maxHeightClass={maxHeightClass}
       cutAt={live ? 'start' : 'end'}
       className={cn(variant === 'row' ? ROW_BODY_CLASS : BODY_CLASS, className)}
     >
-      {live ? (
-        <StreamingMarkdown content={shown} variant="docs" groupJid={groupJid} />
-      ) : (
-        <FinalMarkdown content={text} variant="docs" groupJid={groupJid} />
-      )}
+      <div ref={contentRef}>
+        {live ? (
+          <StreamingMarkdown
+            content={shown}
+            variant="docs"
+            groupJid={groupJid}
+          />
+        ) : (
+          <FinalMarkdown content={text} variant="docs" groupJid={groupJid} />
+        )}
+      </div>
     </ClampedDetail>
   );
 }

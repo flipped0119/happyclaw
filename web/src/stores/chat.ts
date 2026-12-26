@@ -101,6 +101,7 @@ import {
   finishSteps,
   hasTaskStep,
   isUnderTask,
+  normalizeToolProgressId,
   openTextStep,
   openThinkingStep,
   progressToolStep,
@@ -2739,7 +2740,8 @@ function pushToolProgress(
   event: StreamEvent,
 ): StreamingTraceEvent[] {
   if (!event.toolUseId) return events;
-  const index = toolTraceIndex(events, event.toolUseId);
+  const normalizedId = normalizeToolProgressId(event.toolUseId);
+  const index = toolTraceIndex(events, normalizedId);
   if (index < 0) {
     // A bare elapsed-time heartbeat says nothing the trace could keep; the
     // host does not keep it either.
@@ -3257,13 +3259,16 @@ function applyStreamEvent(
       break;
     }
     case 'tool_progress': {
+      const normalizedToolUseId = event.toolUseId
+        ? normalizeToolProgressId(event.toolUseId)
+        : '';
       const existing = prev.activeTools.find(
-        (t) => t.toolUseId === event.toolUseId,
+        (t) => t.toolUseId === normalizedToolUseId,
       );
       if (existing) {
         const skillNameResolved = event.skillName && !existing.skillName;
         next.activeTools = prev.activeTools.map((t) =>
-          t.toolUseId === event.toolUseId
+          t.toolUseId === normalizedToolUseId
             ? {
                 ...t,
                 elapsedSeconds: event.elapsedSeconds,
@@ -3289,7 +3294,7 @@ function applyStreamEvent(
           ...prev.activeTools,
           {
             toolName: event.toolName || 'unknown',
-            toolUseId: event.toolUseId || '',
+            toolUseId: normalizedToolUseId,
             startTime: Date.now(),
             parentToolUseId: event.parentToolUseId,
             isNested: event.isNested,
@@ -3301,7 +3306,7 @@ function applyStreamEvent(
         ];
       }
       if (
-        event.toolUseId &&
+        normalizedToolUseId &&
         !isUnderTask(stepsOf(next), event.parentToolUseId)
       ) {
         setSteps(
@@ -3309,7 +3314,7 @@ function applyStreamEvent(
           progressToolStep(
             stepsOf(next),
             {
-              toolUseId: event.toolUseId,
+              toolUseId: normalizedToolUseId,
               toolName: event.toolName,
               skillName: event.skillName,
               summary: event.toolInputSummary,

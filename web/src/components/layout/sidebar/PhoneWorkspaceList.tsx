@@ -20,7 +20,11 @@ import { TeamSessionTag } from '../../team/TeamSessionTag';
 import { isTeamSession } from '../../../lib/team-mode';
 import { useChatStore } from '../../../stores/chat';
 import { useAuthStore } from '../../../stores/auth';
-import { isWorkspaceRunning, useGroupsStore } from '../../../stores/groups';
+import {
+  isSessionRunning,
+  isWorkspaceRunning,
+  useGroupsStore,
+} from '../../../stores/groups';
 import { useShellStore } from '../../../stores/shell';
 import { useStableCallback } from '../../../hooks/useStableCallback';
 import {
@@ -359,8 +363,16 @@ function WorkspaceSessions({
     onBind: setBindingTarget,
     onRename: setRenameTarget,
   });
+  const runnerStates = useGroupsStore((s) => s.runnerStates);
+  const runnerStatesSynced = useGroupsStore((s) => s.runnerStatesSynced);
   const renderSession = (session: AgentInfo) => {
-    const running = session.status === 'running';
+    const running = isSessionRunning(
+      runnerStates,
+      runnerStatesSynced,
+      group.jid,
+      session.id,
+      session.status,
+    );
     return (
       <PhoneSessionRow
         key={session.id}

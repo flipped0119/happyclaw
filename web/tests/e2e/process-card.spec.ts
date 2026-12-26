@@ -494,6 +494,41 @@ test.describe('the live card', () => {
         .poll(async () => (await scrollState(page)).gap)
         .toBeLessThan(4);
     });
+
+    test('keeps following live thinking growth in both ProcessWindow and ThinkingBody after downward wheel', async ({
+      page,
+    }) => {
+      await open(page, 'scenario=live');
+      await runCommands(page, 6);
+      const box = (await win(page).boundingBox())!;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      // Downward wheel over the window must NOT disengage auto-follow.
+      await page.mouse.wheel(0, 120);
+      await page.evaluate(() => {
+        window.renderHarness.emit({ eventType: 'thinking_start' });
+        for (let i = 0; i < 16; i += 1) {
+          window.renderHarness.emit({
+            eventType: 'thinking_delta',
+            text: `Reasoning paragraph ${i}: verifying scroll tail stays pinned to the bottom of both containers.\n\n`,
+          });
+        }
+      });
+      await expect
+        .poll(async () => (await scrollState(page)).gap)
+        .toBeLessThan(4);
+      const thinkingGap = await page.evaluate(() => {
+        const body = document.querySelector<HTMLElement>(
+          '[data-hc-thinking-body]',
+        );
+        if (!body) return -1;
+        return Math.max(
+          0,
+          body.scrollHeight - body.scrollTop - body.clientHeight,
+        );
+      });
+      expect(thinkingGap).toBeGreaterThanOrEqual(0);
+      expect(thinkingGap).toBeLessThan(8);
+    });
   });
 
   test('keeps the output a reader opened, and their focus, when the next read makes it a group', async ({

@@ -22,6 +22,7 @@ import {
   type QueuedFollowUp,
 } from '../../src/stores/chat';
 import { useFileStore } from '../../src/stores/files';
+import { useBackgroundTasksStore } from '../../src/stores/background-tasks';
 import type { AgentInfo } from '../../src/types';
 import '../../src/styles/globals.css';
 
@@ -252,6 +253,10 @@ useChatStore.setState({
     harness.queueActions.push({ id, action, content });
     return true;
   },
+});
+
+useBackgroundTasksStore.setState({
+  loadTasks: async () => undefined,
 });
 
 useFileStore.setState({

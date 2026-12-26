@@ -4,6 +4,7 @@ import { ChatView } from '../../src/components/chat/ChatView';
 import { useAuthStore, type UserPublic } from '../../src/stores/auth';
 import { useChatStore } from '../../src/stores/chat';
 import { useFileStore, type FileEntry } from '../../src/stores/files';
+import { useBackgroundTasksStore } from '../../src/stores/background-tasks';
 import '../../src/styles/globals.css';
 
 const params = new URLSearchParams(window.location.search);
@@ -125,6 +126,10 @@ useChatStore.setState({
   loadAgents: async () => undefined,
   loadFollowUps: async () => undefined,
   markChatRead: () => undefined,
+});
+
+useBackgroundTasksStore.setState({
+  loadTasks: async () => undefined,
 });
 
 useFileStore.setState({

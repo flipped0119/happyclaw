@@ -21,6 +21,7 @@ vi.mock('../web/src/stores/files', () => ({
 }));
 vi.mock('../web/src/stores/auth', () => ({
   useAuthStore: { getState: () => ({ user: null }) },
+  useIsGuest: () => false,
 }));
 vi.mock('../web/src/utils/toast', () => ({
   showToast: vi.fn(),

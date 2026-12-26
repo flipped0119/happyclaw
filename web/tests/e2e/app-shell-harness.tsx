@@ -28,6 +28,11 @@ import { useAuthStore, type UserPublic } from '../../src/stores/auth';
 import { useBillingStore } from '../../src/stores/billing';
 import { useChatStore } from '../../src/stores/chat';
 import { useGroupsStore } from '../../src/stores/groups';
+import { useBackgroundTasksStore } from '../../src/stores/background-tasks';
+
+useBackgroundTasksStore.setState({
+  loadTasks: async () => undefined,
+});
 import type { AgentInfo, GroupInfo } from '../../src/types';
 import '../../src/styles/globals.css';
 
