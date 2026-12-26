@@ -94,7 +94,10 @@ export function validateCatalog(root) {
 
 const [action, rootArg] = process.argv.slice(2);
 if (action === 'write' || action === 'validate') {
-  const root = path.resolve(rootArg || 'data/builtin-skills');
+  const defaultRoot = process.env.HAPPYCLAW_DATA_DIR?.trim()
+    ? path.join(process.env.HAPPYCLAW_DATA_DIR.trim(), 'builtin-skills')
+    : 'data/builtin-skills';
+  const root = path.resolve(rootArg || defaultRoot);
   if (action === 'write') {
     writeCatalog(root);
   } else if (!validateCatalog(root)) {

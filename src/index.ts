@@ -410,11 +410,26 @@ import {
   registerStreamingSession,
   unregisterStreamingSession,
   hasActiveStreamingSession,
+  hasActiveStreamingSessions,
   abortAllStreamingSessions,
   registerMessageIdMapping,
   getStreamingSession,
   StreamingCardController,
 } from './feishu-streaming-card.js';
+import {
+  forwardPeerSessionStop,
+  getRolloutRole,
+  getRolloutSlot,
+  isPeerDrainingSessionJid,
+  isStandbyStartup,
+  probePeerRolloutStatus,
+  registerRolloutHooks,
+  setPeerDrainingSessionSnapshot,
+} from './rollout.js';
+import {
+  initMemoryDreamScheduler,
+  stopMemoryDreamScheduler,
+} from './memory-dream-scheduler.js';
 import {
   findSessionsBySpec,
   findWorkspaceBySpec,
@@ -655,6 +670,10 @@ import {
   broadcastMessageTrace,
   broadcastUsageLimitWait,
   getSessionLiveActivity,
+  closeWebSocketsForRollout,
+  seedRolloutEventBusOnDrain,
+  startRolloutEventBusSubscriber,
+  stopRolloutEventBusSubscriber,
 } from './web.js';
 import {
   handleSessionInspectIpc,
@@ -2590,6 +2609,9 @@ function releaseQueuedFollowUpsToColdReader(
   chatJid: string,
   options: { enqueue?: boolean } = {},
 ): boolean {
+  if (!rolloutRuntimeActivated && getRolloutRole() === 'standby') {
+    return false;
+  }
   withdrawQueuedInputsOutsideAudience(chatJid);
   withdrawQueuedInputsOfEndedRuns(chatJid);
   const recoveryRunId = `recovery:${crypto.randomUUID()}`;
@@ -2616,9 +2638,19 @@ function releaseQueuedFollowUpsToColdReader(
 /** `waitingLanes` resume on their own usage-limit timers instead. */
 function recoverDurableFollowUps(
   waitingLanes: ReadonlySet<string> = new Set(),
+  skipAgentIds?: ReadonlySet<string>,
 ): void {
   for (const chatJid of getQueuedFollowUpChatJids()) {
     if (waitingLanes.has(chatJid)) continue;
+    const agentId = agentIdOfJid(chatJid);
+    if (agentId && skipAgentIds?.has(agentId)) {
+      rolloutDeferredPeerLanes.set(agentId, chatJid);
+      logger.info(
+        { agentId, chatJid },
+        'Rollout: deferring queued follow-up recovery while peer slot drains session',
+      );
+      continue;
+    }
     releaseQueuedFollowUpsToColdReader(chatJid);
   }
 }
@@ -7130,6 +7162,51 @@ function migrateSystemIMToPerUser(): void {
   }
 }
 
+function refreshSessionCursorsFromDb(agentIds: ReadonlySet<string>): number {
+  if (agentIds.size === 0) return 0;
+  const rows = getRouterCursorRows().filter((row) => {
+    const id = agentIdOfJid(row.chat_jid);
+    return id !== null && agentIds.has(id);
+  });
+  let updated = 0;
+  for (const row of rows) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.cursor);
+    } catch {
+      continue;
+    }
+    const normalized = resolveMessageCursorSequence(
+      normalizeCursor(parsed),
+      row.chat_jid,
+    );
+    if (row.kind === 'committed') {
+      lastCommittedCursor[row.chat_jid] = normalized;
+    } else {
+      lastAgentTimestamp[row.chat_jid] = normalized;
+    }
+    routerCursorPersistence.acknowledge([
+      { kind: row.kind, chatJid: row.chat_jid, cursor: row.cursor },
+    ]);
+    updated += 1;
+  }
+
+  for (const { key, value } of getRouterStateByPrefix('oom_exits:')) {
+    const sessionKey = key.slice('oom_exits:'.length);
+    const hashIdx = sessionKey.indexOf('#');
+    if (hashIdx === -1) continue;
+    const id = sessionKey.slice(hashIdx + 1);
+    if (!agentIds.has(id)) continue;
+    const count = parseInt(value, 10);
+    if (count > 0) {
+      consecutiveOomExits[sessionKey] = count;
+    } else {
+      delete consecutiveOomExits[sessionKey];
+    }
+  }
+  return updated;
+}
+
 function loadState(): void {
   // Load from SQLite
   const loadedCursors = routerCursorPersistence.load(
@@ -8195,6 +8272,24 @@ function resolveIpcOutputWorkspaceJid(chatJid: string): string | null {
   });
 }
 
+let rolloutPeerDrainingSessions = new Set<string>();
+let rolloutBusStopTimer: ReturnType<typeof setTimeout> | null = null;
+let rolloutPeerWatchTimer: ReturnType<typeof setInterval> | null = null;
+let rolloutPeerProbeMisses = 0;
+let rolloutOwnedDrainingSessions: Set<string> | null = null;
+const rolloutDeferredPeerLanes = new Map<string, string>();
+let rolloutRuntimeActivated = false;
+
+function isIpcAgentOwnedByThisSlot(agentId: string): boolean {
+  if (rolloutOwnedDrainingSessions !== null) {
+    return rolloutOwnedDrainingSessions.has(agentId);
+  }
+  if (rolloutPeerDrainingSessions.has(agentId)) {
+    return false;
+  }
+  return true;
+}
+
 function startIpcWatcher(): void {
   if (ipcWatcherRunning) {
     logger.debug('IPC watcher already running, skipping duplicate start');
@@ -8254,6 +8349,7 @@ function startIpcWatcher(): void {
     }
 
     for (const { path: ipcRoot, agentId: ipcAgentId } of ipcRoots) {
+      if (!isIpcAgentOwnedByThisSlot(ipcAgentId)) continue;
       // Team-mode sessions never message a chat themselves. Looked up only
       // once this root has a message to judge.
       let ipcTeamSessionMemo: boolean | undefined;
@@ -16064,32 +16160,60 @@ async function recoverStuckPendingGroups(): Promise<void> {
  * without committing it is read from the database again, by whichever run
  * comes first. Returns the lanes with input left from before this start.
  */
-function resetInterruptedSessions(): Set<string> {
-  recoverStartupTypedIpcDeliveries();
+function resetInterruptedSessions(options?: {
+  skipAgentIds?: ReadonlySet<string>;
+  onlyAgentIds?: ReadonlySet<string>;
+  skipRunning?: boolean;
+  skipIpcDeliveries?: boolean;
+}): Set<string> {
+  if (!options?.skipIpcDeliveries && !options?.onlyAgentIds) {
+    recoverStartupTypedIpcDeliveries();
+  }
   // Archive long-inactive sessions first so restart recovery only walks the
   // genuinely live set; production grew this monotonically (51 → 73 in three
   // days) because conversation agents had no inactivity terminal state.
-  const archived = archiveInactiveConversationAgents(
-    new Date(
-      Date.now() - CONVERSATION_AGENT_ARCHIVE_DAYS * 24 * 60 * 60 * 1000,
-    ).toISOString(),
-  );
-  if (archived > 0) {
-    logger.info(
-      { archived, retentionDays: CONVERSATION_AGENT_ARCHIVE_DAYS },
-      'Recovery: archived inactive conversation agents',
+  if (!options?.onlyAgentIds) {
+    const archived = archiveInactiveConversationAgents(
+      new Date(
+        Date.now() - CONVERSATION_AGENT_ARCHIVE_DAYS * 24 * 60 * 60 * 1000,
+      ).toISOString(),
     );
+    if (archived > 0) {
+      logger.info(
+        { archived, retentionDays: CONVERSATION_AGENT_ARCHIVE_DAYS },
+        'Recovery: archived inactive conversation agents',
+      );
+    }
   }
   const interruptedLanes = new Set<string>();
   const agents = listActiveConversationAgents();
   if (agents.length === 0) return interruptedLanes;
 
-  logger.info(
-    { count: agents.length },
-    'Recovery: found active conversation agents from previous session',
-  );
+  if (!options?.onlyAgentIds) {
+    logger.info(
+      { count: agents.length },
+      'Recovery: found active conversation agents from previous session',
+    );
+  }
 
   for (const agent of agents) {
+    if (options?.onlyAgentIds && !options.onlyAgentIds.has(agent.id)) {
+      continue;
+    }
+    if (options?.skipAgentIds?.has(agent.id)) {
+      logger.info(
+        { agentId: agent.id },
+        'Recovery: skipping conversation agent still draining on peer slot',
+      );
+      continue;
+    }
+    if (options?.skipRunning && agent.status === 'running') {
+      logger.info(
+        { agentId: agent.id },
+        'Recovery: skipping running conversation agent during blue-green handover',
+      );
+      continue;
+    }
     try {
       // Reset running → idle (process is dead)
       if (agent.status === 'running') updateAgentStatus(agent.id, 'idle');
@@ -16135,8 +16259,24 @@ function resetInterruptedSessions(): Set<string> {
  * That run reads everything pending from the committed cursor on
  * (resetInterruptedSessions), and a second one would find nothing left.
  */
-function recoverConversationAgents(interruptedLanes: Set<string>): void {
+function recoverConversationAgents(
+  interruptedLanes: Set<string>,
+  options?: {
+    skipAgentIds?: ReadonlySet<string>;
+    onlyAgentIds?: ReadonlySet<string>;
+    skipRunning?: boolean;
+  },
+): void {
   for (const agent of listActiveConversationAgents()) {
+    if (options?.onlyAgentIds && !options.onlyAgentIds.has(agent.id)) {
+      continue;
+    }
+    if (options?.skipAgentIds?.has(agent.id)) {
+      continue;
+    }
+    if (options?.skipRunning && agent.status === 'running') {
+      continue;
+    }
     try {
       const chatJid = agent.chat_jid;
       const agentId = agent.id;
@@ -16209,7 +16349,9 @@ function recoverStartupTypedIpcDeliveries(): void {
   }
 }
 
-async function ensureDockerRunning(): Promise<void> {
+async function ensureDockerRunning(options?: {
+  skipOrphanCleanup?: boolean;
+}): Promise<void> {
   // Single-user host mode never uses Docker: no probe, no cleanup, whatever
   // execution mode a leftover row still has.
   if (isSingleUserHost()) {
@@ -16230,6 +16372,13 @@ async function ensureDockerRunning(): Promise<void> {
     return;
   }
   logger.debug('Docker daemon is running');
+
+  if (options?.skipOrphanCleanup) {
+    logger.info(
+      'Skipping orphan runner/container cleanup during blue-green handover',
+    );
+    return;
+  }
 
   // Kill orphaned host agent-runner processes from previous runs
   const killOrphanedHostRunners = async () => {
@@ -17238,13 +17387,47 @@ function runtimeJidOfSession(agentId: string): string | null {
   return workspaceJid ? `${workspaceJid}#agent:${agentId}` : null;
 }
 
+/**
+ * Guard session lane execution during blue-green rollout:
+ * - While this slot is still in `standby` (before promote), refuse all runner
+ *   enqueues so a standby slot can never spawn a duplicate runner.
+ * - While the peer retiring slot is still draining `agentId`, record the lane
+ *   as deferred so it wakes automatically once handover clears that session.
+ */
+function shouldDeferOrBlockRolloutLane(
+  fullLaneJid: string,
+  taskId: string,
+): boolean {
+  if (!rolloutRuntimeActivated && getRolloutRole() === 'standby') {
+    logger.info(
+      { laneJid: fullLaneJid, taskId },
+      'Rollout: refusing lane enqueue while slot is in standby',
+    );
+    return true;
+  }
+  const agentId = agentIdOfJid(fullLaneJid);
+  if (agentId && rolloutPeerDrainingSessions.has(agentId)) {
+    rolloutDeferredPeerLanes.set(agentId, fullLaneJid);
+    logger.info(
+      { agentId, laneJid: fullLaneJid, taskId },
+      'Rollout: deferring lane enqueue while peer slot drains session',
+    );
+    return true;
+  }
+  return false;
+}
+
 /** Queue a cold run of a session lane's pending input, by its runtime JID. */
 function enqueueSessionLane(laneJid: string, taskPrefix: string): boolean {
   const agentId = agentIdOfJid(laneJid);
   const workspaceJid = agentId ? getAgent(agentId)?.chat_jid : undefined;
   if (!agentId || !workspaceJid) return false;
+  const fullLaneJid = `${workspaceJid}#agent:${agentId}`;
+  if (shouldDeferOrBlockRolloutLane(fullLaneJid, `${taskPrefix}:${agentId}`)) {
+    return false;
+  }
   return queue.enqueueTask(
-    `${workspaceJid}#agent:${agentId}`,
+    fullLaneJid,
     `${taskPrefix}:${agentId}`,
     () => processAgentConversation(workspaceJid, agentId),
   );
@@ -17701,6 +17884,14 @@ function handleCardInterrupt(
     ? queue.interruptQuery(sessionJid, undefined, 'stop')
     : false;
   if (!interrupted) {
+    if (sessionJid && isPeerDrainingSessionJid(sessionJid)) {
+      void forwardPeerSessionStop({ chatJid: sessionJid, mode: 'interrupt' });
+      logger.info(
+        { chatJid, sessionJid, operatorImId },
+        'Card interrupt: forwarded stop to peer draining slot',
+      );
+      return { ok: true, state: 'interrupting', message: '已停止当前回复。' };
+    }
     return { ok: false, message: '当前回复已经结束，无需中断。' };
   }
   logger.info({ chatJid, operatorImId }, 'Card interrupt: query interrupted');
@@ -18302,10 +18493,20 @@ async function handleSessionBreak(input: {
   if (targetJid === 'unbound') return UNBOUND_CHAT_REPLY;
   if (!targetJid) return '当前绑定目标不存在，无法执行 /break。';
 
-  const { activeRunId, interrupted, cancelled } = breakLane(
+  const { activeRunId, interrupted: localInterrupted, cancelled } = breakLane(
     targetJid,
     'Input cancelled by /break',
   );
+  let interrupted = localInterrupted;
+  if (!interrupted && isPeerDrainingSessionJid(targetJid)) {
+    const peerStop = await forwardPeerSessionStop({
+      chatJid: targetJid,
+      mode: 'interrupt',
+    });
+    if (peerStop.interrupted) {
+      interrupted = true;
+    }
+  }
 
   logger.info(
     {
@@ -19335,135 +19536,203 @@ async function main(): Promise<void> {
   setWorkspaceRootResolver(() =>
     getRootForNewWorkspaces(getWorkspaceRootOccupancy()),
   );
-  initDatabase();
+  const standbyStart = isStandbyStartup();
+  // A standby slot shares SQLite with the still-active peer slot. Refuse an
+  // in-place schema migration while starting in standby so the live peer is
+  // never broken by a newer schema version; schema upgrades must drain and
+  // stop the old slot before starting the new slot directly in active mode.
+  initDatabase(standbyStart ? { requireCurrentSchema: true } : undefined);
   logger.info('Database initialized');
   installSystemMainModelConfigResolver();
-  try {
-    backfillSystemMainModelBinding();
-  } catch (err) {
-    logger.warn({ err }, 'Failed to move the default model onto HappyClaw');
-  }
 
-  const migratedAutoCompactProfiles = migrateAgentProfileAutoCompactWindow(
-    getLegacySystemAutoCompactWindow(),
-  );
-  if (migratedAutoCompactProfiles > 0) {
-    logger.info(
-      { migrated: migratedAutoCompactProfiles },
-      'Migrated system auto compact threshold to Agent profiles',
-    );
-  }
-
-  // Clean up stale completed agents (task + spawn, older than 1 hour) to prevent DB bloat
-  try {
-    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
-    const cleaned = deleteCompletedAgents(oneHourAgo);
-    if (cleaned > 0) {
-      logger.info({ cleaned }, 'Cleaned up stale completed agents');
-    }
-  } catch (err) {
-    logger.warn({ err }, 'Failed to clean up stale task agents');
-  }
-
-  // After process restart there cannot be truly running SDK tasks.
-  // Mark all persisted running tasks as error to avoid stale "running" tabs.
-  try {
-    const marked = markAllRunningTaskAgentsAsError();
-    if (marked > 0) {
-      logger.warn(
-        { marked },
-        'Marked stale running task agents as error at startup',
-      );
-    }
-  } catch (err) {
-    logger.warn({ err }, 'Failed to mark stale running tasks at startup');
-  }
-
-  // Spawn agents (from /sw) lose their in-memory task callbacks on restart.
-  // Mark idle/running spawn agents as error so they don't render as "正在思考...".
-  try {
-    const marked = markStaleSpawnAgentsAsError();
-    if (marked > 0) {
-      logger.warn({ marked }, 'Marked stale spawn agents as error at startup');
-    }
-  } catch (err) {
-    logger.warn({ err }, 'Failed to mark stale spawn agents at startup');
-  }
-
-  // A turn's stored thinking/trace outlives the messages that carried it only
-  // by accident (history cleared, rows removed outside the app).
-  try {
-    const pruned = pruneOrphanTurnTraces();
-    if (pruned > 0) {
-      logger.info({ pruned }, 'Pruned orphan turn traces at startup');
-    }
-  } catch (err) {
-    logger.warn({ err }, 'Failed to prune orphan turn traces at startup');
-  }
-
-  try {
-    const pruned = pruneOrphanMessageIngestSequences();
-    if (pruned > 0) {
-      logger.info(
-        { pruned },
-        'Pruned orphan message ingest sequences at startup',
-      );
-    }
-  } catch (err) {
-    logger.warn(
-      { err },
-      'Failed to prune orphan message ingest sequences at startup',
-    );
-  }
-
-  // A session whose worktree vanished while HappyClaw was down must fail
-  // clearly on its next run instead of running in the main checkout.
-  try {
-    reconcileSessionWorktrees();
-  } catch (err) {
-    logger.warn({ err }, 'Failed to reconcile session worktrees at startup');
-  }
-
-  // Migrate system-level IM config → admin's per-user config (one-time)
-  migrateSystemIMToPerUser();
-
-  loadState();
-  // Before follow-up recovery or any Runner can claim a Turn: withdrawn
-  // inputs must be settled, never fenced, replayed or re-run.
-  const withdrawnTurnCardCleanups = repairWithdrawnChannelTurnsOnStartup();
-  const interruptedLanes = resetInterruptedSessions();
-
-  // Plugin catalog scan: one shot 5s after startup + every 1h thereafter.
-  // Disabled when SystemSettings.pluginAutoScan = false; admin can still
-  // trigger via POST /api/plugins/catalog/scan. scanHostMarketplaces has
-  // an in-flight Promise mutex, so UI button / startup / periodic timer
-  // can overlap safely.
-  // NOTE: this runs once at startup; runtime toggle requires restart.
   let startupPluginScanTimer: ReturnType<typeof setTimeout> | null = null;
   let periodicPluginScanInterval: ReturnType<typeof setInterval> | null = null;
   let channelReliabilityRecoveryLoop: ReturnType<
     typeof startChannelReliabilityRecoveryLoop
   > | null = null;
   let unsubscribeChannelReadyRecovery: (() => void) | null = null;
-  if (getSystemSettings().pluginAutoScan) {
-    startupPluginScanTimer = setTimeout(() => {
-      scanHostMarketplaces().catch((err) =>
-        logger.warn({ err }, 'startup plugin catalog scan failed'),
-      );
-    }, 5000);
+  const activeMaintenanceTimers: Array<ReturnType<typeof setInterval>> = [];
+  const activeMaintenanceTimeouts: Array<ReturnType<typeof setTimeout>> = [];
+  let imDisconnectedByDrain = standbyStart;
 
-    periodicPluginScanInterval = setInterval(
-      () => {
-        scanHostMarketplaces().catch((err) =>
-          logger.warn({ err }, 'periodic plugin catalog scan failed'),
+  const trackTimer = (t: ReturnType<typeof setInterval>) => {
+    activeMaintenanceTimers.push(t);
+    return t;
+  };
+  const trackTimeout = (t: ReturnType<typeof setTimeout>) => {
+    activeMaintenanceTimeouts.push(t);
+    return t;
+  };
+  const clearActiveMaintenanceTimers = () => {
+    while (activeMaintenanceTimers.length > 0) {
+      clearInterval(activeMaintenanceTimers.pop()!);
+    }
+    while (activeMaintenanceTimeouts.length > 0) {
+      clearTimeout(activeMaintenanceTimeouts.pop()!);
+    }
+    if (startupPluginScanTimer) {
+      clearTimeout(startupPluginScanTimer);
+      startupPluginScanTimer = null;
+    }
+    if (periodicPluginScanInterval) {
+      clearInterval(periodicPluginScanInterval);
+      periodicPluginScanInterval = null;
+    }
+    if (feishuSyncInterval) {
+      clearInterval(feishuSyncInterval);
+      feishuSyncInterval = null;
+    }
+    channelReliabilityRecoveryLoop?.stop();
+    channelReliabilityRecoveryLoop = null;
+    unsubscribeChannelReadyRecovery?.();
+    unsubscribeChannelReadyRecovery = null;
+  };
+
+  const runStartupMaintenance = (
+    handover: boolean,
+    peerActiveSessionIds: readonly string[],
+  ): {
+    withdrawnTurnCardCleanups: WithdrawnTurnCardCleanup[];
+    interruptedLanes: Set<string>;
+  } => {
+    try {
+      backfillSystemMainModelBinding();
+    } catch (err) {
+      logger.warn({ err }, 'Failed to move the default model onto HappyClaw');
+    }
+
+    const migratedAutoCompactProfiles = migrateAgentProfileAutoCompactWindow(
+      getLegacySystemAutoCompactWindow(),
+    );
+    if (migratedAutoCompactProfiles > 0) {
+      logger.info(
+        { migrated: migratedAutoCompactProfiles },
+        'Migrated system auto compact threshold to Agent profiles',
+      );
+    }
+
+    // Clean up stale completed agents (task + spawn, older than 1 hour) to prevent DB bloat
+    try {
+      const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+      const cleaned = deleteCompletedAgents(oneHourAgo);
+      if (cleaned > 0) {
+        logger.info({ cleaned }, 'Cleaned up stale completed agents');
+      }
+    } catch (err) {
+      logger.warn({ err }, 'Failed to clean up stale task agents');
+    }
+
+    if (!handover) {
+      // After process restart there cannot be truly running SDK tasks.
+      // Mark all persisted running tasks as error to avoid stale "running" tabs.
+      try {
+        const marked = markAllRunningTaskAgentsAsError();
+        if (marked > 0) {
+          logger.warn(
+            { marked },
+            'Marked stale running task agents as error at startup',
+          );
+        }
+      } catch (err) {
+        logger.warn({ err }, 'Failed to mark stale running tasks at startup');
+      }
+
+      // Spawn agents (from /sw) lose their in-memory task callbacks on restart.
+      // Mark idle/running spawn agents as error so they don't render as "正在思考...".
+      try {
+        const marked = markStaleSpawnAgentsAsError();
+        if (marked > 0) {
+          logger.warn({ marked }, 'Marked stale spawn agents as error at startup');
+        }
+      } catch (err) {
+        logger.warn({ err }, 'Failed to mark stale spawn agents at startup');
+      }
+    }
+
+    // A turn's stored thinking/trace outlives the messages that carried it only
+    // by accident (history cleared, rows removed outside the app).
+    try {
+      const pruned = pruneOrphanTurnTraces();
+      if (pruned > 0) {
+        logger.info({ pruned }, 'Pruned orphan turn traces at startup');
+      }
+    } catch (err) {
+      logger.warn({ err }, 'Failed to prune orphan turn traces at startup');
+    }
+
+    try {
+      const pruned = pruneOrphanMessageIngestSequences();
+      if (pruned > 0) {
+        logger.info(
+          { pruned },
+          'Pruned orphan message ingest sequences at startup',
         );
-      },
-      60 * 60 * 1000,
-    );
+      }
+    } catch (err) {
+      logger.warn(
+        { err },
+        'Failed to prune orphan message ingest sequences at startup',
+      );
+    }
+
+    // A session whose worktree vanished while HappyClaw was down must fail
+    // clearly on its next run instead of running in the main checkout.
+    try {
+      reconcileSessionWorktrees();
+    } catch (err) {
+      logger.warn({ err }, 'Failed to reconcile session worktrees at startup');
+    }
+
+    // Migrate system-level IM config → admin's per-user config (one-time)
+    migrateSystemIMToPerUser();
+
+    loadState();
+
+    // Plugin catalog scan: one shot 5s after startup + every 1h thereafter.
+    if (getSystemSettings().pluginAutoScan) {
+      startupPluginScanTimer = setTimeout(() => {
+        scanHostMarketplaces().catch((err) =>
+          logger.warn({ err }, 'startup plugin catalog scan failed'),
+        );
+      }, 5000);
+
+      periodicPluginScanInterval = setInterval(
+        () => {
+          scanHostMarketplaces().catch((err) =>
+            logger.warn({ err }, 'periodic plugin catalog scan failed'),
+          );
+        },
+        60 * 60 * 1000,
+      );
+    } else {
+      logger.info(
+        'Plugin catalog auto-scan disabled by SystemSettings.pluginAutoScan',
+      );
+    }
+
+    const withdrawnTurnCardCleanups = handover
+      ? []
+      : repairWithdrawnChannelTurnsOnStartup();
+    if (!handover) {
+      const interruptedLanes = resetInterruptedSessions();
+      return { withdrawnTurnCardCleanups, interruptedLanes };
+    }
+    const interruptedLanes = resetInterruptedSessions({
+      skipAgentIds: new Set(peerActiveSessionIds),
+      skipRunning: true,
+      skipIpcDeliveries: true,
+    });
+    return { withdrawnTurnCardCleanups, interruptedLanes };
+  };
+
+  let preWebStartup: {
+    withdrawnTurnCardCleanups: WithdrawnTurnCardCleanup[];
+    interruptedLanes: Set<string>;
+  } | null = null;
+  if (standbyStart) {
+    loadState();
   } else {
-    logger.info(
-      'Plugin catalog auto-scan disabled by SystemSettings.pluginAutoScan',
-    );
+    preWebStartup = runStartupMaintenance(false, []);
   }
 
   // --- Channel reload helpers (hot-reload on config save) ---
@@ -19493,17 +19762,9 @@ async function main(): Promise<void> {
     }, 30_000);
     forceExitTimer.unref();
 
-    if (feishuSyncInterval) {
-      clearInterval(feishuSyncInterval);
-      feishuSyncInterval = null;
-    }
-
-    if (startupPluginScanTimer) clearTimeout(startupPluginScanTimer);
-    if (periodicPluginScanInterval) clearInterval(periodicPluginScanInterval);
-    channelReliabilityRecoveryLoop?.stop();
-    channelReliabilityRecoveryLoop = null;
-    unsubscribeChannelReadyRecovery?.();
-    unsubscribeChannelReadyRecovery = null;
+    clearActiveMaintenanceTimers();
+    stopMemoryDreamScheduler();
+    stopRolloutEventBusSubscriber();
 
     // Phase 0: stop firing automations and drain their detached work
     // (scripts, pre-run checks, notices) that the group queue does not track.
@@ -19868,190 +20129,188 @@ async function main(): Promise<void> {
   });
   startWebServer(webRuntimeDeps);
 
-  // Clean expired sessions every hour
-  setInterval(
-    () => {
-      try {
-        const expiredIds = getExpiredSessionIds();
-        for (const id of expiredIds) invalidateSessionCache(id);
-        const deleted = deleteExpiredSessions();
-        if (deleted > 0) {
-          logger.info({ deleted }, 'Cleaned expired user sessions');
-        }
-      } catch (err) {
-        logger.error({ err }, 'Failed to clean expired sessions');
-      }
-    },
-    60 * 60 * 1000,
-  );
-
-  // Periodically clean completed agents (task + spawn, every 10 minutes)
-  setInterval(
-    () => {
-      try {
-        const tenMinutesAgo = new Date(
-          Date.now() - 10 * 60 * 1000,
-        ).toISOString();
-        const archived = archiveInactiveConversationAgents(
-          new Date(
-            Date.now() - CONVERSATION_AGENT_ARCHIVE_DAYS * 24 * 60 * 60 * 1000,
-          ).toISOString(),
-        );
-        const cleaned = deleteCompletedAgents(tenMinutesAgo);
-        pruneSubagentCheckpoints(
-          new Date(Date.now() - SUBAGENT_CHECKPOINT_RETENTION_MS).toISOString(),
-        );
-        void pruneRetiredIpcNamespaces();
-        const prunedCursors = pruneCursorState();
-        if (cleaned > 0 || archived > 0 || prunedCursors > 0) {
-          logger.info(
-            { cleaned, archived, prunedCursors },
-            'Periodic cleanup: removed completed agents',
-          );
-        }
-      } catch (err) {
-        logger.warn({ err }, 'Failed periodic task agent cleanup');
-      }
-    },
-    10 * 60 * 1000,
-  );
-
-  // Billing: check expired subscriptions every hour (not in single-user
-  // host mode).
-  setInterval(
-    () => {
-      runScheduledSubscriptionExpiry();
-    },
-    60 * 60 * 1000,
-  );
-
-  // Billing: reconcile monthly usage every 6 hours
-  setInterval(
-    () => {
-      if (!isBillingEnabled()) return;
-      try {
-        // monthly_usage/daily_usage are keyed by local calendar units. A UTC
-        // month here would reconcile the previous month, and skip the current
-        // one, during the first hours of a local month.
-        const month = toLocalMonthString();
-        // Reconcile all non-admin users with pagination
-        let page = 1;
-        const pageSize = 200;
-        // eslint-disable-next-line no-constant-condition
-        while (true) {
-          const batch = listUsers({ status: 'active', pageSize, page });
-          for (const u of batch.users) {
-            // Admins are unmetered; guests cannot run anything to meter.
-            if (u.role === 'admin' || u.role === 'guest') continue;
-            reconcileMonthlyUsage(u.id, month);
+  const startPeriodicMaintenanceTimers = () => {
+    // Clean expired sessions every hour
+    trackTimer(
+      setInterval(
+        () => {
+          try {
+            const expiredIds = getExpiredSessionIds();
+            for (const id of expiredIds) invalidateSessionCache(id);
+            const deleted = deleteExpiredSessions();
+            if (deleted > 0) {
+              logger.info({ deleted }, 'Cleaned expired user sessions');
+            }
+          } catch (err) {
+            logger.error({ err }, 'Failed to clean expired sessions');
           }
-          if (batch.users.length < pageSize) break;
-          page++;
-        }
-      } catch (err) {
-        logger.error({ err }, 'Failed to run monthly usage reconciliation');
-      }
-    },
-    6 * 60 * 60 * 1000,
-  );
+        },
+        60 * 60 * 1000,
+      ),
+    );
 
-  // Billing: cleanup old daily_usage and billing_audit_log every 24 hours
-  setInterval(
-    () => {
+    // Periodically clean completed agents (task + spawn, every 10 minutes)
+    trackTimer(
+      setInterval(
+        () => {
+          try {
+            const tenMinutesAgo = new Date(
+              Date.now() - 10 * 60 * 1000,
+            ).toISOString();
+            const archived = archiveInactiveConversationAgents(
+              new Date(
+                Date.now() -
+                  CONVERSATION_AGENT_ARCHIVE_DAYS * 24 * 60 * 60 * 1000,
+              ).toISOString(),
+            );
+            const cleaned = deleteCompletedAgents(tenMinutesAgo);
+            pruneSubagentCheckpoints(
+              new Date(
+                Date.now() - SUBAGENT_CHECKPOINT_RETENTION_MS,
+              ).toISOString(),
+            );
+            void pruneRetiredIpcNamespaces();
+            const prunedCursors = pruneCursorState();
+            if (cleaned > 0 || archived > 0 || prunedCursors > 0) {
+              logger.info(
+                { cleaned, archived, prunedCursors },
+                'Periodic cleanup: removed completed agents',
+              );
+            }
+          } catch (err) {
+            logger.warn({ err }, 'Failed periodic task agent cleanup');
+          }
+        },
+        10 * 60 * 1000,
+      ),
+    );
+
+    // Billing: check expired subscriptions every hour (not in single-user
+    // host mode).
+    trackTimer(
+      setInterval(
+        () => {
+          runScheduledSubscriptionExpiry();
+        },
+        60 * 60 * 1000,
+      ),
+    );
+
+    // Billing: reconcile monthly usage every 6 hours
+    trackTimer(
+      setInterval(
+        () => {
+          if (!isBillingEnabled()) return;
+          try {
+            const month = toLocalMonthString();
+            let page = 1;
+            const pageSize = 200;
+            // eslint-disable-next-line no-constant-condition
+            while (true) {
+              const batch = listUsers({ status: 'active', pageSize, page });
+              for (const u of batch.users) {
+                if (u.role === 'admin' || u.role === 'guest') continue;
+                reconcileMonthlyUsage(u.id, month);
+              }
+              if (batch.users.length < pageSize) break;
+              page++;
+            }
+          } catch (err) {
+            logger.error({ err }, 'Failed to run monthly usage reconciliation');
+          }
+        },
+        6 * 60 * 60 * 1000,
+      ),
+    );
+
+    // Billing: cleanup old daily_usage and billing_audit_log every 24 hours
+    trackTimer(
+      setInterval(
+        () => {
+          try {
+            const deletedDaily = cleanupOldDailyUsage();
+            const deletedAudit = cleanupOldBillingAuditLog();
+            if (deletedDaily > 0 || deletedAudit > 0) {
+              logger.info(
+                { deletedDaily, deletedAudit },
+                'Cleaned up old billing data',
+              );
+            }
+          } catch (err) {
+            logger.error({ err }, 'Failed to cleanup old billing data');
+          }
+        },
+        24 * 60 * 60 * 1000,
+      ),
+    );
+
+    const runChannelReliabilityCleanup = (): void => {
       try {
-        const deletedDaily = cleanupOldDailyUsage();
-        const deletedAudit = cleanupOldBillingAuditLog();
-        if (deletedDaily > 0 || deletedAudit > 0) {
-          logger.info(
-            { deletedDaily, deletedAudit },
-            'Cleaned up old billing data',
-          );
+        const result = cleanupChannelReliability({
+          payloadsBefore: new Date(
+            Date.now() - 7 * 24 * 60 * 60 * 1000,
+          ).toISOString(),
+          recordsBefore: new Date(
+            Date.now() - 30 * 24 * 60 * 60 * 1000,
+          ).toISOString(),
+        });
+        const total = Object.values(result).reduce((sum, n) => sum + n, 0);
+        if (total > 0) {
+          logger.info(result, 'Channel reliability retention pass completed');
         }
       } catch (err) {
-        logger.error({ err }, 'Failed to cleanup old billing data');
+        logger.error({ err }, 'Failed channel reliability retention pass');
       }
-    },
-    24 * 60 * 60 * 1000,
+    };
+    trackTimeout(setTimeout(runChannelReliabilityCleanup, 5 * 60 * 1000));
+    trackTimer(setInterval(runChannelReliabilityCleanup, 24 * 60 * 60 * 1000));
+
+    const runDailyStorageRetention = (): void => {
+      void runStorageRetention({
+        shouldStop: () => shuttingDown,
+        hasRunnerOrQueuedWork: (laneJid) => queue.hasRunnerOrQueuedWork(laneJid),
+        hasUnprocessedInput: (laneJid) =>
+          getMessagesSince(laneJid, lastCommittedCursor[laneJid] || EMPTY_CURSOR)
+            .length > 0,
+      });
+    };
+    trackTimeout(setTimeout(runDailyStorageRetention, 10 * 60 * 1000));
+    trackTimer(setInterval(runDailyStorageRetention, 24 * 60 * 60 * 1000));
+
+    const runStaleRetryWaitTurnSweep = (): void => {
+      try {
+        const cancelled = cancelStaleRetryWaitChannelTurns({
+          updatedBefore: new Date(
+            Date.now() - CHANNEL_RETRY_WAIT_TURN_MAX_AGE_MS,
+          ).toISOString(),
+          reason: 'retry_wait expired: no execution reclaimed this turn',
+          keepCorrelationIds: [
+            ...new Set(
+              listPendingUsageLimitWaits().flatMap((wait) => [
+                wait.inputKey,
+                ...listQueuedFollowUps(wait.scopeKey).map((item) => item.id),
+                ...getMessagesSince(
+                  wait.scopeKey,
+                  lastCommittedCursor[wait.scopeKey] || EMPTY_CURSOR,
+                ).map((message) => message.id),
+              ]),
+            ),
+          ],
+        });
+        if (cancelled > 0) {
+          logger.info({ cancelled }, 'Cancelled stale retry_wait channel turns');
+        }
+      } catch (err) {
+        logger.error({ err }, 'Failed stale retry_wait channel turn sweep');
+      }
+    };
+    trackTimeout(setTimeout(runStaleRetryWaitTurnSweep, 5 * 60 * 1000));
+    trackTimer(setInterval(runStaleRetryWaitTurnSweep, 60 * 60 * 1000));
+  };
+
+  queue.setRolloutTaskGate(
+    (laneJid, taskId) => !shouldDeferOrBlockRolloutLane(laneJid, taskId),
   );
-
-  // Channel reliability retention. Every Feishu message writes 8-12 rows
-  // (inbox/turn/outbox/card) that carry full payload and snapshot JSON; the
-  // store ships a two-stage cleanup (dehydrate payloads, then delete terminal
-  // rows) that was never wired to a timer. Payloads clear after 7 days,
-  // terminal rows after 30 (matching task_runs retention; both exceed every
-  // provider replay window). The first pass runs shortly after startup so
-  // frequently-restarted deployments are not exempt from retention.
-  const runChannelReliabilityCleanup = (): void => {
-    try {
-      const result = cleanupChannelReliability({
-        payloadsBefore: new Date(
-          Date.now() - 7 * 24 * 60 * 60 * 1000,
-        ).toISOString(),
-        recordsBefore: new Date(
-          Date.now() - 30 * 24 * 60 * 60 * 1000,
-        ).toISOString(),
-      });
-      const total = Object.values(result).reduce((sum, n) => sum + n, 0);
-      if (total > 0) {
-        logger.info(result, 'Channel reliability retention pass completed');
-      }
-    } catch (err) {
-      logger.error({ err }, 'Failed channel reliability retention pass');
-    }
-  };
-  setTimeout(runChannelReliabilityCleanup, 5 * 60 * 1000);
-  setInterval(runChannelReliabilityCleanup, 24 * 60 * 60 * 1000);
-
-  // Old turn traces, directories of ended sessions, unreferenced images. The
-  // first pass waits like the one above, so it never delays a startup.
-  const runDailyStorageRetention = (): void => {
-    void runStorageRetention({
-      shouldStop: () => shuttingDown,
-      hasRunnerOrQueuedWork: (laneJid) => queue.hasRunnerOrQueuedWork(laneJid),
-      hasUnprocessedInput: (laneJid) =>
-        getMessagesSince(laneJid, lastCommittedCursor[laneJid] || EMPTY_CURSOR)
-          .length > 0,
-    });
-  };
-  setTimeout(runDailyStorageRetention, 10 * 60 * 1000).unref?.();
-  setInterval(runDailyStorageRetention, 24 * 60 * 60 * 1000).unref?.();
-
-  // A Turn in `retry_wait` is only reclaimed when the same input runs again
-  // (GroupQueue retries finish within minutes). Rows older than the bound
-  // belong to inputs that were consumed, withdrawn or lost across a restart;
-  // close them so they stop blocking retention and monitoring.
-  const runStaleRetryWaitTurnSweep = (): void => {
-    try {
-      const cancelled = cancelStaleRetryWaitChannelTurns({
-        updatedBefore: new Date(
-          Date.now() - CHANNEL_RETRY_WAIT_TURN_MAX_AGE_MS,
-        ).toISOString(),
-        reason: 'retry_wait expired: no execution reclaimed this turn',
-        // A usage-limit wait can outlast the bound; its input runs again.
-        keepCorrelationIds: [
-          ...new Set(
-            listPendingUsageLimitWaits().flatMap((wait) => [
-              wait.inputKey,
-              ...listQueuedFollowUps(wait.scopeKey).map((item) => item.id),
-              ...getMessagesSince(
-                wait.scopeKey,
-                lastCommittedCursor[wait.scopeKey] || EMPTY_CURSOR,
-              ).map((message) => message.id),
-            ]),
-          ),
-        ],
-      });
-      if (cancelled > 0) {
-        logger.info({ cancelled }, 'Cancelled stale retry_wait channel turns');
-      }
-    } catch (err) {
-      logger.error({ err }, 'Failed stale retry_wait channel turn sweep');
-    }
-  };
-  setTimeout(runStaleRetryWaitTurnSweep, 5 * 60 * 1000).unref?.();
-  setInterval(runStaleRetryWaitTurnSweep, 60 * 60 * 1000).unref?.();
-
-  await ensureDockerRunning();
 
   // A lane the queue tore down (stuck-runner restart) or whose runner left
   // unread IPC input behind (issue #240) reads its pending input again.
@@ -20209,11 +20468,8 @@ async function main(): Promise<void> {
       );
     },
   );
-  // A restart has no live query that can emit an idle transition. Release one
-  // durable item per chat into the normal cold-start path; the remaining items
-  // stay queued and are promoted one-by-one after each completed query.
-  // Lanes still waiting for a usage-limit reset get their timers back first.
-  recoverDurableFollowUps(new Set(rearmUsageLimitWaitsAfterRestart()));
+  // Durable follow-up recovery runs inside activateRuntime() so a standby slot
+  // never releases queued inputs or spawns Runners before promote.
   // Automations: the core owns their tables and schedule; this runtime runs
   // each fire as a real turn in a real session. The scheduler starts after
   // startup recovery (below).
@@ -20277,7 +20533,85 @@ async function main(): Promise<void> {
     broadcastWorkItemEvent,
   });
 
-  // --- IM Connection Pool: connect per-user IM channels ---
+  const stopRolloutPeerWatch = () => {
+    if (rolloutPeerWatchTimer) {
+      clearInterval(rolloutPeerWatchTimer);
+      rolloutPeerWatchTimer = null;
+    }
+    rolloutPeerProbeMisses = 0;
+  };
+
+  let applyPeerDrainingSessionsRef: ((ids: string[]) => void) | null = null;
+  const ensureRolloutPeerWatch = () => {
+    if (rolloutPeerDrainingSessions.size === 0 || !getRolloutSlot()) {
+      stopRolloutPeerWatch();
+      return;
+    }
+    if (rolloutPeerWatchTimer) return;
+    rolloutPeerProbeMisses = 0;
+    rolloutPeerWatchTimer = setInterval(() => {
+      if (rolloutPeerDrainingSessions.size === 0 || shuttingDown) {
+        stopRolloutPeerWatch();
+        return;
+      }
+      void probePeerRolloutStatus().then((probe) => {
+        if (rolloutPeerDrainingSessions.size === 0 || shuttingDown) {
+          stopRolloutPeerWatch();
+          return;
+        }
+        if (!probe.reachable) {
+          rolloutPeerProbeMisses += 1;
+          if (rolloutPeerProbeMisses >= 3) {
+            logger.warn(
+              {
+                staleSessions: [...rolloutPeerDrainingSessions],
+                misses: rolloutPeerProbeMisses,
+              },
+              'Rollout: peer slot unreachable during drain; releasing peer session locks for recovery',
+            );
+            applyPeerDrainingSessionsRef?.([]);
+          }
+          return;
+        }
+        rolloutPeerProbeMisses = 0;
+        if (probe.role !== 'draining') {
+          applyPeerDrainingSessionsRef?.([]);
+          return;
+        }
+        if (probe.activeSessions) {
+          const stillActive = probe.activeSessions.filter((id) =>
+            rolloutPeerDrainingSessions.has(id),
+          );
+          if (stillActive.length !== rolloutPeerDrainingSessions.size) {
+            applyPeerDrainingSessionsRef?.(stillActive);
+          }
+        }
+      });
+    }, 10_000);
+    rolloutPeerWatchTimer.unref?.();
+  };
+
+  const activateRuntime = async (options: {
+    handover: boolean;
+    peerActiveSessionIds: string[];
+  }): Promise<void> => {
+    const { handover, peerActiveSessionIds } = options;
+    rolloutPeerDrainingSessions = new Set(peerActiveSessionIds);
+    setPeerDrainingSessionSnapshot(peerActiveSessionIds);
+    if (handover && getRolloutSlot()) {
+      startRolloutEventBusSubscriber(Date.now() - 15_000);
+    }
+    imDisconnectedByDrain = false;
+
+    const startup =
+      preWebStartup ?? runStartupMaintenance(handover, peerActiveSessionIds);
+    preWebStartup = null;
+    const { withdrawnTurnCardCleanups, interruptedLanes } = startup;
+
+    startPeriodicMaintenanceTimers();
+    await ensureDockerRunning({ skipOrphanCleanup: handover });
+
+    // --- IM Connection Pool: connect per-user IM channels ---
   // Load global IM config (backward compat: used for admin if no per-user config exists)
   const globalFeishuConfig = getFeishuProviderConfigWithSource();
   const globalTelegramConfig = getTelegramProviderConfigWithSource();
@@ -20534,8 +20868,10 @@ async function main(): Promise<void> {
   // invalidate expired execution fences -> only then resume Agent work.
   // Starting the message loop earlier can create a second active card for the
   // same logical turn while the provider still shows the old one as running.
-  await discardWithdrawnTurnCardsAfterConnect(withdrawnTurnCardCleanups);
-  await reconcileChannelReliabilityOnStartup(imManager);
+  if (!handover) {
+    await discardWithdrawnTurnCardsAfterConnect(withdrawnTurnCardCleanups);
+    await reconcileChannelReliabilityOnStartup(imManager);
+  }
   const outboxRecovery = reconcileChannelOutboxDeliveries();
   if (outboxRecovery.uncertain > 0) {
     logger.warn(
@@ -20553,49 +20889,316 @@ async function main(): Promise<void> {
   unsubscribeChannelReadyRecovery = imManager.onChannelReady(() => {
     void channelReliabilityRecoveryLoop?.trigger();
   });
-  imManager.resumeDeferredInbound();
-  streamingBuffer.recover();
-  // The watcher must exist before any recovery or automation path can spawn
-  // a session Runner. Otherwise the first nested Memory or Profile
-  // request is invisible until fallback polling and can lose the race with
-  // the Runner-side deadline.
+  if (!handover) {
+    streamingBuffer.recover();
+  }
+  // The watcher must exist and rolloutRuntimeActivated must be armed before
+  // running recovery/automation paths or resuming deferred IM inbound.
+  // Reclaim pre-restart queued follow-ups and conversation agents BEFORE
+  // releasing newly arrived IM messages so a fresh IM message can never run
+  // ahead and advance the cursor past an older queued input.
   startIpcWatcher();
-  recoverConversationAgents(interruptedLanes);
-  // Fire automations only after every persisted IPC receipt has been
-  // rewound/discarded and conversation recovery has normalized its cursors.
-  // Otherwise an overdue run can race startup recovery with a fresh Runner.
-  automationScheduler?.start();
-  // Team mode: replies owed to groups before the restart are sent now (a
-  // channel not connected yet is retried with backoff).
-  resumePendingTeamReplies();
-  // Groups rebound while the service was down stop their work items now;
-  // after this, binding changes reconcile their own group.
-  reconcileAllTeamGroups();
-  // Multi-task mode: delegated items whose worker or delegating session went
-  // away while the service was down end now; after this, session deletion
-  // settles them.
-  reconcileDelegatedWorkItems();
-  streamingBuffer.start();
-  startRunnerSupervisor();
-
-  // Start Feishu group sync if any connection is active
-  if (anyFeishuConnected) {
-    ensureFeishuSyncScheduler();
-  } else if (
-    globalFeishuConfig.config.enabled !== false &&
-    globalFeishuConfig.source !== 'none'
-  ) {
-    logger.warn(
-      'Feishu is not connected. Configure credentials in Settings to enable Feishu sync.',
+  rolloutRuntimeActivated = true;
+  try {
+    if (handover) {
+      recoverDurableFollowUps(
+        new Set(rearmUsageLimitWaitsAfterRestart()),
+        new Set(peerActiveSessionIds),
+      );
+    } else {
+      recoverDurableFollowUps(new Set(rearmUsageLimitWaitsAfterRestart()));
+    }
+    recoverConversationAgents(
+      interruptedLanes,
+      handover
+        ? {
+            skipAgentIds: new Set(peerActiveSessionIds),
+            skipRunning: true,
+          }
+        : undefined,
     );
+    imManager.resumeDeferredInbound();
+    if (handover && peerActiveSessionIds.length > 0) {
+      ensureRolloutPeerWatch();
+    }
+    // Fire automations only after every persisted IPC receipt has been
+    // rewound/discarded and conversation recovery has normalized its cursors.
+    // Otherwise an overdue run can race startup recovery with a fresh Runner.
+    automationScheduler?.start();
+    // Start Workspace Memory Auto Dream only on the active slot; skip
+    // immediate stale=0 lock recovery during live handover so a peer
+    // draining slot's in-flight consolidation is not interrupted.
+    initMemoryDreamScheduler({ skipImmediateRecovery: handover });
+    // Team mode: replies owed to groups before the restart are sent now (a
+    // channel not connected yet is retried with backoff).
+    resumePendingTeamReplies();
+    // Groups rebound while the service was down stop their work items now;
+    // after this, binding changes reconcile their own group.
+    reconcileAllTeamGroups();
+    // Multi-task mode: delegated items whose worker or delegating session went
+    // away while the service was down end now; after this, session deletion
+    // settles them.
+    reconcileDelegatedWorkItems();
+    streamingBuffer.start();
+    startRunnerSupervisor();
+
+    // Start Feishu group sync if any connection is active
+    if (anyFeishuConnected) {
+      ensureFeishuSyncScheduler();
+    } else if (
+      globalFeishuConfig.config.enabled !== false &&
+      globalFeishuConfig.source !== 'none'
+    ) {
+      logger.warn(
+        'Feishu is not connected. Configure credentials in Settings to enable Feishu sync.',
+      );
+    }
+
+    // Run health check once on startup to clean up orphaned bindings, then periodically
+    void checkImBindingsHealth();
+    const IM_BINDING_HEALTH_CHECK_INTERVAL = 30 * 60 * 1000; // 30 min
+    trackTimer(
+      setInterval(() => {
+        void checkImBindingsHealth();
+      }, IM_BINDING_HEALTH_CHECK_INTERVAL),
+    );
+  } catch (err) {
+    rolloutRuntimeActivated = false;
+    throw err;
+  }
+  };
+
+  const beginRolloutDrain = async (options: {
+    maxDrainMs: number;
+    exitWhenIdle: boolean;
+  }): Promise<{ activeSessions: string[]; imDisconnected: boolean }> => {
+    logger.info(
+      { maxDrainMs: options.maxDrainMs, exitWhenIdle: options.exitWhenIdle },
+      'Rollout: entering drain mode',
+    );
+    imManager.pauseInbound();
+    clearActiveMaintenanceTimers();
+    await automationScheduler
+      ?.stop()
+      .catch((err: unknown) =>
+        logger.warn(
+          { err },
+          'Error stopping automation scheduler during drain',
+        ),
+      );
+    stopMemoryDreamScheduler();
+
+    const drained = queue.beginRolloutDrain();
+    seedRolloutEventBusOnDrain();
+    rolloutOwnedDrainingSessions = new Set(drained.activeSessionIds);
+
+    const tryDisconnectImIfIdle = async (): Promise<boolean> => {
+      if (imDisconnectedByDrain) return true;
+      if (hasActiveStreamingSessions()) return false;
+      await imManager
+        .disconnectAll()
+        .catch((err) =>
+          logger.warn({ err }, 'Error disconnecting IM during rollout drain'),
+        );
+      imDisconnectedByDrain = true;
+      return true;
+    };
+
+    await tryDisconnectImIfIdle();
+
+    let drainComplete = false;
+    const finishDrain = async (reason: string) => {
+      if (drainComplete) return;
+      drainComplete = true;
+      clearInterval(pollTimer);
+      clearTimeout(deadlineTimer);
+      logger.info({ reason }, 'Rollout drain finishing');
+      try {
+        ipcWatcherManager?.closeAll();
+      } catch (err) {
+        logger.warn({ err }, 'Error closing IPC watchers after drain');
+      }
+      stopRolloutPeerWatch();
+      stopRolloutEventBusSubscriber();
+      streamingBuffer.stop();
+      if (!imDisconnectedByDrain) {
+        await imManager
+          .disconnectAll()
+          .catch((err) =>
+            logger.warn({ err }, 'Error disconnecting IM at end of drain'),
+          );
+        imDisconnectedByDrain = true;
+      }
+      await shutdownWebServer().catch((err) =>
+        logger.warn({ err }, 'Error shutting down web server after drain'),
+      );
+      try {
+        closeDatabase();
+      } catch (err) {
+        logger.warn({ err }, 'Error closing database after drain');
+      }
+      logger.info({ reason }, 'Rollout drain complete; exiting cleanly');
+      if (options.exitWhenIdle) {
+        process.exit(0);
+      }
+    };
+
+    const pollTimer = setInterval(() => {
+      const activeIds = queue.getActiveLaneSessionIds();
+      rolloutOwnedDrainingSessions = new Set(activeIds);
+      void tryDisconnectImIfIdle();
+      const qs = queue.getStatus();
+      if (qs.activeCount === 0 && !hasActiveStreamingSessions()) {
+        void finishDrain('idle');
+      }
+    }, 2000);
+    pollTimer.unref?.();
+
+    const deadlineTimer = setTimeout(() => {
+      if (drainComplete) return;
+      clearInterval(pollTimer);
+      logger.warn(
+        { activeCount: queue.getStatus().activeCount },
+        'Rollout drain reached maxDrainMs; falling back to graceful shutdown',
+      );
+      void shutdown('ROLLOUT_DRAIN_TIMEOUT');
+    }, options.maxDrainMs);
+    deadlineTimer.unref?.();
+
+    if (
+      options.exitWhenIdle &&
+      queue.getStatus().activeCount === 0 &&
+      !hasActiveStreamingSessions()
+    ) {
+      setTimeout(() => {
+        if (
+          queue.getStatus().activeCount === 0 &&
+          !hasActiveStreamingSessions()
+        ) {
+          void finishDrain('already_idle');
+        }
+      }, 1500).unref?.();
+    }
+
+    return {
+      activeSessions: drained.activeSessionIds,
+      imDisconnected: imDisconnectedByDrain,
+    };
+  };
+
+  const applyPeerDrainingSessions = (ids: string[]) => {
+    const prev = rolloutPeerDrainingSessions;
+    const next = new Set(ids);
+    const releasedAgentIds = new Set<string>();
+    for (const prevId of prev) {
+      if (!next.has(prevId)) {
+        releasedAgentIds.add(prevId);
+      }
+    }
+
+    if (next.size > 0) {
+      if (rolloutBusStopTimer) {
+        clearTimeout(rolloutBusStopTimer);
+        rolloutBusStopTimer = null;
+      }
+      startRolloutEventBusSubscriber();
+    } else if (getRolloutSlot()) {
+      if (rolloutBusStopTimer) clearTimeout(rolloutBusStopTimer);
+      rolloutBusStopTimer = setTimeout(() => {
+        rolloutBusStopTimer = null;
+        if (rolloutPeerDrainingSessions.size === 0) {
+          stopRolloutEventBusSubscriber({ compact: true });
+        }
+      }, 2_000);
+      rolloutBusStopTimer.unref?.();
+    }
+
+    const releasedDeferred: Array<[string, string]> = [];
+    for (const [agentId, laneJid] of rolloutDeferredPeerLanes) {
+      if (!next.has(agentId)) {
+        releasedDeferred.push([agentId, laneJid]);
+        releasedAgentIds.add(agentId);
+      }
+    }
+
+    rolloutPeerDrainingSessions = next;
+    setPeerDrainingSessionSnapshot(next);
+    if (next.size > 0) {
+      ensureRolloutPeerWatch();
+    } else {
+      stopRolloutPeerWatch();
+    }
+
+    const refreshedCursors =
+      releasedAgentIds.size > 0
+        ? refreshSessionCursorsFromDb(releasedAgentIds)
+        : 0;
+
+    logger.info(
+      {
+        peerActiveCount: rolloutPeerDrainingSessions.size,
+        releasedSessions: releasedAgentIds.size,
+        refreshedCursors,
+        resumingDeferred: releasedDeferred.length,
+      },
+      'Rollout: updated peer draining session exclusions',
+    );
+
+    for (const [agentId, laneJid] of releasedDeferred) {
+      rolloutDeferredPeerLanes.delete(agentId);
+      if (getUsageLimitWait(laneJid)?.state === 'waiting') continue;
+      releaseQueuedFollowUpsToColdReader(laneJid, { enqueue: false });
+      enqueueSessionLane(laneJid, 'rollout-handover-resume');
+    }
+
+    if (releasedAgentIds.size > 0) {
+      const recoveredLanes = resetInterruptedSessions({
+        onlyAgentIds: releasedAgentIds,
+        skipIpcDeliveries: true,
+      });
+      if (recoveredLanes.size > 0) {
+        recoverConversationAgents(recoveredLanes, {
+          onlyAgentIds: releasedAgentIds,
+        });
+      }
+    }
+  };
+  applyPeerDrainingSessionsRef = applyPeerDrainingSessions;
+
+  registerRolloutHooks({
+    getActivity: () => {
+      const qs = queue.getStatus();
+      const activeSessions = queue.getActiveLaneSessionIds();
+      return {
+        activeSessions,
+        activeQueryCount: queue.getActiveQuerySessionIds().length,
+        activeRunnerCount: qs.activeCount,
+        imDisconnected: imDisconnectedByDrain,
+      };
+    },
+    activateFromStandby: activateRuntime,
+    beginDrain: beginRolloutDrain,
+    disconnectWebSockets: (reason) => closeWebSocketsForRollout(reason),
+    interruptSession: async ({ chatJid, mode }) => {
+      if (mode === 'stop') {
+        await queue.stopGroup(chatJid);
+        return { interrupted: true };
+      }
+      const run = interruptActiveSessionRun(chatJid, 'rollout-peer-interrupt');
+      return { interrupted: run.interrupted };
+    },
+    setPeerDrainingSessions: applyPeerDrainingSessions,
+  });
+
+  if (standbyStart) {
+    logger.info(
+      { role: getRolloutRole() },
+      'HappyClaw standby slot ready; awaiting rollout promote',
+    );
+    return;
   }
 
-  // Run health check once on startup to clean up orphaned bindings, then periodically
-  void checkImBindingsHealth();
-  const IM_BINDING_HEALTH_CHECK_INTERVAL = 30 * 60 * 1000; // 30 min
-  setInterval(() => {
-    void checkImBindingsHealth();
-  }, IM_BINDING_HEALTH_CHECK_INTERVAL);
+  await activateRuntime({ handover: false, peerActiveSessionIds: [] });
 }
 
 async function checkImBindingsHealth(): Promise<void> {

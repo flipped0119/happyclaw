@@ -11,30 +11,38 @@ const MODES = new Set(['multi_user', 'single_user_host']);
 const parse = (value) =>
   typeof value === 'string' && MODES.has(value.trim()) ? value.trim() : null;
 
-function fromSettings(root) {
+function loadDotEnv(root) {
   try {
-    const file = path.join(root, 'data', 'config', 'system-settings.json');
+    return parseEnv(fs.readFileSync(path.join(root, '.env'), 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function resolveDataDir(root, dotEnv) {
+  const configured = (
+    process.env.HAPPYCLAW_DATA_DIR ||
+    dotEnv.HAPPYCLAW_DATA_DIR ||
+    ''
+  ).trim();
+  return configured ? path.resolve(root, configured) : path.join(root, 'data');
+}
+
+function fromSettings(dataDir) {
+  try {
+    const file = path.join(dataDir, 'config', 'system-settings.json');
     return parse(JSON.parse(fs.readFileSync(file, 'utf8')).deploymentMode);
   } catch {
     return null;
   }
 }
 
-// The parser process.loadEnvFile() uses (src/load-env.ts), so quotes,
-// inline comments and `export` read the same as in the server.
-function fromDotEnv(root) {
-  try {
-    const text = fs.readFileSync(path.join(root, '.env'), 'utf8');
-    return parse(parseEnv(text).HAPPYCLAW_DEPLOYMENT_MODE);
-  } catch {
-    return null;
-  }
-}
-
 const root = process.argv[2] ?? process.cwd();
+const dotEnv = loadDotEnv(root);
+const dataDir = resolveDataDir(root, dotEnv);
 process.stdout.write(
-  (fromSettings(root) ??
+  (fromSettings(dataDir) ??
     parse(process.env.HAPPYCLAW_DEPLOYMENT_MODE) ??
-    fromDotEnv(root) ??
+    parse(dotEnv.HAPPYCLAW_DEPLOYMENT_MODE) ??
     'multi_user') + '\n',
 );

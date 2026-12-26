@@ -33,6 +33,7 @@ import {
   updateWorkspaceMemoryDreamConfig,
 } from '../memory-dream-service.js';
 import { logger } from '../logger.js';
+import { getRolloutRole } from '../rollout.js';
 import type { AuthUser } from '../types.js';
 
 const memoryRoutes = new Hono<{ Variables: Variables }>();
@@ -294,6 +295,9 @@ memoryRoutes.patch('/workspaces/:workspaceJid/dream/config', async (c) => {
 });
 
 memoryRoutes.post('/workspaces/:workspaceJid/dream/run', async (c) => {
+  if (getRolloutRole() === 'standby') {
+    return c.json({ error: 'Slot is in standby mode' }, 503);
+  }
   const rawBody = await c.req.json().catch(() => ({}));
   const parsed = WorkspaceMemoryDreamRunSchema.safeParse(rawBody ?? {});
   if (!parsed.success) return validationError(c, parsed.error.format());
@@ -314,6 +318,9 @@ memoryRoutes.post('/workspaces/:workspaceJid/dream/run', async (c) => {
 });
 
 memoryRoutes.post('/workspaces/:workspaceJid/dream/runs/:runId/undo', (c) => {
+  if (getRolloutRole() === 'standby') {
+    return c.json({ error: 'Slot is in standby mode' }, 503);
+  }
   try {
     const user = c.get('user') as AuthUser;
     const result = undoWorkspaceMemoryDreamRun({

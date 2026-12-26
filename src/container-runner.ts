@@ -4579,6 +4579,8 @@ export async function runHostAgent(
   delete hostEnv['APNS_RELAY_TOKEN_FILE'];
   delete hostEnv['APNS_KEY_PATH'];
   delete hostEnv['HAPPYCLAW_ROLLOUT_TOKEN_FILE'];
+  delete hostEnv['HAPPYCLAW_SLOT'];
+  delete hostEnv['HAPPYCLAW_INITIAL_ROLE'];
 
   // ─── Model connection selection (host mode) ───
   await refreshLaunchOAuthCredentials(

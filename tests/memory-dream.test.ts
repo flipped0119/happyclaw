@@ -41,6 +41,9 @@ vi.mock('../src/middleware/auth.ts', () => ({
   },
 }));
 
+delete process.env.HAPPYCLAW_SLOT;
+delete process.env.HAPPYCLAW_INITIAL_ROLE;
+
 const db = await import('../src/db.js');
 const memoryStore = await import('../src/memory-store.js');
 const dreamStore = await import('../src/memory-dream-store.js');

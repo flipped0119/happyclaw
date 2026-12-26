@@ -33,11 +33,11 @@ class FakeSocket {
     this.readyState = FakeSocket.CLOSED;
   }
 
-  close() {
+  close(code = 1006) {
     this.closeCalls++;
     if (this.readyState === FakeSocket.CLOSED) return;
     this.readyState = FakeSocket.CLOSED;
-    this.onclose?.({ code: 1006 });
+    this.onclose?.({ code });
   }
 
   sent: string[] = [];
@@ -330,5 +330,36 @@ describe('wsManager', () => {
     expect(after).toHaveBeenCalledWith({ type: 'task_notification', id: 1 });
     expect(error).toHaveBeenCalled();
     error.mockRestore();
+  });
+
+  test('reconnects silently and rapidly without disconnect banner flicker on 1001 Going Away', () => {
+    const disconnected = vi.fn();
+    manager.on('disconnected', disconnected);
+    manager.connect();
+    latest().open();
+    expect(sockets()).toHaveLength(1);
+
+    latest().close(1001);
+    expect(disconnected).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(300);
+    expect(sockets()).toHaveLength(2);
+    latest().open();
+
+    vi.advanceTimersByTime(2000);
+    expect(disconnected).not.toHaveBeenCalled();
+  });
+
+  test('emits disconnected after 1.5s grace period if 1001 handover reconnect stalls', () => {
+    const disconnected = vi.fn();
+    manager.on('disconnected', disconnected);
+    manager.connect();
+    latest().open();
+
+    latest().close(1001);
+    expect(disconnected).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1600);
+    expect(disconnected).toHaveBeenCalledTimes(1);
   });
 });

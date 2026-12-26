@@ -32,6 +32,11 @@ import {
   MOUNT_ALLOWLIST_PATH,
 } from '../config.js';
 import {
+  forwardPeerSessionStop,
+  hasAnyPeerDrainingSessions,
+  isPeerDrainingSessionJid,
+} from '../rollout.js';
+import {
   isHostExecutionGroup,
   hasHostExecutionPermission,
   getWebDeps,
@@ -2546,6 +2551,9 @@ groupRoutes.post('/:jid/stop', authMiddleware, async (c) => {
 
   try {
     await deps.queue.stopGroup(jid);
+    if (hasAnyPeerDrainingSessions()) {
+      await forwardPeerSessionStop({ chatJid: jid, mode: 'stop' });
+    }
     return c.json({ success: true });
   } catch (err) {
     logger.error({ jid, err }, 'Failed to stop group');
@@ -2578,7 +2586,16 @@ groupRoutes.post('/:jid/interrupt', authMiddleware, async (c) => {
     return c.json({ error: 'Only the workspace owner can interrupt it' }, 403);
   }
 
-  const interrupted = deps.queue.interruptQuery(jid, undefined, 'stop');
+  let interrupted = deps.queue.interruptQuery(jid, undefined, 'stop');
+  if (!interrupted && isPeerDrainingSessionJid(jid)) {
+    const peerStop = await forwardPeerSessionStop({
+      chatJid: jid,
+      mode: 'interrupt',
+    });
+    if (peerStop.interrupted) {
+      interrupted = true;
+    }
+  }
   if (interrupted) {
     // ── 立即 abort 飞书流式卡片 ──
     const session = getStreamingSession(jid);

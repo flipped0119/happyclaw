@@ -88,9 +88,10 @@ import workItemRoutes from './routes/work-items.js';
 import { codexGatewayApp } from './codex-gateway/gateway.js';
 import { initCodexCatalogSync } from './codex-gateway/model-catalog-sync.js';
 import { initModelCatalogSync } from './model-catalog-sync.js';
-import { initMemoryDreamScheduler } from './memory-dream-scheduler.js';
 import { CODEX_GATEWAY_ROUTE } from './codex-gateway/types.js';
 import { requestCompressionGatewayApp } from './request-compression-gateway/gateway.js';
+import { getRolloutRole, getRolloutSlot, rolloutRoutes } from './rollout.js';
+import { RolloutEventBus, type RolloutBusRecord } from './rollout-event-bus.js';
 import { REQUEST_COMPRESSION_GATEWAY_ROUTE } from './request-compression-gateway/runner-tokens.js';
 import channelAccountRoutes, {
   injectChannelAccountDeps,
@@ -152,7 +153,7 @@ import type {
   RegisteredGroup,
 } from './types.js';
 import type { SessionLiveActivity } from './session-inspect-service.js';
-import { WEB_PORT, ASSISTANT_NAME } from './config.js';
+import { WEB_PORT, ASSISTANT_NAME, DATA_DIR } from './config.js';
 import { isSingleUserHost } from './deployment-mode.js';
 import { workspaceDirOf } from './workspace-dir.js';
 import { expandPluginSlashCommandIfNeeded } from './plugin-expander-core.js';
@@ -396,6 +397,8 @@ app.route('/api', workItemRoutes); // Team mode: /api/workspaces/:jid/team-mount
 // 不是浏览器 Cookie 会话，不需要也不应该套用 /api/* 的 CORS/Cookie 中间件。
 app.route(CODEX_GATEWAY_ROUTE, codexGatewayApp);
 app.route(REQUEST_COMPRESSION_GATEWAY_ROUTE, requestCompressionGatewayApp);
+// 蓝绿发布内部控制面（仅 loopback + 0600 bearer token，未配置时返回 404）。
+app.route('/internal/rollout', rolloutRoutes);
 
 // --- POST /api/messages ---
 
@@ -1445,7 +1448,7 @@ function setupWebSocket(server: any): WebSocketServer {
   // （ws 库默认 100 MiB；详见 node_modules/ws/lib/websocket-server.js）。
   const wss = new WebSocketServer({
     noServer: true,
-    maxPayload: 8 * 1024 * 1024,
+    maxPayload: 72 * 1024 * 1024,
     // Only negotiated for a resumable client (see the upgrade handler). Small
     // delta and control frames are not worth compressing.
     perMessageDeflate: {
@@ -1663,6 +1666,23 @@ function setupWebSocket(server: any): WebSocketServer {
           startedAt: new Date(g.queryStartedAt ?? Date.now()).toISOString(),
           phase: hasStreamSnapshot ? 'running' : 'preparing',
         });
+      }
+      if (peerRolloutLogicalRuns.size > 0) {
+        const seenRunJids = new Set(runs.map((r) => r.chatJid));
+        for (const [jid, peerRunId] of peerRolloutLogicalRuns) {
+          if (seenRunJids.has(jid)) continue;
+          const run = activeLogicalRuns.get(jid);
+          if (!run || run.runId !== peerRunId) continue;
+          const baseJid = stripVirtualJidSuffix(jid);
+          const allowed = getGroupAllowedUserIds(baseJid);
+          if (allowed === null || !allowed.has(userId)) continue;
+          runs.push({
+            chatJid: jid,
+            runId: run.runId,
+            startedAt: new Date(run.startedAt).toISOString(),
+            phase: streamingSnapshots.has(jid) ? 'running' : 'preparing',
+          });
+        }
       }
       const usageLimitWaits = listPendingUsageLimitWaits()
         .map((wait) => {
@@ -2480,7 +2500,198 @@ function replayFilterFor(userId: string): (frame: BufferedWsFrame) => boolean {
  * @param scope - The workspace chat the message shows up in (null: none), from
  *   which a replay to a resuming client works out again who may see it
  */
+let rolloutEventBus: RolloutEventBus | null = null;
+/** JID -> runId for in-flight runs mirrored from a retiring peer slot. */
+const peerRolloutLogicalRuns = new Map<string, string>();
+
+function getOrCreateRolloutEventBus(): RolloutEventBus | null {
+  const slot = getRolloutSlot();
+  if (!slot) return null;
+  if (!rolloutEventBus) {
+    rolloutEventBus = new RolloutEventBus({
+      busDir: path.join(DATA_DIR, 'rollout-events'),
+      slot,
+    });
+  }
+  return rolloutEventBus;
+}
+
+export function seedRolloutEventBusOnDrain(): number {
+  const bus = getOrCreateRolloutEventBus();
+  if (!bus) return 0;
+  let seeded = 0;
+  for (const [jid, run] of activeLogicalRuns) {
+    const restorable = buildStreamSnapshot(jid);
+    const ok = bus.publishRunSeed({
+      chatJid: jid,
+      runId: run.runId,
+      startedAt: run.startedAt,
+      ...(restorable?.snapshot
+        ? {
+            snapshot: restorable.snapshot as unknown as Record<string, unknown>,
+          }
+        : {}),
+    });
+    if (ok) seeded += 1;
+  }
+  return seeded;
+}
+
+function applyPeerRolloutBusRecord(record: RolloutBusRecord): void {
+  if (record.kind === 'run_seed' && record.seed) {
+    const { chatJid, runId, startedAt, snapshot } = record.seed;
+    if (!activeLogicalRuns.has(chatJid)) {
+      activeLogicalRuns.set(chatJid, { runId, startedAt });
+      peerRolloutLogicalRuns.set(chatJid, runId);
+      streamRunFence.start(chatJid, runId);
+      snapshotTombstones.delete(chatJid);
+    }
+    if (snapshot && !streamingSnapshots.has(chatJid)) {
+      const snap = snapshot as {
+        partialText?: unknown;
+        thinkingText?: unknown;
+      };
+      if (typeof snap.partialText === 'string' && snap.partialText.length > 0) {
+        updateStreamingSnapshot(
+          chatJid,
+          { eventType: 'text_delta', text: snap.partialText },
+          runId,
+        );
+      }
+      if (
+        typeof snap.thinkingText === 'string' &&
+        snap.thinkingText.length > 0
+      ) {
+        updateStreamingSnapshot(
+          chatJid,
+          { eventType: 'thinking_delta', text: snap.thinkingText },
+          runId,
+        );
+      }
+    }
+    return;
+  }
+  const msg = record.msg;
+  if (!msg) return;
+  if (msg.type === 'run_started') {
+    const startedMs = Date.parse(msg.startedAt) || record.ts;
+    activeLogicalRuns.set(msg.chatJid, {
+      runId: msg.runId,
+      startedAt: startedMs,
+    });
+    peerRolloutLogicalRuns.set(msg.chatJid, msg.runId);
+    streamRunFence.start(msg.chatJid, msg.runId);
+    snapshotTombstones.delete(msg.chatJid);
+  } else if (msg.type === 'stream_event') {
+    const snapshotJid = msg.agentId
+      ? `${msg.chatJid}#agent:${msg.agentId}`
+      : msg.chatJid;
+    updateStreamingSnapshot(snapshotJid, msg.event, msg.runId);
+  } else if (msg.type === 'run_finished') {
+    const current = activeLogicalRuns.get(msg.chatJid);
+    if (current?.runId === msg.runId) {
+      const finishedMs = Date.parse(msg.finishedAt) || record.ts;
+      activeLogicalRuns.delete(msg.chatJid);
+      if (peerRolloutLogicalRuns.get(msg.chatJid) === msg.runId) {
+        peerRolloutLogicalRuns.delete(msg.chatJid);
+      }
+      streamRunFence.finish(msg.chatJid, msg.runId);
+      streamingSnapshots.delete(msg.chatJid);
+      streamingFullTexts.delete(msg.chatJid);
+      snapshotTombstones.set(msg.chatJid, finishedMs);
+    }
+  }
+  const allowed =
+    record.allowedUserIds !== undefined
+      ? new Set(record.allowedUserIds)
+      : undefined;
+  safeBroadcastLocal(msg, record.adminOnly, allowed, record.scope ?? null);
+}
+
+export function startRolloutEventBusSubscriber(sinceMs?: number): void {
+  const bus = getOrCreateRolloutEventBus();
+  if (!bus) return;
+  if (bus.isSubscribed()) return;
+  bus.startSubscriber(applyPeerRolloutBusRecord, { sinceMs });
+  logger.info(
+    { slot: getRolloutSlot(), filePath: bus.getFilePath() },
+    'Rollout event bus subscriber started',
+  );
+}
+
+export function stopRolloutEventBusSubscriber(options?: {
+  compact?: boolean;
+}): void {
+  if (!rolloutEventBus) return;
+  const wasSubscribed = rolloutEventBus.isSubscribed();
+  rolloutEventBus.stopSubscriber();
+  if (options?.compact) {
+    const nowMs = Date.now();
+    for (const [jid, peerRunId] of [...peerRolloutLogicalRuns.entries()]) {
+      peerRolloutLogicalRuns.delete(jid);
+      if (activeLogicalRuns.get(jid)?.runId === peerRunId) {
+        activeLogicalRuns.delete(jid);
+        streamRunFence.finish(jid, peerRunId);
+        streamingSnapshots.delete(jid);
+        streamingFullTexts.delete(jid);
+        snapshotTombstones.set(jid, nowMs);
+      }
+    }
+    rolloutEventBus.compact();
+  }
+  if (wasSubscribed) {
+    logger.info(
+      { slot: getRolloutSlot(), compacted: Boolean(options?.compact) },
+      'Rollout event bus subscriber stopped',
+    );
+  }
+}
+
+export function closeWebSocketsForRollout(reason = 'rollout_handover'): number {
+  let closedCount = 0;
+  for (const [client] of [...wsClients.entries()]) {
+    wsClients.delete(client);
+    if (
+      client.readyState === WebSocket.OPEN ||
+      client.readyState === WebSocket.CONNECTING
+    ) {
+      try {
+        client.close(1001, reason);
+        closedCount += 1;
+      } catch {
+        try {
+          client.terminate();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+  return closedCount;
+}
+
 function safeBroadcast(
+  msg: WsMessageOut,
+  adminOnly: boolean,
+  allowedUserIds: Set<string> | null | undefined,
+  scope: WsFrameScope | null,
+): void {
+  safeBroadcastLocal(msg, adminOnly, allowedUserIds, scope);
+  if (
+    allowedUserIds !== null &&
+    getRolloutRole() === 'draining' &&
+    getRolloutSlot() !== null
+  ) {
+    getOrCreateRolloutEventBus()?.publish({
+      msg,
+      adminOnly,
+      allowedUserIds,
+      scope,
+    });
+  }
+}
+
+function safeBroadcastLocal(
   msg: WsMessageOut,
   adminOnly: boolean,
   allowedUserIds: Set<string> | null | undefined,
@@ -4187,8 +4398,6 @@ export function startWebServer(webDeps: WebDeps): void {
   initCodexCatalogSync();
   // 第三方连接检测 magpie，magpie 连接定时同步模型目录（启动后延迟执行）。
   initModelCatalogSync();
-  // 工作区记忆自动巩固（Auto Dream）：启动先收口残留锁，再周期扫描到期工作区。
-  initMemoryDreamScheduler();
 
   httpServer = serve(
     {
