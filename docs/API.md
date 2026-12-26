@@ -38,6 +38,7 @@
 | `/api/plugins`                     | `src/routes/plugins.ts`          | Plugin Catalog 与用户启用状态       |
 | `/api/push`                        | `src/routes/push.ts`             | Web Push 与原生 APNs 推送订阅与测试 |
 | `/api/audio`                       | `src/routes/audio.ts`            | 语音转写（OpenAI 兼容 ASR 代理）    |
+| `/api/attachments`                 | `src/routes/attachments.ts`      | 内容寻址二进制附件与分片断点续传    |
 | `/api/usage`                       | `src/routes/usage.ts`            | Token 用量                          |
 | `/api/billing`                     | `src/routes/billing.ts`          | 订阅、余额和计费管理                |
 | `/api/admin`                       | `src/routes/admin.ts`            | 用户、邀请和审计                    |
