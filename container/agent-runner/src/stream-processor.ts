@@ -58,6 +58,22 @@ const SUB_AGENT_TASK_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Claude Code CLI emits periodic 30s `tool_progress` heartbeats under synthetic
+ * IDs (`<tool_use_id>-heartbeat-<N>`). Strip the suffix so heartbeats keep
+ * refreshing host liveness while updating the original tool call in place
+ * instead of spawning phantom running rows every 30s.
+ */
+const HEARTBEAT_TOOL_USE_ID_RE = /^(.+)-heartbeat-\d+$/;
+
+export function normalizeToolProgressId(
+  toolUseId: unknown,
+): string | undefined {
+  if (typeof toolUseId !== 'string' || !toolUseId) return undefined;
+  const match = HEARTBEAT_TOOL_USE_ID_RE.exec(toolUseId);
+  return match ? match[1] : toolUseId;
+}
+
+/**
  * Agent SDK 0.3.323+ sends tool_progress while a turn waits on a long-running
  * hook, under a `hook-` id that starts and ends no tool: shown, it would
  * leave a tool running in the Web until the turn ends.
@@ -277,6 +293,10 @@ export class StreamEventProcessor {
 
   // Best available completion summary per Task/Agent tool_use_id.
   private readonly taskSummariesByToolUseId = new Map<string, string>();
+
+  // Bounded map of top-level Bash tool_use_id → raw command text so detached
+  // local_bash background tasks carry their command into task_start/task_updated.
+  private readonly bashCommandsByToolUseId = new Map<string, string>();
 
   // Latest text answer of each sub-agent, keyed by its Task tool_use_id. The
   // last assistant API response that carried text is the sub-agent's final
@@ -1102,11 +1122,7 @@ export class StreamEventProcessor {
     // live plan card updates. Uses raw parentToolUseId/isNested (before Skill
     // remapping) so tools invoked inside an active Skill stay eligible while
     // subagent calls are excluded.
-    if (
-      block.id &&
-      parentToolUseId === null &&
-      !isNested
-    ) {
+    if (block.id && parentToolUseId === null && !isNested) {
       if (
         (block.name === 'TaskCreate' || block.name === 'TaskUpdate') &&
         typeof blockIndex === 'number'
@@ -1447,10 +1463,11 @@ export class StreamEventProcessor {
       message.parent_tool_use_id === undefined
         ? null
         : message.parent_tool_use_id;
+    const toolUseId = normalizeToolProgressId(message.tool_use_id);
     this.emitToolProgress({
       eventType: 'tool_progress',
       toolName: message.tool_name,
-      toolUseId: message.tool_use_id,
+      toolUseId,
       parentToolUseId,
       isNested: parentToolUseId !== null,
       elapsedSeconds: message.elapsed_time_seconds,
@@ -1614,6 +1631,15 @@ export class StreamEventProcessor {
         );
         this.recordStartedTaskBackground(message);
       }
+      const bashCommand = this.bashCommandsByToolUseId.get(effectiveToolUseId);
+      const outputFile =
+        typeof message.output_file === 'string' && message.output_file.trim()
+          ? message.output_file.trim()
+          : undefined;
+      const isBgTask =
+        this.taskRanInBackground.get(message.task_id) === true ||
+        this.backgroundTaskToolUseIds.has(effectiveToolUseId) ||
+        message.task_type === 'local_bash';
       this.emitStreamEvent({
         eventType: 'task_start',
         agentScope: 'task',
@@ -1625,6 +1651,9 @@ export class StreamEventProcessor {
         taskType: message.task_type,
         workflowName: message.workflow_name,
         subagentType: message.subagent_type,
+        ...(outputFile ? { outputFile } : {}),
+        ...(isBgTask ? { isBackground: true } : {}),
+        ...(bashCommand ? { toolInput: { command: bashCommand } } : {}),
         displayLevel: message.skip_transcript ? 'detail' : 'primary',
       });
       return true;
@@ -2257,11 +2286,10 @@ export class StreamEventProcessor {
       const resultText = summarizeToolResult(block.content);
       const isError = block.is_error === true;
       const toolCall = this.toolCalls.get(block.tool_use_id);
-      const facts = extractToolResultFacts(
-        toolCall?.name,
-        structured,
-        { isError, content: block.content },
-      );
+      const facts = extractToolResultFacts(toolCall?.name, structured, {
+        isError,
+        content: block.content,
+      });
       // A failure is reported even when the tool printed nothing.
       if (resultText || isError || facts) {
         // is_error marks a failed tool call — prefix so failures stand out.
@@ -2285,6 +2313,13 @@ export class StreamEventProcessor {
         structured,
         isError,
       );
+      if (!isError && toolCall?.name === 'Bash') {
+        this.emitBackgroundBashLaunchFromResult(
+          block.tool_use_id,
+          block.content,
+          structured,
+        );
+      }
       this.toolCalls.delete(block.tool_use_id);
       this.endTopLevelToolOnResult(block.tool_use_id);
     }
@@ -2342,6 +2377,25 @@ export class StreamEventProcessor {
   ): void {
     for (const block of content) {
       if (block?.type !== 'tool_use' || !block.id || !block.name) continue;
+      if (
+        block.name === 'Bash' &&
+        block.input &&
+        typeof block.input === 'object' &&
+        typeof (block.input as Record<string, unknown>).command === 'string'
+      ) {
+        const cmd = ((block.input as Record<string, unknown>).command as string)
+          .trim()
+          .slice(0, 4000);
+        if (cmd) {
+          this.bashCommandsByToolUseId.delete(block.id);
+          this.bashCommandsByToolUseId.set(block.id, cmd);
+          while (this.bashCommandsByToolUseId.size > 64) {
+            const oldest = this.bashCommandsByToolUseId.keys().next().value;
+            if (oldest === undefined) break;
+            this.bashCommandsByToolUseId.delete(oldest);
+          }
+        }
+      }
       const call = this.toolCalls.get(block.id);
       if (!call) {
         this.rememberToolCall(block.id, {
@@ -2826,7 +2880,10 @@ export class StreamEventProcessor {
 
     // Re-insert a task whose optimistic deletion failed, restoring its slot order.
     const entries = Array.from(this.taskPlanItems.entries());
-    const insertAt = Math.max(0, Math.min(rollback.previousIndex, entries.length));
+    const insertAt = Math.max(
+      0,
+      Math.min(rollback.previousIndex, entries.length),
+    );
     entries.splice(insertAt, 0, [rollback.taskId, { ...rollback.previous }]);
     this.taskPlanItems.clear();
     for (const [k, v] of entries) {
@@ -2978,6 +3035,7 @@ export class StreamEventProcessor {
     if (message.summary)
       this.taskSummariesByToolUseId.set(effectiveToolUseId, message.summary);
     this.subAgentFinalTextByTask.delete(effectiveToolUseId);
+    this.bashCommandsByToolUseId.delete(effectiveToolUseId);
     this.cleanupTaskTools(effectiveToolUseId);
     this.backgroundTaskToolUseIds.delete(effectiveToolUseId);
     this.workflowRunsByToolUseId.delete(effectiveToolUseId);
@@ -3361,6 +3419,7 @@ export class StreamEventProcessor {
     }
     this.pendingSubAgentMessages.clear();
     this.taskSummariesByToolUseId.clear();
+    this.bashCommandsByToolUseId.clear();
     this.sdkTaskIdToToolUseId.clear();
     this.toolCalls.clear();
     this.pendingTaskPlanInput.clear();
@@ -3369,6 +3428,65 @@ export class StreamEventProcessor {
     this.topLevelTaskQueryToolUseIds.clear();
     this.pendingTaskUpdateRollbacks.clear();
     this.lastThinkingTokenStatusAt = null;
+  }
+
+  /**
+   * When a Bash tool call returns a background-launch notice (e.g.
+   * `Command running in background with ID: <id>. Output is being written to: <path>.`),
+   * bind its SDK task id to `toolUseId` and publish `outputFile` + `command`
+   * immediately so the host and Web UI can show live status and tail output
+   * while the command runs (even after the turn settles).
+   */
+  private emitBackgroundBashLaunchFromResult(
+    toolUseId: string,
+    content: unknown,
+    structured: unknown,
+  ): void {
+    const rawText = extractPlainTextFromToolContent(content);
+    const structuredObj =
+      structured && typeof structured === 'object' && !Array.isArray(structured)
+        ? (structured as Record<string, unknown>)
+        : undefined;
+    const structuredTaskId =
+      typeof structuredObj?.backgroundTaskId === 'string'
+        ? structuredObj.backgroundTaskId.trim()
+        : undefined;
+    const anchoredTextMatch = rawText
+      .trimStart()
+      .match(/^Command running in background with ID:\s*([A-Za-z0-9_-]+)/i);
+    const sdkTaskId = structuredTaskId || anchoredTextMatch?.[1];
+    // Require a real background task ID (structured SDK field or anchored
+    // Claude Code background-launch banner) so arbitrary foreground stdout
+    // containing "Output is being written to: ..." can never spoof a task or
+    // inject an untrusted outputFile path.
+    if (!sdkTaskId) return;
+
+    const rawOutputPath =
+      (typeof structuredObj?.outputFile === 'string'
+        ? structuredObj.outputFile.trim()
+        : undefined) ||
+      (anchoredTextMatch
+        ? rawText.match(/Output is being written to:\s*([^\s]+)/i)?.[1]
+        : undefined);
+    const outputFile = rawOutputPath
+      ? rawOutputPath.replace(/[.,;)\]]+$/, '')
+      : undefined;
+
+    this.registerTaskToolUse(toolUseId, sdkTaskId);
+    this.recordTaskBackground(sdkTaskId, true);
+    const bashCommand = this.bashCommandsByToolUseId.get(toolUseId);
+    this.emitStreamEvent({
+      eventType: 'task_updated',
+      agentScope: 'task',
+      taskId: toolUseId,
+      toolUseId,
+      taskType: 'local_bash',
+      isBackground: true,
+      taskPatch: { is_backgrounded: true },
+      ...(outputFile ? { outputFile } : {}),
+      ...(bashCommand ? { toolInput: { command: bashCommand } } : {}),
+      displayLevel: 'detail',
+    });
   }
 
   /** Get the accumulated full text (for result comparison). */
@@ -3469,7 +3587,9 @@ function parseTaskListResult(
         typeof parsed === 'object' &&
         Array.isArray((parsed as Record<string, unknown>).tasks)
       ) {
-        return fromArray((parsed as Record<string, unknown>).tasks as unknown[]);
+        return fromArray(
+          (parsed as Record<string, unknown>).tasks as unknown[],
+        );
       }
     } catch {
       // Fall through to plain-text parsing
@@ -3537,9 +3657,8 @@ function parseTaskGetResult(
   //   Task #2: Write tests
   //   Status: in_progress
   const headerMatch = /^Task\s+#([A-Za-z0-9_-]+)\s*:\s*(.+)$/im.exec(text);
-  const statusMatch = /^Status\s*:\s*(pending|in_progress|completed|deleted)\b/im.exec(
-    text,
-  );
+  const statusMatch =
+    /^Status\s*:\s*(pending|in_progress|completed|deleted)\b/im.exec(text);
   if (headerMatch && statusMatch) {
     const id = headerMatch[1].trim();
     const subject = headerMatch[2].trim();
@@ -3582,4 +3701,25 @@ function extractCreatedTaskId(
   const jsonMatch = /"(?:taskId|id)"\s*:\s*"?([A-Za-z0-9_-]+)"?/.exec(text);
   if (jsonMatch) return jsonMatch[1];
   return null;
+}
+
+function extractPlainTextFromToolContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      if (typeof block === 'string') {
+        parts.push(block);
+      } else if (
+        block &&
+        typeof block === 'object' &&
+        (block as Record<string, unknown>).type === 'text' &&
+        typeof (block as Record<string, unknown>).text === 'string'
+      ) {
+        parts.push((block as Record<string, unknown>).text as string);
+      }
+    }
+    return parts.join('\n');
+  }
+  return '';
 }

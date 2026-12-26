@@ -1,0 +1,328 @@
+import { sessionDelegations } from './multitask';
+import { workItemTitle, workStageLabel } from './team-mode';
+import type { SessionBackgroundTask } from '../stores/background-tasks';
+import { deriveWorkEvidenceStatus, type WorkItemView } from '../work-items';
+import type { TaskRowStatus } from '../components/ui/bui/TaskRows';
+
+/**
+ * Threshold for the composer-docked background work drawer:
+ * - <= 2 items: expanded by default so 1–2 active tasks stay immediately readable
+ * - >= 3 items: collapsed into a single summary bar so many parallel tasks never
+ *   crowd the conversation or push StreamingDisplay out of view.
+ */
+export const BACKGROUND_DOCK_AUTO_EXPAND_MAX = 2;
+
+export type BackgroundDockBucket = 'empty' | 'compact' | 'many';
+
+export type UnifiedBackgroundKind = 'delegated' | 'sdk';
+
+export interface UnifiedBackgroundItem {
+  key: string;
+  kind: UnifiedBackgroundKind;
+  status: TaskRowStatus;
+  /** Higher urgency sorts first: 0 = attention, 1 = failed, 2 = running, 3 = ended. */
+  priority: number;
+  title: string;
+  subtitle?: string;
+  statusLabel: string;
+  missingEvidence?: boolean;
+  startedAtMs: number;
+  endedAtMs?: number;
+  seq?: number;
+  workItem?: WorkItemView;
+  sdkTask?: SessionBackgroundTask;
+}
+
+export interface UnifiedBackgroundSummary {
+  total: number;
+  attention: number;
+  running: number;
+  failed: number;
+  completed: number;
+  stopped: number;
+}
+
+export function backgroundDockBucket(count: number): BackgroundDockBucket {
+  if (count <= 0) return 'empty';
+  return count <= BACKGROUND_DOCK_AUTO_EXPAND_MAX ? 'compact' : 'many';
+}
+
+export function defaultDockExpanded(count: number): boolean {
+  return count > 0 && count <= BACKGROUND_DOCK_AUTO_EXPAND_MAX;
+}
+
+export interface DockExpandState {
+  bucket: BackgroundDockBucket;
+  manualOverride: boolean | null;
+}
+
+export function createDockExpandState(count: number): DockExpandState {
+  return {
+    bucket: backgroundDockBucket(count),
+    manualOverride: null,
+  };
+}
+
+/**
+ * Reconciles manual expand/collapse toggles against item-count bucket changes.
+ * Crossing the `<= 2` / `>= 3` boundary (or emptying out) resets any manual
+ * override so the auto-expand / auto-collapse policy naturally re-engages,
+ * while staying within the same bucket (e.g. 3 -> 4 items while user opened
+ * the drawer to inspect) preserves their choice.
+ */
+export function reconcileDockExpandState(
+  state: DockExpandState,
+  count: number,
+): DockExpandState {
+  const nextBucket = backgroundDockBucket(count);
+  if (nextBucket === state.bucket) return state;
+  return { bucket: nextBucket, manualOverride: null };
+}
+
+export function isDockExpanded(state: DockExpandState, count: number): boolean {
+  if (count <= 0) return false;
+  const reconciled = reconcileDockExpandState(state, count);
+  if (reconciled.manualOverride !== null) return reconciled.manualOverride;
+  return defaultDockExpanded(count);
+}
+
+function delegatedStatus(item: WorkItemView): {
+  status: TaskRowStatus;
+  priority: number;
+} {
+  if (item.status === 'open') {
+    if (
+      item.stage === 'answer' ||
+      item.stage === 'approval' ||
+      item.stage === 'blocked'
+    ) {
+      return { status: 'attention', priority: 0 };
+    }
+    if (item.stage === 'failed') {
+      return { status: 'failed', priority: 1 };
+    }
+    return { status: 'running', priority: 2 };
+  }
+  if (item.outcome === 'failed') return { status: 'failed', priority: 1 };
+  if (item.outcome === 'stopped') return { status: 'stopped', priority: 3 };
+  return { status: 'completed', priority: 3 };
+}
+
+function sdkStatus(task: SessionBackgroundTask): {
+  status: TaskRowStatus;
+  priority: number;
+} {
+  switch (task.status) {
+    case 'running':
+      return { status: 'running', priority: 2 };
+    case 'failed':
+      return { status: 'failed', priority: 1 };
+    case 'stopped':
+      return { status: 'stopped', priority: 3 };
+    case 'completed':
+      return { status: 'completed', priority: 3 };
+  }
+}
+
+export function sdkStatusLabel(
+  status: SessionBackgroundTask['status'],
+): string {
+  switch (status) {
+    case 'running':
+      return '运行中';
+    case 'completed':
+      return '已完成';
+    case 'failed':
+      return '失败';
+    case 'stopped':
+      return '已停止';
+  }
+}
+
+export function sdkKindLabel(taskType: string): string {
+  if (taskType === 'local_bash') return '命令';
+  if (taskType === 'monitor' || taskType.startsWith('monitor_')) {
+    return '监视器';
+  }
+  if (taskType === 'local_workflow') return '工作流';
+  if (
+    taskType === 'local_agent' ||
+    taskType === 'remote_agent' ||
+    taskType === 'in_process_teammate'
+  ) {
+    return '子代理';
+  }
+  return '后台任务';
+}
+
+function parseIsoMs(value: string | null | undefined): number {
+  if (!value) return 0;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function toUnifiedDelegated(item: WorkItemView): UnifiedBackgroundItem {
+  const { status, priority } = delegatedStatus(item);
+  const evidenceStatus = item.evidenceStatus ?? deriveWorkEvidenceStatus(item);
+  const subtitle =
+    (item.attention || item.lastSummary || '').trim() || undefined;
+  return {
+    key: `work:${item.id}`,
+    kind: 'delegated',
+    status,
+    priority,
+    title: workItemTitle(item),
+    subtitle,
+    statusLabel: workStageLabel(item),
+    missingEvidence: evidenceStatus === 'missing',
+    startedAtMs: parseIsoMs(item.createdAt),
+    endedAtMs: item.endedAt ? parseIsoMs(item.endedAt) : undefined,
+    seq: item.seq,
+    workItem: item,
+  };
+}
+
+function toUnifiedSdk(task: SessionBackgroundTask): UnifiedBackgroundItem {
+  const { status, priority } = sdkStatus(task);
+  const subtitle =
+    (task.summary || task.lastToolName || '').trim() || undefined;
+  return {
+    key: `sdk:${task.id}`,
+    kind: 'sdk',
+    status,
+    priority,
+    title: task.title,
+    subtitle,
+    statusLabel: sdkStatusLabel(task.status),
+    startedAtMs: task.startedAt,
+    endedAtMs: task.endedAt,
+    sdkTask: task,
+  };
+}
+
+function compareUnified(
+  a: UnifiedBackgroundItem,
+  b: UnifiedBackgroundItem,
+): number {
+  if (a.priority !== b.priority) return a.priority - b.priority;
+  if (a.kind === 'delegated' && b.kind === 'delegated') {
+    return (a.seq ?? 0) - (b.seq ?? 0);
+  }
+  // Ended items show newest first; active items preserve launch order.
+  if (a.priority === 3) {
+    return (b.endedAtMs ?? b.startedAtMs) - (a.endedAtMs ?? a.startedAtMs);
+  }
+  return a.startedAtMs - b.startedAtMs;
+}
+
+/**
+ * Collects the active background work shown in the composer dock for a session:
+ * - Delegated work items: open ones always, ended ones until `personWroteAt`
+ * - SDK background tasks: running ones always, failed ones until `personWroteAt`
+ *   (completed/stopped SDK tasks stay accessible in the right sidebar panel).
+ */
+export function selectDockBackgroundItems({
+  workItems,
+  sdkTasks,
+  sessionId,
+  personWroteAt,
+  includeDelegated = true,
+}: {
+  workItems: Iterable<WorkItemView>;
+  sdkTasks: readonly SessionBackgroundTask[];
+  sessionId: string;
+  personWroteAt: number;
+  includeDelegated?: boolean;
+}): UnifiedBackgroundItem[] {
+  const unified: UnifiedBackgroundItem[] = [];
+  if (includeDelegated) {
+    const delegated = sessionDelegations(workItems, sessionId, personWroteAt);
+    for (const item of delegated) {
+      unified.push(toUnifiedDelegated(item));
+    }
+  }
+  for (const task of sdkTasks) {
+    if (task.status === 'running') {
+      unified.push(toUnifiedSdk(task));
+    } else if (
+      task.status === 'failed' &&
+      (task.endedAt ?? task.updatedAt) > personWroteAt
+    ) {
+      unified.push(toUnifiedSdk(task));
+    }
+  }
+  return unified.sort(compareUnified);
+}
+
+/**
+ * Collects ALL background work for the right-sidebar panel (delegated workers
+ * belonging to this session — both open and ended — plus all SDK background
+ * tasks for this session), split into fail-visible Attention, Running, and Ended.
+ */
+export function selectPanelBackgroundSections({
+  workItems,
+  sdkTasks,
+  sessionId,
+  includeDelegated = true,
+}: {
+  workItems: Iterable<WorkItemView>;
+  sdkTasks: readonly SessionBackgroundTask[];
+  sessionId: string;
+  includeDelegated?: boolean;
+}): {
+  attention: UnifiedBackgroundItem[];
+  running: UnifiedBackgroundItem[];
+  ended: UnifiedBackgroundItem[];
+  all: UnifiedBackgroundItem[];
+} {
+  const all: UnifiedBackgroundItem[] = [];
+  if (includeDelegated) {
+    for (const item of workItems) {
+      if (item.origin !== 'delegated' || item.originAgentId !== sessionId) {
+        continue;
+      }
+      all.push(toUnifiedDelegated(item));
+    }
+  }
+  for (const task of sdkTasks) {
+    all.push(toUnifiedSdk(task));
+  }
+  all.sort(compareUnified);
+  const attention: UnifiedBackgroundItem[] = [];
+  const running: UnifiedBackgroundItem[] = [];
+  const ended: UnifiedBackgroundItem[] = [];
+  for (const entry of all) {
+    if (
+      entry.status === 'attention' ||
+      (entry.workItem?.status === 'open' && entry.status === 'failed')
+    ) {
+      attention.push(entry);
+    } else if (entry.status === 'running') {
+      running.push(entry);
+    } else {
+      ended.push(entry);
+    }
+  }
+  return { attention, running, ended, all };
+}
+
+export function summarizeBackgroundItems(
+  items: readonly UnifiedBackgroundItem[],
+): UnifiedBackgroundSummary {
+  const summary: UnifiedBackgroundSummary = {
+    total: items.length,
+    attention: 0,
+    running: 0,
+    failed: 0,
+    completed: 0,
+    stopped: 0,
+  };
+  for (const item of items) {
+    if (item.status === 'attention') summary.attention++;
+    else if (item.status === 'running') summary.running++;
+    else if (item.status === 'failed') summary.failed++;
+    else if (item.status === 'completed') summary.completed++;
+    else if (item.status === 'stopped') summary.stopped++;
+  }
+  return summary;
+}

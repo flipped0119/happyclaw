@@ -128,6 +128,14 @@ import {
 } from './group-broadcast-acl.js';
 import { onConversationContextCleared } from './context-usage-events.js';
 import {
+  clearSessionBackgroundTasks,
+  hasSessionBackgroundTask,
+  markSessionBackgroundTasksEndedOnRunnerExit,
+  recordBackgroundTaskEvent,
+  TERMINAL_TASK_STATUSES,
+  type PublicBackgroundTask,
+} from './background-tasks.js';
+import {
   NO_CONTEXT_USAGE,
   readSessionContextUsage,
   type SessionContextUsage,
@@ -3842,6 +3850,27 @@ export function broadcastStreamEvent(
     ? streamRunFence.observeExact(snapshotJid, event.queryRunId, event.turnId)
     : streamRunFence.observe(snapshotJid, event.turnId);
   if (!decision.accepted) {
+    // A detached background command can emit its terminal task_notification
+    // after the turn that launched it has already settled. Allow terminal
+    // notifications for already-tracked tasks to settle the registry even when
+    // the stream fence rejects superseded query frames.
+    const lateTaskId = event.taskId || event.toolUseId;
+    const isLateTerminalTaskEvent =
+      event.eventType === 'task_notification' ||
+      (event.eventType === 'task_updated' &&
+        typeof event.taskPatch?.status === 'string' &&
+        TERMINAL_TASK_STATUSES.has(event.taskPatch.status));
+    if (
+      agentId &&
+      lateTaskId &&
+      isLateTerminalTaskEvent &&
+      hasSessionBackgroundTask(snapshotJid, lateTaskId)
+    ) {
+      const bgUpdate = recordBackgroundTaskEvent(snapshotJid, event);
+      if (bgUpdate.changed) {
+        broadcastBackgroundTasksUpdate(jid, agentId, bgUpdate.tasks);
+      }
+    }
     logger.debug(
       {
         chatJid: snapshotJid,
@@ -3851,6 +3880,18 @@ export function broadcastStreamEvent(
       'Discarding stream event from superseded query attempt',
     );
     return;
+  }
+  if (agentId) {
+    const bgUpdate = recordBackgroundTaskEvent(snapshotJid, event);
+    if (bgUpdate.changed) {
+      broadcastBackgroundTasksUpdate(jid, agentId, bgUpdate.tasks);
+    }
+  }
+  // Keep raw host outputFile paths on the server; clients fetch bounded tails
+  // via the owner-only background-tasks output endpoint by taskId.
+  if (event.outputFile !== undefined) {
+    event = { ...event };
+    delete event.outputFile;
   }
   const msg: WsMessageOut = agentId
     ? {
@@ -4168,9 +4209,48 @@ export async function broadcastContextUsage(
   }
 }
 
+export function broadcastBackgroundTasksUpdate(
+  chatJid: string,
+  agentId: string,
+  tasks: PublicBackgroundTask[],
+): void {
+  const jid = normalizeHomeJid(chatJid);
+  broadcastToGroupAudience(
+    chatJid,
+    {
+      type: 'background_tasks_updated',
+      chatJid: jid,
+      agentId,
+      tasks,
+    },
+    isHostGroupJid(chatJid),
+    null,
+  );
+}
+
+export function finalizeSessionBackgroundTasksOnRunnerExit(
+  runtimeJid: string,
+): void {
+  const baseJid = stripVirtualJidSuffix(runtimeJid);
+  const agentId = agentIdOfJid(runtimeJid);
+  if (!agentId) return;
+  const normalized = `${normalizeHomeJid(baseJid)}#agent:${agentId}`;
+  const res = markSessionBackgroundTasksEndedOnRunnerExit(normalized);
+  if (res.changed) {
+    broadcastBackgroundTasksUpdate(baseJid, agentId, res.tasks);
+  }
+}
+
 // A cleared conversation shows an empty ring until its next turn.
 onConversationContextCleared((groupFolder, agentId) => {
   void broadcastContextUsage(groupFolder, agentId, NO_CONTEXT_USAGE);
+  const jids = getJidsByFolder(groupFolder);
+  for (const jid of jids) {
+    const normalized = `${normalizeHomeJid(jid)}#agent:${agentId}`;
+    if (clearSessionBackgroundTasks(normalized)) {
+      broadcastBackgroundTasksUpdate(jid, agentId, []);
+    }
+  }
 });
 
 export function broadcastRunFinished(

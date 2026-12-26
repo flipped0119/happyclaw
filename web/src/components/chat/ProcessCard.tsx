@@ -7,8 +7,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
   type RefObject,
+  type WheelEvent as ReactWheelEvent,
 } from 'react';
 import { ChevronRight, Layers, Loader2 } from 'lucide-react';
 import { m } from 'motion/react';
@@ -309,18 +311,36 @@ function ProcessWindow({
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const following = useRef(true);
-  // When the reader last did something to the window, as far as it knows.
+  const lastScrollTop = useRef(0);
+  // When the reader last did something that could scroll UP, as far as it knows.
   const userAt = useRef(Number.NEGATIVE_INFINITY);
   const noteUser = useCallback(() => {
     userAt.current = performance.now();
   }, []);
+  const handleWheel = useCallback(
+    (event: ReactWheelEvent<HTMLDivElement>) => {
+      if (event.deltaY < 0) {
+        noteUser();
+      } else if (event.deltaY > 0) {
+        // Scrolling down towards the end must never masquerade as an upward
+        // user scroll when streaming content grows in the same 200ms window.
+        userAt.current = Number.NEGATIVE_INFINITY;
+      }
+    },
+    [noteUser],
+  );
   const [faded, setFaded] = useState(false);
 
   const follow = useCallback(() => {
     const el = scrollRef.current;
     if (!el || !live || !following.current) return;
-    if (el.scrollTop >= el.scrollHeight - el.clientHeight - 0.5) return;
+    if (el.scrollTop >= el.scrollHeight - el.clientHeight - 0.5) {
+      lastScrollTop.current = el.scrollTop;
+      return;
+    }
     el.scrollTop = el.scrollHeight;
+    lastScrollTop.current = el.scrollTop;
+    setFaded(el.scrollTop > 1);
   }, [live]);
 
   // A look at the end, once a frame at most, after that frame's layout. A
@@ -342,6 +362,8 @@ function ProcessWindow({
     if (!el || !live) return;
     setFaded(el.scrollTop > 1);
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const movedUp = el.scrollTop < lastScrollTop.current - 1;
+    lastScrollTop.current = el.scrollTop;
     const now = performance.now();
     const theirs = now - userAt.current < USER_SCROLL_MS;
     // Their scrolling goes on for as long as its events do (a fling), until it
@@ -351,11 +373,11 @@ function ProcessWindow({
     if (theirs) userAt.current = gap < 1 ? Number.NEGATIVE_INFINITY : now;
     if (gap < FOLLOW_THRESHOLD_PX) {
       following.current = true;
-    } else if (theirs) {
+    } else if (theirs && movedUp) {
       following.current = false;
     } else if (following.current) {
-      // Nobody scrolled: the page moved the position (a clamp). The end is
-      // still where it is followed to.
+      // Nobody scrolled up: content grew or the browser clamped the position.
+      // Keep following the end.
       look();
     }
   }, [live, look]);
@@ -392,10 +414,14 @@ function ProcessWindow({
     return () => observer.disconnect();
   }, [live, follow]);
 
-  // Opening a row is reading it: the end is not followed past it. Once the
-  // row has taken its place, a window still at the end follows again.
-  const handleClick = () => {
+  // Opening an earlier row is reading it: let go of the end only when a
+  // collapsed disclosure button is being opened. Collapsing a row or clicking
+  // elsewhere inside the window never freezes auto-scroll.
+  const handleClick = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (!live) return;
+    const target = event.target as HTMLElement | null;
+    const opener = target?.closest('button[aria-expanded="false"]');
+    if (!opener) return;
     noteUser();
     following.current = false;
     requestAnimationFrame(measure);
@@ -406,7 +432,7 @@ function ProcessWindow({
       id={id}
       ref={scrollRef}
       onScroll={measure}
-      onWheel={noteUser}
+      onWheel={handleWheel}
       onTouchStart={noteUser}
       onTouchMove={noteUser}
       onPointerDown={noteUser}

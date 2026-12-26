@@ -949,6 +949,68 @@ pre code.language-diff .hljs-deletion {
   mask-image: none;
 }
 
+/* Beautiful UI (beautifului.dev, MIT) motion primitives mapped strictly onto
+   HappyClaw's semantic tokens so all three themes and dark mode stay aligned. */
+@keyframes bui-pixel-on {
+  0%,
+  100% {
+    opacity: 0.16;
+  }
+  45% {
+    opacity: 1;
+  }
+}
+
+@keyframes bui-pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.75);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes bui-shimmer {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+
+.bui-shimmer-text {
+  background-image: linear-gradient(
+    90deg,
+    color-mix(in srgb, currentColor 55%, transparent) 0%,
+    currentColor 45%,
+    color-mix(in srgb, currentColor 55%, transparent) 90%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  /* Never set `color: transparent` here — that resets `currentColor` to
+     transparent and makes the gradient invisible! */
+  -webkit-text-fill-color: transparent;
+  animation: bui-shimmer 2.1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bui-shimmer-text {
+    background-image: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+    -webkit-text-fill-color: currentColor;
+    animation: none;
+  }
+  .bui-pixel-cell {
+    animation: none !important;
+    opacity: 0.55 !important;
+  }
+}
+
 /* Reduced motion preference */
 @media (prefers-reduced-motion: reduce) {
   *,

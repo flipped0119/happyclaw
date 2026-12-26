@@ -29,6 +29,7 @@ import {
   type StreamingState,
 } from '../../src/stores/chat';
 import { useFileStore } from '../../src/stores/files';
+import { useBackgroundTasksStore } from '../../src/stores/background-tasks';
 import type { StreamingStep } from '../../src/lib/stream-steps';
 import type { StreamEvent } from '../../src/stream-event.types';
 import '@fontsource-variable/inter';
@@ -1446,6 +1447,10 @@ useFileStore.setState({
   error: null,
   loadFiles: async () => undefined,
   navigateTo: () => undefined,
+});
+
+useBackgroundTasksStore.setState({
+  loadTasks: async () => undefined,
 });
 
 // The `live` scenario: a spec drives a run through the real reducer, event by

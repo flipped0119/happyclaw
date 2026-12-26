@@ -25,6 +25,10 @@ import { authMiddleware } from '../middleware/auth.js';
 import { canAccessGroup, canModifyGroup } from '../group-acl.js';
 import { canViewGroup } from '../guest-access.js';
 import {
+  listSessionBackgroundTasks,
+  readBackgroundTaskOutputTail,
+} from '../background-tasks.js';
+import {
   getRegisteredGroup,
   getAllRegisteredGroups,
   listAgentsByJid,
@@ -2048,5 +2052,65 @@ router.delete('/:jid/im-binding/:imJid', authMiddleware, async (c) => {
   );
   return c.json({ success: true, target_main_jid: restored.workspaceJid });
 });
+
+// GET /api/groups/:jid/agents/:agentId/background-tasks — list live & recent SDK background tasks
+router.get(
+  '/:jid/agents/:agentId/background-tasks',
+  authMiddleware,
+  async (c) => {
+    const jid = decodeURIComponent(c.req.param('jid'));
+    const agentId = c.req.param('agentId');
+    const user = c.get('user');
+
+    const group = getRegisteredGroup(jid);
+    if (!group || !canAccessGroup(user, { ...group, jid })) {
+      return c.json({ error: 'Group not found' }, 404);
+    }
+    if (!canModifyGroup(user, { ...group, jid })) {
+      return c.json({ error: 'Forbidden' }, 403);
+    }
+    const agent = getAgent(agentId);
+    if (!agent || agent.chat_jid !== jid) {
+      return c.json({ error: 'Session not found' }, 404);
+    }
+    const runtimeJid = `${agent.chat_jid}#agent:${agentId}`;
+    return c.json({ tasks: listSessionBackgroundTasks(runtimeJid) });
+  },
+);
+
+// GET /api/groups/:jid/agents/:agentId/background-tasks/:taskId/output — bounded tail output
+router.get(
+  '/:jid/agents/:agentId/background-tasks/:taskId/output',
+  authMiddleware,
+  async (c) => {
+    const jid = decodeURIComponent(c.req.param('jid'));
+    const agentId = c.req.param('agentId');
+    const taskId = decodeURIComponent(c.req.param('taskId'));
+    const user = c.get('user');
+
+    const group = getRegisteredGroup(jid);
+    if (!group || !canAccessGroup(user, { ...group, jid })) {
+      return c.json({ error: 'Group not found' }, 404);
+    }
+    if (!canModifyGroup(user, { ...group, jid })) {
+      return c.json({ error: 'Forbidden' }, 403);
+    }
+    const agent = getAgent(agentId);
+    if (!agent || agent.chat_jid !== jid) {
+      return c.json({ error: 'Session not found' }, 404);
+    }
+    // Task output files live on the host temp filesystem for Host-mode admin
+    // workspaces; Container-mode workspaces cannot read host paths.
+    if (group.executionMode !== 'host' || user.role !== 'admin') {
+      return c.json({ error: 'Background task output not available' }, 404);
+    }
+    const runtimeJid = `${agent.chat_jid}#agent:${agentId}`;
+    const tail = readBackgroundTaskOutputTail(runtimeJid, taskId);
+    if (!tail) {
+      return c.json({ error: 'Background task output not available' }, 404);
+    }
+    return c.json(tail);
+  },
+);
 
 export default router;

@@ -27,6 +27,19 @@ header):
   chips, Markdown serialization, palette matching, the send button) and its
   tests.
 
+## Beautiful UI
+
+- Source: https://www.beautifului.dev (`slev12397/beautiful-ui`)
+- License: MIT License
+- Adapted parts (modified to map onto HappyClaw's semantic design tokens and
+  live task state):
+  - `web/src/components/ui/bui/PixelLoader.tsx` (from `loading-state`)
+  - `web/src/components/ui/bui/ShimmerText.tsx` (from `shimmer`)
+  - `web/src/components/ui/bui/TaskRows.tsx` (from `task-rows`)
+  - `web/src/components/chat/TodoProgressPanel.tsx` (folding & status mark
+    patterns from `task-rows-plan`)
+  - `web/src/styles/globals.css` (`bui-*` keyframes)
+
 ## Vendor marks
 
 `web/src/components/brand/vendorMarks.ts` holds the vendor marks shown next to
