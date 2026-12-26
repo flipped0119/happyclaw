@@ -45,6 +45,7 @@ import { guestGuardMiddleware } from './middleware/guest-guard.js';
 import {
   GUEST_READ_ONLY_ERROR,
   canViewGroup,
+  canViewHostGroup,
   redactAutomationRunForGuest,
   withoutUsageForGuest,
 } from './guest-access.js';
@@ -178,7 +179,13 @@ import {
   createWebSocketHeartbeat,
   startWebSocketHeartbeat,
 } from './ws-heartbeat.js';
-import { WsResumeBuffer, type WsResumeRequest } from './ws-resume-buffer.js';
+import {
+  WsResumeBuffer,
+  matchesActiveChatSnapshot,
+  normalizeWsChatJidParam,
+  parseWsConnectOptions,
+  shouldPushConnectStreamSnapshots,
+} from './ws-resume-buffer.js';
 import { recordRunContextSnapshot } from './run-context-snapshot.js';
 import {
   appendTraceEvent,
@@ -1602,10 +1609,17 @@ function setupWebSocket(server: any): WebSocketServer {
     const connSession = sessionId
       ? getCachedSessionWithUser(sessionId)
       : undefined;
+    const connectOptions = parseWsConnectOptions(request);
+    const normalizedActiveChatJid = connectOptions.activeChatJid
+      ? normalizeRuntimeJid(connectOptions.activeChatJid)
+      : null;
     wsClients.set(ws, {
       sessionId: sessionId || '',
       userId: connSession?.user_id || '',
       role: (connSession?.role || 'member') as UserRole,
+      ...(normalizedActiveChatJid
+        ? { activeChatJid: normalizedActiveChatJid }
+        : {}),
     });
 
     // Push an authoritative logical-run snapshot on every connection. A warm
@@ -1696,10 +1710,15 @@ function setupWebSocket(server: any): WebSocketServer {
     // new" from "the server lost its buffer": `/ws?afterSeq=N&streamId=S`
     // replays this user's frames after N when S is still the current stream;
     // a different stream or a cursor ahead of it is reported as a gap.
+    let pushConnectSnapshots = true;
     if (connSession) {
       const resume = wsResumeBuffer.resume(
         connSession.user_id,
-        parseWsResumeRequest(request),
+        connectOptions.resume,
+      );
+      pushConnectSnapshots = shouldPushConnectStreamSnapshots(
+        connectOptions.resume,
+        resume.ack,
       );
       for (const frame of resume.frames) {
         try {
@@ -1716,37 +1735,24 @@ function setupWebSocket(server: any): WebSocketServer {
     }
 
     // Push streaming snapshots for active groups this user can access.
-    if (connSession && streamingSnapshots.size > 0) {
-      const userId = connSession.user_id;
-      for (const [jid, snap] of streamingSnapshots) {
-        // Skip stale snapshots (> 30 min)
-        // Extended from 5 min to 30 min to support long-running sub-agents.
-        // See GitHub issue #241.
-        if (Date.now() - snap.updatedAt > 30 * 60 * 1000) {
-          streamingSnapshots.delete(jid);
-          if (!activeLogicalRuns.has(jid)) streamingFullTexts.delete(jid);
+    // Skipped on lossless resume (`afterSeq !== null && !gap`) because every
+    // missed stream_event / new_message / run_finished frame was already
+    // replayed in order. When `?activeChatJid=...` is supplied, scope the
+    // connect push to that session/workspace; clients fetch other background
+    // runs on demand via `request_stream_snapshot`.
+    if (connSession && pushConnectSnapshots && streamingSnapshots.size > 0) {
+      const connUser = {
+        id: connSession.user_id,
+        role: connSession.role,
+      };
+      for (const [jid] of streamingSnapshots) {
+        if (!matchesActiveChatSnapshot(jid, normalizedActiveChatJid)) {
           continue;
         }
-        // Skip empty or unowned snapshots. Every live query projection must
-        // have a terminal-capable run identity before it can restore waiting.
-        const restorable = buildStreamSnapshot(jid);
+        if (!canUserViewStreamSnapshot(connUser, jid)) continue;
+        const restorable = getFreshStreamSnapshot(jid);
         if (!restorable) continue;
-        // Strip #agent: suffix for ACL lookup (virtual JIDs not in registered_groups)
-        const baseJid = stripVirtualJidSuffix(jid);
-        const allowed = getGroupAllowedUserIds(baseJid);
-        if (allowed === null || !allowed.has(userId)) continue;
-        try {
-          ws.send(
-            JSON.stringify({
-              type: 'stream_snapshot',
-              chatJid: jid,
-              runId: restorable.runId,
-              snapshot: restorable.snapshot,
-            } satisfies WsMessageOut),
-          );
-        } catch {
-          /* client not ready */
-        }
+        sendStreamSnapshotToSocket(ws, jid, restorable);
       }
     }
 
@@ -1758,8 +1764,6 @@ function setupWebSocket(server: any): WebSocketServer {
     };
 
     ws.on('message', async (data) => {
-      if (!deps) return;
-
       try {
         if (!sessionId) {
           ws.close(1008, 'Unauthorized');
@@ -1839,6 +1843,37 @@ function setupWebSocket(server: any): WebSocketServer {
           return;
         }
 
+        // Update which chat/session this socket is currently viewing.
+        if (msg.type === 'set_active_chat') {
+          const client = wsClients.get(ws);
+          if (client) {
+            const rawJid = normalizeWsChatJidParam(msg.chatJid);
+            client.activeChatJid = rawJid ? normalizeRuntimeJid(rawJid) : null;
+          }
+          return;
+        }
+
+        // On-demand read-only stream snapshot lookup for one session/chat.
+        // Allowed for guests as well (strictly gated by the same group/host
+        // visibility ACL used on connect).
+        if (msg.type === 'request_stream_snapshot') {
+          const rawJid = normalizeWsChatJidParam(msg.chatJid);
+          if (!rawJid) return;
+          const targetJid = normalizeRuntimeJid(rawJid);
+          if (
+            !canUserViewStreamSnapshot(
+              { id: session.user_id, role: session.role },
+              targetJid,
+            )
+          ) {
+            return;
+          }
+          const restorable = getFreshStreamSnapshot(targetJid);
+          if (!restorable) return;
+          sendStreamSnapshotToSocket(ws, targetJid, restorable);
+          return;
+        }
+
         // Guest sockets are receive-only. Every other client message type
         // (send, terminal, and anything added later) is refused before
         // dispatch.
@@ -1851,6 +1886,8 @@ function setupWebSocket(server: any): WebSocketServer {
           );
           return;
         }
+
+        if (!deps) return;
 
         if (msg.type === 'send_message') {
           const wsValidation = MessageCreateSchema.safeParse({
@@ -2394,31 +2431,6 @@ const wsBackpressure = createBackpressureTracker();
 
 /** Per-user resumable frame buffer behind `?afterSeq=N&streamId=S`. */
 const wsResumeBuffer = new WsResumeBuffer();
-
-/** Read the resume cursor (`afterSeq`) and stream identity (`streamId`) from `/ws?...`. */
-function parseWsResumeRequest(request: {
-  url?: string;
-  headers?: { host?: string };
-}): WsResumeRequest {
-  let params: URLSearchParams;
-  try {
-    params = new URL(
-      request.url || '/ws',
-      `http://${request.headers?.host || 'localhost'}`,
-    ).searchParams;
-  } catch {
-    return { afterSeq: null, streamId: null };
-  }
-  let afterSeq: number | null = null;
-  const rawSeq = params.get('afterSeq');
-  if (rawSeq && /^\d+$/.test(rawSeq)) {
-    const parsed = Number(rawSeq);
-    if (Number.isSafeInteger(parsed)) afterSeq = parsed;
-  }
-  // Only compared for equality, never stored: any unknown value reads as a
-  // different stream.
-  return { afterSeq, streamId: params.get('streamId') || null };
-}
 
 /**
  * Broadcast to all connected WebSocket clients.
@@ -3475,6 +3487,71 @@ export function buildStreamSnapshot(
       ...(snap.progress?.length ? { progress: snap.progress } : {}),
     },
   };
+}
+
+const STREAM_SNAPSHOT_STALE_MS = 30 * 60 * 1000;
+
+/**
+ * ACL check shared by connect-time and on-demand `stream_snapshot` delivery:
+ * the user must be in `getGroupAllowedUserIds(baseJid)` (owner or active
+ * granted guest), and host-mode workspaces additionally enforce
+ * `canViewHostGroup` so a demoted non-admin owner cannot read host snapshots.
+ */
+function canUserViewStreamSnapshot(
+  user: { id: string; role: UserRole },
+  chatJid: string,
+): boolean {
+  // Strip #agent: suffix for ACL lookup (virtual JIDs not in registered_groups)
+  const baseJid = stripVirtualJidSuffix(chatJid);
+  const allowed = getGroupAllowedUserIds(baseJid);
+  if (allowed === null || !allowed.has(user.id)) return false;
+  const group = getRegisteredGroup(baseJid);
+  if (group && isHostExecutionGroup(group)) {
+    return canViewHostGroup(user, { ...group, jid: baseJid });
+  }
+  return true;
+}
+
+/**
+ * Return the restorable snapshot for `jid` if present, non-empty, and not
+ * stale (> 30 min). Stale entries are evicted on read.
+ */
+function getFreshStreamSnapshot(
+  jid: string,
+  nowMs = Date.now(),
+): { runId: string; snapshot: StreamSnapshotMessage['snapshot'] } | null {
+  const snap = streamingSnapshots.get(jid);
+  if (!snap) return null;
+  // Skip stale snapshots (> 30 min)
+  // Extended from 5 min to 30 min to support long-running sub-agents.
+  // See GitHub issue #241.
+  if (nowMs - snap.updatedAt > STREAM_SNAPSHOT_STALE_MS) {
+    streamingSnapshots.delete(jid);
+    if (!activeLogicalRuns.has(jid)) streamingFullTexts.delete(jid);
+    return null;
+  }
+  // Skip empty or unowned snapshots. Every live query projection must
+  // have a terminal-capable run identity before it can restore waiting.
+  return buildStreamSnapshot(jid);
+}
+
+function sendStreamSnapshotToSocket(
+  ws: WebSocket,
+  jid: string,
+  restorable: { runId: string; snapshot: StreamSnapshotMessage['snapshot'] },
+): void {
+  try {
+    ws.send(
+      JSON.stringify({
+        type: 'stream_snapshot',
+        chatJid: jid,
+        runId: restorable.runId,
+        snapshot: restorable.snapshot,
+      } satisfies WsMessageOut),
+    );
+  } catch {
+    /* client not ready */
+  }
 }
 
 /**

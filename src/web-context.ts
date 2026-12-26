@@ -40,6 +40,8 @@ export interface WsClientInfo {
   userId: string;
   role: UserRole;
   presence?: WsClientPresence;
+  /** Optional active chat/session JID from `?activeChatJid=...` or `set_active_chat`. */
+  activeChatJid?: string | null;
 }
 
 export interface WebDeps {
