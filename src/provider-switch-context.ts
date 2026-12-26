@@ -44,7 +44,6 @@ function seedPromptWithPersistedHistory<T extends ProviderSwitchInput>(
     pendingMessageIds,
     {
       limit: 30,
-      maxMessageLength: 700,
       intro: PROVIDER_SWITCH_HISTORY_INTRO,
     },
   );

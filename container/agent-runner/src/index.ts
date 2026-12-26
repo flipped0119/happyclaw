@@ -101,6 +101,7 @@ import {
   type TurnNoteSources,
   type TurnNotes,
 } from './turn-notes.js';
+import { createFileTurnNoteLedgerStore } from './turn-notes-store.js';
 import {
   createWorkspaceMemoryWriteGuard,
   WORKSPACE_MEMORY_WRITE_GUARD_MATCHER,
@@ -283,8 +284,14 @@ let compactionAwaitingCompletion = false;
 // Updated in main() whenever a query returns a new session.
 let latestSessionId: string | undefined;
 // Per-turn notes (memory, Owner Profile, channel, Agent anchor) already in
-// the current Claude session.
-const turnNotes = new TurnNoteLedger();
+// the current Claude session, persisted across cold starts and restarts.
+const TURN_NOTES_LEDGER_PATH = path.join(
+  WORKSPACE_IPC,
+  'turn-notes-ledger.json',
+);
+const turnNotes = new TurnNoteLedger(
+  createFileTurnNoteLedgerStore(TURN_NOTES_LEDGER_PATH, (msg) => logWarn(msg)),
+);
 // Durable identity of the SDK input turn that currently owns runner output.
 // writeOutput snapshots it into every frame so direct status/error/session
 // frames cannot silently lose correlation just because they bypass emit().
@@ -3375,17 +3382,20 @@ async function runQueryAttempt(
         ({ live: contextUsage, cached } = await loadStartupAudit(
           resolveTranscriptDir(),
           fingerprint,
-          () => runSdkControlWithTimeout(
-            'getContextUsage',
-            () => q.getContextUsage(),
-            SDK_CONTEXT_USAGE_TIMEOUT_MS,
-          ),
+          () =>
+            runSdkControlWithTimeout(
+              'getContextUsage',
+              () => q.getContextUsage(),
+              SDK_CONTEXT_USAGE_TIMEOUT_MS,
+            ),
           process.env.HAPPYCLAW_CONTEXT_AUDIT_FORCE === '1',
           !sessionId,
         ));
         if (cached) log('[context-audit] reused static startup budget');
       } catch (ctxErr) {
-        log(`[debug] getContextUsage failed: ${ctxErr instanceof Error ? ctxErr.message : String(ctxErr)}`);
+        log(
+          `[debug] getContextUsage failed: ${ctxErr instanceof Error ? ctxErr.message : String(ctxErr)}`,
+        );
       }
       // The query may have ended while the control request was in flight;
       // its frames would then be correlated with a later query.
@@ -3421,9 +3431,7 @@ async function runQueryAttempt(
         contextAudit.warnings.push(
           `上下文窗口仅 ${Math.round(maxTokens / 1000)}K tokens（预期约 1M），1M 上下文可能未生效`,
         );
-        log(
-          `[WARN] 1M context not active: maxTokens=${maxTokens}`,
-        );
+        log(`[WARN] 1M context not active: maxTokens=${maxTokens}`);
       }
       emit({
         status: 'stream',
@@ -4948,6 +4956,9 @@ async function main(): Promise<void> {
   let mcpServerConfig = buildMcpServerConfig();
   const workspaceMemoryInstructions = MEMORY_SYSTEM_WORKSPACE;
   fs.mkdirSync(IPC_INPUT_DIR, { recursive: true });
+  if (turnNotes.loadFromStore()) {
+    log('Hydrated persisted turn-notes ledger for session resume');
+  }
 
   // Clean up stale sentinels from previous container runs.
   // Note: _drain is NOT cleaned here — the host's cleanupIpcSentinels() in

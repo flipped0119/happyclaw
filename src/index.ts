@@ -11805,7 +11805,6 @@ async function processAgentConversation(
       new Set(missedMessages.map((m) => m.id)),
       {
         limit: 30,
-        maxMessageLength: 700,
         intro: resetForAgentProfile
           ? '检测到当前 workspace 切换或更新了顶层 AgentProfile 身份提示词，当前 agent 的底层模型 session 已重置。以下是 HappyClaw 保存的最近对话记录，供你在新身份下延续上下文。'
           : capabilityReset

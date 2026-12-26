@@ -306,13 +306,40 @@ function parseSingleRange(
   return { start, end: Math.min(parsedEnd, fileSize - 1) };
 }
 
+/** Weak ETag derived from inode, byte size, and mtime (ms). */
+function buildFileStatsEtag(stats: fs.Stats): string {
+  return `W/"${Math.trunc(stats.ino).toString(16)}-${stats.size.toString(16)}-${Math.trunc(stats.mtimeMs).toString(16)}"`;
+}
+
 /** Whether If-None-Match names `etag` (weak comparison, per RFC 9110). */
 function matchesIfNoneMatch(header: string | undefined, etag: string): boolean {
   if (!header) return false;
   const opaque = (tag: string) => tag.trim().replace(/^W\//, '');
-  return header
-    .split(',')
-    .some((tag) => tag.trim() === '*' || opaque(tag) === opaque(etag));
+  return header.split(',').some((tag) => {
+    const trimmed = tag.trim();
+    return (
+      trimmed === '*' ||
+      (trimmed.length > 0 && opaque(trimmed) === opaque(etag))
+    );
+  });
+}
+
+/**
+ * Whether an If-Range precondition allows serving a 206 Partial Content.
+ * Absent If-Range always permits Range; a mismatch falls back to a full 200.
+ */
+function matchesIfRange(
+  header: string | undefined,
+  etag: string,
+  lastModified: string,
+): boolean {
+  if (!header) return true;
+  const trimmed = header.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith('"') || trimmed.startsWith('W/')) {
+    return trimmed.replace(/^W\//, '') === etag.replace(/^W\//, '');
+  }
+  return trimmed === lastModified;
 }
 
 async function openDirectoryInFileManager(targetDir: string): Promise<void> {
@@ -840,16 +867,31 @@ fileRoutes.get('/:jid/files/download/:path', authMiddleware, (c) => {
 
     const fileName = path.basename(absolutePath);
     const fileSize = stats.size;
+    const etag = buildFileStatsEtag(stats);
+    const lastModified = stats.mtime.toUTCString();
     const commonHeaders = {
       'Content-Disposition': buildAttachmentContentDisposition(fileName),
       'Content-Type': 'application/octet-stream',
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'; sandbox",
       'Accept-Ranges': 'bytes',
+      'Cache-Control': 'private, no-cache',
+      ETag: etag,
+      'Last-Modified': lastModified,
     };
 
     const rangeHeader = c.req.header('range');
-    if (rangeHeader) {
+    if (
+      !rangeHeader &&
+      matchesIfNoneMatch(c.req.header('if-none-match'), etag)
+    ) {
+      return new Response(null, { status: 304, headers: commonHeaders });
+    }
+
+    if (
+      rangeHeader &&
+      matchesIfRange(c.req.header('if-range'), etag, lastModified)
+    ) {
       const normalizedRange = rangeHeader.trim();
       const isBytesRange = normalizedRange.toLowerCase().startsWith('bytes=');
       const isMultiRange = isBytesRange && normalizedRange.includes(',');
@@ -939,25 +981,32 @@ fileRoutes.get('/:jid/files/preview/:path', authMiddleware, (c) => {
       disposition = buildAttachmentContentDisposition(fileName);
     }
 
-    // 预览经公网链路往返很慢：用大小+修改时间做 ETag，没变就回 304、不再传整个文件。
+    // 预览经公网链路往返很慢：用 inode+大小+修改时间做 ETag，没变就回 304、不再传整个文件。
     // no-cache 让浏览器每次打开都先验证：Agent 刚覆盖的图片/PDF 要立即可见。
-    const etag = `W/"${fileSize.toString(16)}-${Math.floor(stats.mtimeMs).toString(16)}"`;
+    const etag = buildFileStatsEtag(stats);
+    const lastModified = stats.mtime.toUTCString();
     const commonHeaders = {
       ...securityHeaders,
       'Content-Type': contentType,
       'Content-Disposition': disposition,
       'Cache-Control': 'private, no-cache',
       ETag: etag,
-      'Last-Modified': stats.mtime.toUTCString(),
+      'Last-Modified': lastModified,
     };
-    if (matchesIfNoneMatch(c.req.header('if-none-match'), etag)) {
+    const rangeHeader = isStreamable ? c.req.header('range') : undefined;
+    if (
+      !rangeHeader &&
+      matchesIfNoneMatch(c.req.header('if-none-match'), etag)
+    ) {
       return new Response(null, { status: 304, headers: commonHeaders });
     }
 
     // 流媒体类型：支持 Range 请求（浏览器 <video>/<audio> seek 依赖此机制）
     if (isStreamable) {
-      const rangeHeader = c.req.header('range');
-      if (rangeHeader) {
+      if (
+        rangeHeader &&
+        matchesIfRange(c.req.header('if-range'), etag, lastModified)
+      ) {
         const normalizedRange = rangeHeader.trim();
         const isBytesRange = normalizedRange.toLowerCase().startsWith('bytes=');
         const isMultiRange = isBytesRange && normalizedRange.includes(',');
