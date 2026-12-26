@@ -1215,6 +1215,29 @@ export type WsMessageOut =
         activeHook?: { hookName: string; hookEvent: string } | null;
         turnId?: string;
       };
+    }
+  | {
+      type: 'background_tasks_updated';
+      chatJid: string;
+      agentId: string;
+      tasks: Array<{
+        id: string;
+        taskType: string;
+        title: string;
+        command?: string;
+        status: 'running' | 'completed' | 'failed' | 'stopped';
+        startedAt: number;
+        updatedAt: number;
+        endedAt?: number;
+        summary?: string;
+        hasOutputFile: boolean;
+        lastToolName?: string;
+        usage?: {
+          totalTokens: number;
+          toolUses: number;
+          durationMs: number;
+        };
+      }>;
     };
 
 export type WsMessageIn =

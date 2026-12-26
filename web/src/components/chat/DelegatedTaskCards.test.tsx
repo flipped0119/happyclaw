@@ -11,7 +11,10 @@ vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 const { DelegatedTaskCards } = await import('./DelegatedTaskCards');
 const { useWorkItemsStore } = await import('../../stores/work-items');
+const { useBackgroundTasksStore } =
+  await import('../../stores/background-tasks');
 const { useConfirmStore } = await import('../../stores/confirm');
+const { useAuthStore } = await import('../../stores/auth');
 import type { WorkItemView } from '../../work-items';
 
 (
@@ -72,7 +75,6 @@ let root: Root | null = null;
 async function render(items: WorkItemView[], personWroteAt = 0) {
   useWorkItemsStore.setState({
     items: Object.fromEntries(items.map((entry) => [entry.id, entry])),
-    // Fetched already: the cards read what the store holds.
     requested: { [WS]: 'recent' },
     busy: {},
   });
@@ -91,7 +93,12 @@ async function render(items: WorkItemView[], personWroteAt = 0) {
   });
 }
 
-const section = () => document.querySelector('[data-testid="delegated-tasks"]');
+const dock = () =>
+  document.querySelector('[data-testid="background-work-dock"]');
+const toggleBtn = () =>
+  document.querySelector(
+    '[data-testid="background-work-dock-toggle"]',
+  ) as HTMLButtonElement | null;
 const rows = () => [...document.querySelectorAll('[role="listitem"]')];
 const button = (text: string, scope: ParentNode = document) =>
   [...scope.querySelectorAll('button')].find(
@@ -103,10 +110,28 @@ afterEach(async () => {
   root = null;
   document.body.innerHTML = '';
   vi.clearAllMocks();
+  useBackgroundTasksStore.setState({ tasksBySession: {} });
+  useAuthStore.setState({ user: null });
 });
 
-describe('delegated task cards', () => {
-  test('each task shows its number, title, status and latest summary', async () => {
+describe('delegated task dock (Beautiful UI TaskRows + <=2 expanded / >=3 collapsed)', () => {
+  test('1-2 items expand by default and show fail-visible status order', async () => {
+    await render([
+      item(1, { lastSummary: '已读完接口定义，正在补示例。' }),
+      item(2, { stage: 'answer', attention: '要不要覆盖旧文档？' }),
+    ]);
+    expect(dock()?.getAttribute('aria-label')).toBe('后台任务');
+    expect(dock()?.getAttribute('data-expanded')).toBe('true');
+    expect(dock()?.textContent).toContain('1 个等你处理');
+    expect(dock()?.textContent).toContain('1 个进行中');
+    // Attention item sorts before ordinary running item.
+    expect(rows().map((row) => row.textContent)).toEqual([
+      expect.stringContaining('#2 任务 2等你回答要不要覆盖旧文档？'),
+      expect.stringContaining('#1 任务 1已读完接口定义，正在补示例。'),
+    ]);
+  });
+
+  test('3+ items collapse by default into a single summary bar and expand on click', async () => {
     await render([
       item(1, { lastSummary: '已读完接口定义，正在补示例。' }),
       item(2, { stage: 'answer', attention: '要不要覆盖旧文档？' }),
@@ -116,15 +141,20 @@ describe('delegated task cards', () => {
       item(6, { origin: 'team', originAgentId: null }),
       item(7, { originAgentId: 'other' }),
     ]);
-    expect(section()?.getAttribute('aria-label')).toBe('后台任务');
-    expect(section()?.textContent).toContain('2 个进行中');
-    expect(rows().map((row) => row.textContent)).toEqual([
-      expect.stringMatching(/^#1 任务 1进行中已读完接口定义/),
-      expect.stringMatching(/^#2 任务 2等你回答要不要覆盖旧文档？/),
-      expect.stringMatching(/^#3 任务 3已完成/),
-      expect.stringMatching(/^#4 任务 4失败/),
-      expect.stringMatching(/^#5 任务 5已停止/),
-    ]);
+    expect(dock()?.getAttribute('data-expanded')).toBe('false');
+    expect(dock()?.getAttribute('data-item-count')).toBe('5');
+    expect(rows()).toHaveLength(0);
+    expect(dock()?.textContent).toContain('1 个等你处理');
+    expect(dock()?.textContent).toContain('1 个失败');
+    expect(dock()?.textContent).toContain('1 个进行中');
+
+    await act(async () => toggleBtn()!.click());
+    expect(dock()?.getAttribute('data-expanded')).toBe('true');
+    expect(rows()).toHaveLength(5);
+    // Priority order: attention (#2) -> failed (#4) -> running (#1) -> ended (#3, #5)
+    expect(rows()[0].textContent).toContain('#2 任务 2');
+    expect(rows()[1].textContent).toContain('#4 任务 4');
+    expect(rows()[2].textContent).toContain('#1 任务 1');
   });
 
   test('ended tasks go once the person writes again; open ones stay', async () => {
@@ -132,21 +162,21 @@ describe('delegated task cards', () => {
       [item(1), ended(2, 'completed', '2026-11-01T05:00:00.000Z')],
       Date.parse('2026-11-01T06:00:00.000Z'),
     );
-    expect(rows().map((row) => row.textContent)).toEqual([
-      expect.stringMatching(/^#1 任务 1进行中/),
-    ]);
+    expect(dock()?.getAttribute('data-expanded')).toBe('true');
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain('#1 任务 1');
   });
 
   test('nothing renders when the session delegated nothing', async () => {
     await render([item(6, { origin: 'team', originAgentId: null })]);
-    expect(section()).toBeNull();
+    expect(dock()).toBeNull();
   });
 
   test('stopping asks first and posts only once confirmed', async () => {
     api.post.mockResolvedValue({ item: ended(1, 'stopped') });
     api.get.mockResolvedValue({ item: ended(1, 'stopped'), events: [] });
     await render([item(1), ended(2, 'completed')]);
-    // An ended task has nothing to stop.
+    // Running #1 comes before ended #2.
     expect(button('停止', rows()[1])).toBeUndefined();
 
     await act(async () => button('停止', rows()[0])!.click());
@@ -160,6 +190,6 @@ describe('delegated task cards', () => {
     await act(async () => button('停止', rows()[0])!.click());
     await act(async () => useConfirmStore.getState().settle(true));
     expect(api.post).toHaveBeenCalledWith('/api/work-items/wi-1/stop');
-    expect(rows()[0].textContent).toContain('已停止');
+    expect(dock()?.textContent).toContain('已停止');
   });
 });

@@ -131,6 +131,12 @@ interface MessageInputProps {
    */
   contextUsage?: ReactNode;
   /**
+   * Collapsible background work shelf (delegated Workers + SDK background
+   * tasks), docked directly above the status bar and composer so it never
+   * crowds the transcript or pushes StreamingDisplay off-screen.
+   */
+  backgroundDock?: ReactNode;
+  /**
    * The run's status (phase, elapsed time), directly above the card while
    * docked. Its row is always reserved there, idle included (the bar then
    * renders nothing), so a run starting or ending never moves the card or
@@ -202,6 +208,7 @@ export const MessageInput = memo(function MessageInput({
   onToggleTerminal,
   modelSelector,
   contextUsage,
+  backgroundDock,
   statusBar,
   onStop,
   isRunning = false,
@@ -1040,6 +1047,10 @@ export const MessageInput = memo(function MessageInput({
         }
       >
         <UploadProgress />
+
+        {backgroundDock && !centered && (
+          <div data-composer-background-dock>{backgroundDock}</div>
+        )}
 
         {/* Reserved whenever docked, run or not (cindy's activity frame):
             starting, switching or ending a status never moves the card or

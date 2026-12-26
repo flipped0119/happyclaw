@@ -94,8 +94,13 @@ export function AppLayout() {
   // are the authoritative signals for immediate and reconnect restoration.
   useEffect(() => {
     const unsubRunner = wsManager.on('runner_state', (data: any) => {
-      if (data.chatJid && data.state) {
-        useGroupsStore.getState().setRunnerState(data.chatJid, data.state);
+      if (!data.chatJid || !data.state) return;
+      if (data.state === 'idle') {
+        useGroupsStore.getState().setRunnerState(data.chatJid, 'idle');
+      } else if (useChatStore.getState().activeRuns[data.chatJid]) {
+        // Warm runners stay alive for IDLE_TIMEOUT between turns; only mark
+        // running when a logical query is actually in flight.
+        useGroupsStore.getState().setRunnerState(data.chatJid, 'running');
       }
     });
     const unsubStarted = wsManager.on('run_started', (data: any) => {
@@ -106,6 +111,9 @@ export function AppLayout() {
     const unsubFinished = wsManager.on('run_finished', (data: any) => {
       if (!data.chatJid || !data.runId) return;
       useChatStore.getState().handleRunFinished(data.chatJid, data.runId);
+      if (!useChatStore.getState().activeRuns[data.chatJid]) {
+        useGroupsStore.getState().setRunnerState(data.chatJid, 'idle');
+      }
     });
     const unsubSnapshot = wsManager.on('active_run_snapshot', (data: any) => {
       const runs = Array.isArray(data.runs) ? data.runs : [];
@@ -113,11 +121,13 @@ export function AppLayout() {
         ? data.queuedChatJids
         : [];
       useChatStore.getState().handleActiveRunSnapshot(runs, queuedChatJids);
+      // Authoritatively replace sidebar runner states on connect/reconnect/handover
+      // so stale spinners from finished runs never linger.
+      const runningJids: string[] = [];
       for (const run of runs) {
-        if (run?.chatJid) {
-          useGroupsStore.getState().setRunnerState(run.chatJid, 'running');
-        }
+        if (run?.chatJid) runningJids.push(run.chatJid);
       }
+      useGroupsStore.getState().replaceRunnerStates(runningJids);
     });
     return () => {
       unsubRunner();

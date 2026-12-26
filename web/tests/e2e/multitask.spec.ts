@@ -105,7 +105,13 @@ interface Calls {
   workItemReads: string[];
 }
 
-async function open(page: Page, route: string, query = ''): Promise<Calls> {
+async function open(
+  page: Page,
+  route: string,
+  query = '',
+  servedItems = items,
+  bgTasks: Record<string, unknown>[] = [],
+): Promise<Calls> {
   const calls: Calls = {
     posts: [],
     patches: [],
@@ -113,13 +119,16 @@ async function open(page: Page, route: string, query = ''): Promise<Calls> {
     workItemReads: [],
   };
   // The server's items for this page; a stop ends one for later reads.
-  const served = items.map((entry) => ({ ...entry }));
+  const served = servedItems.map((entry) => ({ ...entry }));
   await page.route(
     (url) => url.pathname.startsWith('/api/'),
     (route) => {
       const request = route.request();
       const url = new URL(request.url());
       const path = decodeURIComponent(url.pathname);
+      if (path.endsWith('/background-tasks')) {
+        return route.fulfill({ json: { tasks: bgTasks } });
+      }
       const workspaceItems = path.match(
         /^\/api\/workspaces\/([^/]+)\/work-items$/,
       );
@@ -202,7 +211,16 @@ async function open(page: Page, route: string, query = ''): Promise<Calls> {
   return calls;
 }
 
-const tasks = (page: Page) => page.getByRole('region', { name: '后台任务' });
+const tasks = (page: Page) => page.getByTestId('background-work-dock');
+
+async function ensureDockExpanded(page: Page) {
+  const dock = tasks(page);
+  await expect(dock).toBeVisible();
+  if ((await dock.getAttribute('data-expanded')) !== 'true') {
+    await page.getByTestId('background-work-dock-toggle').click();
+    await expect(dock).toHaveAttribute('data-expanded', 'true');
+  }
+}
 
 async function expectNoSidewaysOverflow(page: Page) {
   const { scrollWidth, innerWidth } = await page.evaluate(() => ({
@@ -260,28 +278,31 @@ async function openRowAction(
   }
 }
 
-test('a multi-task session lists its delegated tasks after the transcript', async ({
+test('a multi-task session docks >=3 tasks collapsed by default above the composer and expands on click', async ({
   page,
 }) => {
   await open(page, '/chat/alpha?agent=main');
   await expect(tasks(page)).toBeVisible();
-  await expect(tasks(page)).toContainText('后台任务· 2 个进行中');
+  // 3 visible items (#2 ended, #3 working, #4 answer) -> collapsed by default (>=3 rule).
+  await expect(tasks(page)).toHaveAttribute('data-expanded', 'false');
+  await expect(tasks(page)).toHaveAttribute('data-item-count', '3');
+  await expect(tasks(page)).toContainText('后台任务');
+  await expect(tasks(page)).toContainText('1 个等你处理');
+  await expect(tasks(page)).toContainText('1 个进行中');
+  const collapsedBox = (await tasks(page).boundingBox())!;
+  expect(collapsedBox.height).toBeLessThanOrEqual(52);
+
+  await ensureDockExpanded(page);
+  // Fail-visible priority order: attention (#4) -> running (#3) -> completed (#2).
   await expect(tasks(page).getByRole('listitem')).toHaveText([
-    /#2 升级依赖已完成依赖已升级/,
-    /#3 整理接口文档进行中已读完 12 个接口定义/,
     /#4 对比两套方案等你回答要不要把 Redis 集群方案也算进来？/,
+    /#3 整理接口文档.*已读完 12 个接口定义/,
+    /#2 升级依赖已完成依赖已升级/,
   ]);
-  // The latest summary is cut to two lines; hovering shows all of it.
+  // Hovering the truncated summary exposes the full summary text via title.
   const summary = tasks(page).getByTitle(LONG_SUMMARY);
-  const lines = await summary.evaluate((node) => {
-    const clamp = node.parentElement!;
-    return (
-      clamp.getBoundingClientRect().height /
-      parseFloat(getComputedStyle(clamp).lineHeight)
-    );
-  });
-  expect(lines).toBeLessThanOrEqual(2.05);
-  // Below the last reply, above the composer.
+  await expect(summary).toBeVisible();
+  // Dock sits below the last reply, above the composer, without clipping.
   const reply = page.getByText('已派出 #3 整理接口文档');
   expect((await tasks(page).boundingBox())!.y).toBeGreaterThan(
     (await reply.boundingBox())!.y,
@@ -292,11 +313,75 @@ test('a multi-task session lists its delegated tasks after the transcript', asyn
   });
 });
 
+test('<=2 items expand by default; 7 parallel tasks stay collapsed and scroll inside a bounded drawer', async ({
+  page,
+}) => {
+  // 2 items -> auto-expanded
+  await open(page, '/chat/alpha?agent=main', '', [
+    item(3, '整理接口文档', 'working', { lastSummary: LONG_SUMMARY }),
+    item(4, '对比两套方案', 'answer', {
+      attention: '要不要把 Redis 集群方案也算进来？',
+    }),
+  ]);
+  await expect(tasks(page)).toHaveAttribute('data-expanded', 'true');
+  await expect(tasks(page).getByRole('listitem')).toHaveCount(2);
+  await expectNoSidewaysOverflow(page);
+  await page.screenshot({
+    path: `${SHOTS}/chat-dock-2-${test.info().project.name}.png`,
+  });
+
+  // 7 parallel tasks (reproducing the 7-worker viewport takeover) -> auto-collapsed.
+  // Reset page & routes so the harness mounts cleanly with the 7-item payload.
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await page.goto('about:blank');
+  const seven = Array.from({ length: 7 }, (_, i) =>
+    item(
+      128 + i,
+      `并行路 ${String.fromCharCode(65 + i)}：子任务验证与合入`,
+      'working',
+      {
+        lastSummary: `正在处理第 ${i + 1} 路独立任务并运行端到端校验。`,
+      },
+    ),
+  );
+  await open(page, '/chat/alpha?agent=main', '', seven);
+  await expect(tasks(page)).toHaveAttribute('data-expanded', 'false');
+  await expect(tasks(page)).toHaveAttribute('data-item-count', '7');
+  const reply = page.getByText('已派出 #3 整理接口文档');
+  await expect(reply).toBeVisible();
+  const collapsedBox = (await tasks(page).boundingBox())!;
+  expect(collapsedBox.height).toBeLessThanOrEqual(52);
+  await page.screenshot({
+    path: `${SHOTS}/chat-dock-7-collapsed-${test.info().project.name}.png`,
+  });
+
+  // Expanding 7 items opens a height-capped scrollable drawer (never eats the full viewport)
+  await ensureDockExpanded(page);
+  const listWrap = page.getByTestId('background-work-dock-list');
+  const metrics = await listWrap.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    return {
+      height: rect.height,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      viewportHeight: window.innerHeight,
+    };
+  });
+  expect(metrics.height).toBeLessThanOrEqual(metrics.viewportHeight * 0.42);
+  expect(metrics.scrollHeight).toBeGreaterThan(metrics.clientHeight);
+  await expect(reply).toBeVisible();
+  await expectNoSidewaysOverflow(page);
+  await page.screenshot({
+    path: `${SHOTS}/chat-dock-7-expanded-${test.info().project.name}.png`,
+  });
+});
+
 test('stopping a task asks first; 查看 opens its worker', async ({
   page,
   isMobile,
 }) => {
   const calls = await open(page, '/chat/alpha?agent=main');
+  await ensureDockExpanded(page);
   await openRowAction(page, '#3 整理接口文档', '停止', isMobile);
   const dialog = page.getByRole('alertdialog', {
     name: '停止 #3 整理接口文档？',

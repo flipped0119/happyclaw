@@ -551,14 +551,26 @@ export interface ToolProgressInput {
   questions?: StepQuestion[];
 }
 
+const HEARTBEAT_TOOL_USE_ID_RE = /^(.+)-heartbeat-\d+$/;
+
+/**
+ * Strip Claude Code's synthetic `-heartbeat-<N>` suffix from 30s `tool_progress`
+ * heartbeats so they always reconcile onto the original tool step.
+ */
+export function normalizeToolProgressId(toolUseId: string): string {
+  const match = HEARTBEAT_TOOL_USE_ID_RE.exec(toolUseId);
+  return match ? match[1] : toolUseId;
+}
+
 /** Progress of a call: update its step, or start one if it was not seen. */
 export function progressToolStep(
   list: StepList,
   tool: ToolProgressInput,
   at: number,
 ): StepList {
-  if (toolIndex(list, tool.toolUseId) >= 0) {
-    return patchToolStep(list, tool.toolUseId, {
+  const toolUseId = normalizeToolProgressId(tool.toolUseId);
+  if (toolIndex(list, toolUseId) >= 0) {
+    return patchToolStep(list, toolUseId, {
       skillName: tool.skillName,
       summary: tool.summary,
       questions: tool.questions,
@@ -567,7 +579,7 @@ export function progressToolStep(
   return startToolStep(
     list,
     {
-      toolUseId: tool.toolUseId,
+      toolUseId,
       toolName: tool.toolName || 'unknown',
       skillName: tool.skillName,
       summary: tool.summary,

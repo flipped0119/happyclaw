@@ -640,6 +640,7 @@ import {
   shutdownWebServer,
   getActiveStreamingTexts,
   clearStreamingSnapshot,
+  finalizeSessionBackgroundTasksOnRunnerExit,
   broadcastAutomationEvent,
   broadcastWorkItemEvent,
   broadcastFollowUpUpdate,
@@ -15105,6 +15106,7 @@ async function processAgentConversation(
       unregisterStreamingSession(entry.jid, entry.session);
     }
     agentStreamingSessionsByInput.clear();
+    finalizeSessionBackgroundTasksOnRunnerExit(virtualChatJid);
 
     // ── 无卡片场景（纯 Web agent 会话）的挂起序列 DB 收口 ──
     // 上方卡片分支已处理的场景 parts 已清空，此处天然跳过。

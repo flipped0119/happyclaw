@@ -25,6 +25,7 @@ import {
   type StreamingState,
 } from '../../src/stores/chat';
 import { useFileStore } from '../../src/stores/files';
+import { useBackgroundTasksStore } from '../../src/stores/background-tasks';
 import '../../src/styles/globals.css';
 
 const params = new URLSearchParams(window.location.search);
@@ -344,6 +345,10 @@ useFileStore.setState({
   error: null,
   loadFiles: async () => undefined,
   navigateTo: () => undefined,
+});
+
+useBackgroundTasksStore.setState({
+  loadTasks: async () => undefined,
 });
 
 /** The app shell's part: global stream subscriptions and the open workspace. */

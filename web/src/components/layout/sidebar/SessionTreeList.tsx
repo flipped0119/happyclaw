@@ -14,6 +14,7 @@ import { cn } from '@/lib/utils';
 import { TeamSessionTag } from '../../team/TeamSessionTag';
 import { isTeamSession } from '../../../lib/team-mode';
 import { useShellStore } from '../../../stores/shell';
+import { isSessionRunning, useGroupsStore } from '../../../stores/groups';
 import { useAutomationsStore } from '../../../stores/automations';
 import { useIsGuest } from '../../../stores/auth';
 import {
@@ -133,6 +134,8 @@ export const SessionTreeList = memo(function SessionTreeList({
     onRename: setRenameTarget,
   });
 
+  const runnerStates = useGroupsStore((s) => s.runnerStates);
+  const runnerStatesSynced = useGroupsStore((s) => s.runnerStatesSynced);
   const renderSession = (session: AgentInfo) => {
     const menu = menuFor(session);
     const name = sessionDisplayName(session);
@@ -140,7 +143,13 @@ export const SessionTreeList = memo(function SessionTreeList({
       <SessionRow
         name={name}
         active={isCurrent && activeSessionId === session.id}
-        running={session.status === 'running'}
+        running={isSessionRunning(
+          runnerStates,
+          runnerStatesSynced,
+          group.jid,
+          session.id,
+          session.status,
+        )}
         titleGenerating={session.title_generating}
         pinned={!!session.pinned_at}
         linked={(session.linked_im_groups?.length ?? 0) > 0}

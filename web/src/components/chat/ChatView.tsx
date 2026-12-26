@@ -33,7 +33,15 @@ import { ReadOnlyComposer } from './composer/ReadOnlyComposer';
 import { ModelSelector } from './ModelSelector';
 import { WorktreeBranchTag } from './WorktreeBranchTag';
 import { useFileStore } from '../../stores/files';
+import {
+  EMPTY_BACKGROUND_TASKS,
+  useBackgroundTasksStore,
+} from '../../stores/background-tasks';
+import { useWorkItemsStore } from '../../stores/work-items';
+import { selectPanelBackgroundSections } from '../../lib/background-work';
 import { RunStatusBar } from './RunStatusBar';
+import { BackgroundTasksPanel } from './BackgroundTasksPanel';
+import { BackgroundWorkDock } from './BackgroundWorkDock';
 import {
   ConversationContextUsage,
   contextUsageFigures,
@@ -56,6 +64,7 @@ import {
   Folder,
   Gauge,
   GitCompare,
+  Layers,
   Link,
   MessagesSquare,
   MoreHorizontal,
@@ -193,7 +202,7 @@ import { useNewConversation } from '../../hooks/useNewConversation';
 import { CHANNEL_LABEL } from '../settings/channel-meta';
 import { getAgentProfileDisplayName } from '../../utils/agent-product';
 import { normalizeInteractionMode } from '../../lib/interaction-mode';
-import { normalizeWorkMode } from '../../lib/multitask';
+import { lastPersonMessageAt, normalizeWorkMode } from '../../lib/multitask';
 import { normalizeProcessVisibility } from '../../lib/process-visibility';
 
 /** The binding dialog opened for the workspace's topic groups (vs. a session). */
@@ -230,8 +239,11 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
   }, [panelOpen]);
   const [mobileContextOpen, setMobileContextOpen] = useState(false);
   const [contextPanelView, setContextPanelView] = useState<
-    'files' | 'env' | 'review'
+    'files' | 'env' | 'review' | 'background'
   >('files');
+  const [backgroundFocusTaskId, setBackgroundFocusTaskId] = useState<
+    string | null
+  >(null);
 
   // The nav rows eat ~11rem of an 80dvh sheet — a third of the file list on a
   // 390x844 viewport. Fold them into a single icon bar once the pane scrolls
@@ -615,13 +627,40 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
     [groupJid, sessionId, canModifyWorkspaceConfig],
   );
 
+  const personWroteAt = useMemo(
+    () => lastPersonMessageAt(activeAgentMessages || EMPTY_MESSAGES),
+    [activeAgentMessages],
+  );
+
+  // Unified composer-docked background work shelf (delegated Workers + SDK
+  // background tasks). Guests never mount or fetch work items/tasks.
+  const backgroundDock = useMemo(
+    () =>
+      sessionId && !readOnly ? (
+        <BackgroundWorkDock
+          key={sessionId}
+          groupJid={groupJid}
+          sessionId={sessionId}
+          workMode={workMode}
+          personWroteAt={personWroteAt}
+        />
+      ) : null,
+    [groupJid, sessionId, readOnly, workMode, personWroteAt],
+  );
+
   // The run's phase and pace, shown above the composer while it runs.
+  // Background tasks have their own unified dock right above this bar.
   const statusBar = useMemo(
     () =>
       sessionId ? (
-        <RunStatusBar key={sessionId} groupJid={groupJid} agentId={sessionId} />
+        <RunStatusBar
+          key={sessionId}
+          groupJid={groupJid}
+          agentId={sessionId}
+          hideBackgroundPill={!readOnly}
+        />
       ) : null,
-    [groupJid, sessionId],
+    [groupJid, sessionId, readOnly],
   );
   const contextUsage = useMemo(
     () =>
@@ -923,6 +962,71 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
 
   // The transcript's "show the process" entry opens the workspace settings,
   // which live here with the rest of the workspace's configuration.
+  const loadBackgroundTasks = useBackgroundTasksStore((s) => s.loadTasks);
+  const sessionBackgroundTasks = useBackgroundTasksStore((s) =>
+    sessionId
+      ? (s.tasksBySession[sessionId] ?? EMPTY_BACKGROUND_TASKS)
+      : EMPTY_BACKGROUND_TASKS,
+  );
+  const workItemsRecord = useWorkItemsStore((s) => s.items);
+  const backgroundNavSummary = useMemo(() => {
+    if (!sessionId || readOnly) {
+      return { attention: 0, running: 0, total: 0 };
+    }
+    const sections = selectPanelBackgroundSections({
+      workItems: workMode === 'multi' ? Object.values(workItemsRecord) : [],
+      sdkTasks: sessionBackgroundTasks,
+      sessionId,
+      includeDelegated: workMode === 'multi',
+    });
+    return {
+      attention: sections.attention.length,
+      running: sections.running.length,
+      total: sections.all.length,
+    };
+  }, [sessionId, readOnly, workMode, workItemsRecord, sessionBackgroundTasks]);
+  useEffect(() => {
+    if (!sessionId || readOnly) return;
+    void loadBackgroundTasks(groupJid, sessionId);
+  }, [groupJid, sessionId, readOnly, loadBackgroundTasks]);
+  useEffect(() => {
+    if (!sessionId || readOnly) return;
+    const unsub = wsManager.on('connected', (data: { reconnect?: boolean }) => {
+      if (!data?.reconnect) return;
+      void loadBackgroundTasks(groupJid, sessionId);
+    });
+    return () => {
+      unsub();
+    };
+  }, [groupJid, sessionId, readOnly, loadBackgroundTasks]);
+
+  const clearBackgroundFocusTaskId = useCallback(
+    () => setBackgroundFocusTaskId(null),
+    [],
+  );
+
+  const backgroundPanelRequest = useShellStore((s) => s.backgroundPanelRequest);
+  const clearBackgroundPanelRequest = useShellStore(
+    (s) => s.clearBackgroundPanelRequest,
+  );
+  useEffect(() => {
+    if (
+      !backgroundPanelRequest ||
+      backgroundPanelRequest.groupJid !== groupJid ||
+      readOnly
+    ) {
+      return;
+    }
+    setContextPanelView('background');
+    setBackgroundFocusTaskId(backgroundPanelRequest.taskId ?? null);
+    if (window.matchMedia('(min-width: 1024px)').matches) {
+      setPanelOpen(true);
+    } else {
+      setMobileContextOpen(true);
+    }
+    clearBackgroundPanelRequest();
+  }, [backgroundPanelRequest, clearBackgroundPanelRequest, groupJid, readOnly]);
+
   const workspaceSettingsRequest = useShellStore(
     (s) => s.workspaceSettingsRequest,
   );
@@ -1136,6 +1240,30 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
           },
         ]
       : []),
+    ...(!readOnly &&
+    sessionId &&
+    (workMode === 'multi' ||
+      backgroundNavSummary.total > 0 ||
+      contextPanelView === 'background')
+      ? [
+          {
+            key: 'background',
+            icon: Layers,
+            label: '后台任务',
+            value:
+              backgroundNavSummary.attention > 0
+                ? `${backgroundNavSummary.attention} 等你处理`
+                : backgroundNavSummary.running > 0
+                  ? `${backgroundNavSummary.running} 运行中`
+                  : backgroundNavSummary.total > 0
+                    ? `${backgroundNavSummary.total}`
+                    : undefined,
+            current: contextPanelView === 'background',
+            chevron: true,
+            onClick: () => setContextPanelView('background'),
+          },
+        ]
+      : []),
     ...(canUseTerminal
       ? [
           {
@@ -1243,6 +1371,14 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
           <ContainerEnvPanel groupJid={groupJid} />
         ) : contextPanelView === 'review' && canReview ? (
           <ReviewPanel groupJid={groupJid} agentId={sessionId} />
+        ) : contextPanelView === 'background' && !readOnly && sessionId ? (
+          <BackgroundTasksPanel
+            groupJid={groupJid}
+            agentId={sessionId}
+            workMode={workMode}
+            focusTaskId={backgroundFocusTaskId}
+            onClearFocus={clearBackgroundFocusTaskId}
+          />
         ) : (
           <FilePanel groupJid={groupJid} />
         )}
@@ -1743,6 +1879,7 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
                 onToggleTerminal={toggleTerminal}
                 modelSelector={modelSelector}
                 contextUsage={contextUsage}
+                backgroundDock={backgroundDock}
                 statusBar={statusBar}
               />
             )}

@@ -804,6 +804,8 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 - `PATCH|DELETE /api/groups/:jid/agents/:agentId`
 - `PUT /api/groups/:jid/agents/:agentId/im-binding`
 - `DELETE /api/groups/:jid/agents/:agentId/im-binding/:imJid`
+- `GET /api/groups/:jid/agents/:agentId/background-tasks`：返回该会话当前运行中与近期已结束的 SDK 后台任务列表（`local_bash`、监视器、子代理、工作流；不含原始宿主机路径，仅返回 `hasOutputFile`）
+- `GET /api/groups/:jid/agents/:agentId/background-tasks/:taskId/output`：按服务端登记的任务 ID 读取有界 UTF-8 尾部输出（最后 64 KB，仅工作区主人可用）
 
 原生话题群绑定到工作区：
 
