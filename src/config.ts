@@ -37,6 +37,31 @@ export const MAX_FILE_SIZE_MB =
   Number.isFinite(_maxFileSizeMb) && _maxFileSizeMb > 0 ? _maxFileSizeMb : 50;
 export const MAX_FILE_SIZE = MAX_FILE_SIZE_MB * 1024 * 1024;
 
+// 分片断点续传单文件大小上限（MB，默认 2048MB = 2GiB）。
+const _maxChunkedUploadMb = parseInt(
+  process.env.MAX_CHUNKED_UPLOAD_MB || '2048',
+  10,
+);
+export const MAX_CHUNKED_UPLOAD_MB =
+  Number.isFinite(_maxChunkedUploadMb) && _maxChunkedUploadMb > 0
+    ? _maxChunkedUploadMb
+    : 2048;
+export const MAX_CHUNKED_UPLOAD_BYTES = MAX_CHUNKED_UPLOAD_MB * 1024 * 1024;
+
+// turn_traces 保留天数（默认 30 天；设为 0 关闭按时间自动清理，保留全部历史轨迹）。
+const _turnTraceRetentionRaw = process.env.TURN_TRACE_RETENTION_DAYS?.trim();
+const _turnTraceRetentionParsed =
+  _turnTraceRetentionRaw === undefined || _turnTraceRetentionRaw === ''
+    ? 30
+    : /^\d+$/.test(_turnTraceRetentionRaw)
+      ? Number(_turnTraceRetentionRaw)
+      : 30;
+export const TURN_TRACE_RETENTION_DAYS =
+  Number.isSafeInteger(_turnTraceRetentionParsed) &&
+  _turnTraceRetentionParsed >= 0
+    ? _turnTraceRetentionParsed
+    : 30;
+
 export const CONTAINER_IMAGE =
   process.env.CONTAINER_IMAGE || 'riba2534/happyclaw-agent:latest';
 

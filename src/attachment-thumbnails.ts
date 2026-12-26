@@ -4,6 +4,7 @@ import path from 'path';
 
 import sharp from 'sharp';
 
+import { ATTACHMENT_REF_RE, readAttachmentBuffer } from './attachment-store.js';
 import { DATA_DIR } from './config.js';
 import { logger } from './logger.js';
 
@@ -103,8 +104,13 @@ let invalidations = 0;
 export type StoredAttachment = {
   type?: string;
   data?: string;
+  ref?: string;
+  ownerId?: string;
   mimeType?: string;
   name?: string;
+  size?: number;
+  width?: number;
+  height?: number;
   [key: string]: unknown;
 };
 
@@ -115,8 +121,31 @@ export type PresentedAttachment = StoredAttachment & {
   originalBytes?: number;
 };
 
-function isImageAttachment(att: StoredAttachment): boolean {
+function isExternalImageAttachment(att: StoredAttachment): boolean {
+  return (
+    att.type === 'image' &&
+    typeof att.ref === 'string' &&
+    ATTACHMENT_REF_RE.test(att.ref) &&
+    typeof att.ownerId === 'string' &&
+    att.ownerId.length > 0 &&
+    (typeof att.data !== 'string' || !att.data)
+  );
+}
+
+function isInlineImageAttachment(att: StoredAttachment): boolean {
   return att.type === 'image' && typeof att.data === 'string' && !!att.data;
+}
+
+function isImageAttachment(att: StoredAttachment): boolean {
+  return isInlineImageAttachment(att) || isExternalImageAttachment(att);
+}
+
+function stripInternalAttachmentFields(
+  att: StoredAttachment,
+): StoredAttachment {
+  if (!('ownerId' in att)) return att;
+  const { ownerId: _ownerId, ...rest } = att;
+  return rest;
 }
 
 /**
@@ -290,15 +319,52 @@ export async function buildPresentedAttachments(
   if (!Array.isArray(parsed)) return attachmentsJson;
 
   const attachments = parsed as StoredAttachment[];
-  if (!attachments.some(isImageAttachment)) return attachmentsJson;
+  const hasInternalOwner = attachments.some(
+    (att) => att && typeof att === 'object' && 'ownerId' in att,
+  );
+  if (!attachments.some(isImageAttachment) && !hasInternalOwner) {
+    return attachmentsJson;
+  }
 
-  let replacedAny = false;
+  let replacedAny = hasInternalOwner;
   const presented: PresentedAttachment[] = await Promise.all(
     attachments.map(async (att, index) => {
-      if (!isImageAttachment(att)) return att;
-      const base64 = att.data as string;
-      const originalBytes = decodedByteLength(base64);
-      if (originalBytes < THUMBNAIL_MIN_SOURCE_BYTES) return att;
+      if (!att || typeof att !== 'object') return att;
+      if (!isImageAttachment(att)) return stripInternalAttachmentFields(att);
+
+      let base64: string;
+      let originalBytes: number;
+      let originalMime: string;
+
+      if (isExternalImageAttachment(att)) {
+        const loaded = readAttachmentBuffer(
+          att.ownerId as string,
+          att.ref as string,
+        );
+        if (!loaded) return stripInternalAttachmentFields(att);
+        base64 = loaded.buffer.toString('base64');
+        originalBytes = loaded.size;
+        originalMime =
+          typeof att.mimeType === 'string' ? att.mimeType : loaded.mimeType;
+      } else {
+        base64 = att.data as string;
+        originalBytes = decodedByteLength(base64);
+        originalMime =
+          typeof att.mimeType === 'string' ? att.mimeType : 'image/png';
+      }
+
+      const cleanAtt = stripInternalAttachmentFields(att);
+      if (originalBytes < THUMBNAIL_MIN_SOURCE_BYTES) {
+        if (isExternalImageAttachment(att)) {
+          replacedAny = true;
+          return {
+            ...cleanAtt,
+            data: base64,
+            mimeType: originalMime,
+          };
+        }
+        return cleanAtt;
+      }
 
       const cacheKey = `${sanitizeMessageId(messageId)}_${index}`;
       const cachePath = thumbnailPath(messageId, index);
@@ -316,11 +382,21 @@ export async function buildPresentedAttachments(
           );
         }
       }
-      if (!thumb) return att;
+      if (!thumb) {
+        if (isExternalImageAttachment(att)) {
+          replacedAny = true;
+          return {
+            ...cleanAtt,
+            data: base64,
+            mimeType: originalMime,
+          };
+        }
+        return cleanAtt;
+      }
 
       replacedAny = true;
       return {
-        ...att,
+        ...cleanAtt,
         data: thumb,
         mimeType: 'image/jpeg',
         hasOriginal: true,
@@ -367,6 +443,18 @@ export function readOriginalAttachment(
   if (!Array.isArray(parsed)) return null;
   const att = (parsed as StoredAttachment[])[index];
   if (!att || !isImageAttachment(att)) return null;
+  if (isExternalImageAttachment(att)) {
+    const loaded = readAttachmentBuffer(
+      att.ownerId as string,
+      att.ref as string,
+    );
+    if (!loaded) return null;
+    return {
+      buffer: loaded.buffer,
+      mimeType:
+        typeof att.mimeType === 'string' ? att.mimeType : loaded.mimeType,
+    };
+  }
   return {
     buffer: Buffer.from(att.data as string, 'base64'),
     mimeType: typeof att.mimeType === 'string' ? att.mimeType : 'image/png',
