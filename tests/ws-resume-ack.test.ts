@@ -136,11 +136,14 @@ beforeAll(async () => {
   port = (server.address() as AddressInfo).port;
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   workspace(WS, OWNER);
   workspace(OTHER_WS, OWNER);
   workspace(HOST_WS, ADMIN, 'host');
   db.replaceGuestWorkspaceGrants(GUEST, OWNER, [WS, OTHER_WS]);
+  // Wait for the server's close handler from the prior test to clear wsClients
+  // before sweeping, otherwise a fast loopback close can still appear connected.
+  await vi.waitFor(() => expect(wsClients.size).toBe(0));
   // Every test starts without streams: nobody has been connected for an hour.
   web.sweepWsResumeBuffer(Date.now() + 60 * 60_000);
 });
@@ -380,6 +383,7 @@ describe('ws_resume_ack', () => {
     const again = await resume(OWNER, { afterSeq: 0, streamId });
     expect(again.ack.streamId).toBe(streamId);
     await again.client.close();
+    await vi.waitFor(() => expect(wsClients.size).toBe(0));
     web.sweepWsResumeBuffer(Date.now() + 3 * 60 * 60_000);
     const late = await resume(OWNER, { afterSeq: 0, streamId });
     await late.client.close();
@@ -502,6 +506,8 @@ describe('while the only client is away', () => {
         ),
       broadcastContextUsage: () =>
         web.broadcastContextUsage('resume-ws', 's1', { tokens: 1 } as any),
+      broadcastBackgroundTasksUpdate: () =>
+        web.broadcastBackgroundTasksUpdate(WS, 's1', []),
       broadcastRunFinished: () =>
         web.broadcastRunFinished(LANE, 'run', 'completed' as any, 2),
       broadcastDockerPullLog: () => web.broadcastDockerPullLog('layer'),
