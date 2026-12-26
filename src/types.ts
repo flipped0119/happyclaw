@@ -1285,6 +1285,17 @@ export type WsMessageIn =
       chatJid: string | null;
       agentId: string | null;
     }
+  /**
+   * Request the latest restorable `stream_snapshot` for one chat/session on
+   * demand (e.g. when switching to a background running session after a
+   * scoped or lossless reconnect).
+   */
+  | { type: 'request_stream_snapshot'; chatJid: string }
+  /**
+   * Update which chat/session this socket is currently viewing (mirrors the
+   * optional `?activeChatJid=...` connect query param).
+   */
+  | { type: 'set_active_chat'; chatJid: string | null }
   /** A page checking that its socket still reaches the server. */
   | { type: 'ping' };
 

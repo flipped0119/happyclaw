@@ -56,6 +56,112 @@ export interface WsResumeResult {
   ack: WsResumeAck;
 }
 
+/** Parsed connection-time options from `/ws?...`. */
+export interface WsConnectOptions {
+  resume: WsResumeRequest;
+  /** Optional chat/session JID passed via `?activeChatJid=...` to scope connect-time snapshots. */
+  activeChatJid: string | null;
+}
+
+const MAX_WS_CHAT_JID_LENGTH = 512;
+
+/** Normalize a client-supplied chat/session JID (trim whitespace, reject empty/oversized/non-string). */
+export function normalizeWsChatJidParam(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_WS_CHAT_JID_LENGTH) return null;
+  return trimmed;
+}
+
+/** Read resume cursor (`afterSeq`, `streamId`) and optional `activeChatJid` from `/ws?...`. */
+export function parseWsConnectOptions(request: {
+  url?: string;
+  headers?: { host?: string };
+}): WsConnectOptions {
+  let params: URLSearchParams;
+  try {
+    params = new URL(
+      request.url || '/ws',
+      `http://${request.headers?.host || 'localhost'}`,
+    ).searchParams;
+  } catch {
+    return {
+      resume: { afterSeq: null, streamId: null },
+      activeChatJid: null,
+    };
+  }
+  let afterSeq: number | null = null;
+  const rawSeq = params.get('afterSeq');
+  if (rawSeq && /^\d+$/.test(rawSeq)) {
+    const parsed = Number(rawSeq);
+    if (Number.isSafeInteger(parsed)) afterSeq = parsed;
+  }
+  // Only compared for equality, never stored: any unknown value reads as a
+  // different stream.
+  const streamId = params.get('streamId') || null;
+  const activeChatJid = normalizeWsChatJidParam(params.get('activeChatJid'));
+  return {
+    resume: { afterSeq, streamId },
+    activeChatJid,
+  };
+}
+
+/** Read the resume cursor (`afterSeq`) and stream identity (`streamId`) from `/ws?...`. */
+export function parseWsResumeRequest(request: {
+  url?: string;
+  headers?: { host?: string };
+}): WsResumeRequest {
+  return parseWsConnectOptions(request).resume;
+}
+
+/**
+ * True when the client presented an `afterSeq` cursor and the server replayed
+ * every subsequent frame without a gap.
+ */
+export function isLosslessWsResume(
+  resumeReq: WsResumeRequest,
+  ack: Pick<WsResumeAck, 'gap'>,
+): boolean {
+  return resumeReq.afterSeq !== null && !ack.gap;
+}
+
+/**
+ * Whether connect-time `stream_snapshot` frames should be pushed.
+ *
+ * Skipped on lossless resume (`afterSeq !== null && !ack.gap`) because every
+ * missed `stream_event` / `new_message` / `run_finished` frame was already
+ * replayed in order. Pushed on fresh connections (`afterSeq === null`) and
+ * gap resyncs (`ack.gap === true`).
+ */
+export function shouldPushConnectStreamSnapshots(
+  resumeReq: WsResumeRequest,
+  ack: Pick<WsResumeAck, 'gap'>,
+): boolean {
+  return !isLosslessWsResume(resumeReq, ack);
+}
+
+/**
+ * Whether a connect-time `stream_snapshot` keyed by `snapshotJid` matches an
+ * optional `activeChatJid` scope.
+ *
+ * - `activeChatJid === null`: unscoped (legacy behavior: matches every snapshot).
+ * - Exact match (`snapshotJid === activeChatJid`): matches both session JIDs
+ *   (`web:folder#agent:id`) and workspace JIDs (`web:folder`).
+ * - Base workspace JID (no `#agent:` suffix): also matches session snapshots
+ *   under that workspace (`${activeChatJid}#agent:...`).
+ */
+export function matchesActiveChatSnapshot(
+  snapshotJid: string,
+  activeChatJid: string | null,
+): boolean {
+  if (activeChatJid === null) return true;
+  if (snapshotJid === activeChatJid) return true;
+  if (!activeChatJid.includes('#agent:')) {
+    return snapshotJid.startsWith(`${activeChatJid}#agent:`);
+  }
+  return false;
+}
+
 interface UserStreamBuffer {
   streamId: string;
   nextSeq: number;
