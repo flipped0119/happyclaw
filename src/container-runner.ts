@@ -4573,6 +4573,13 @@ export async function runHostAgent(
   // on non-macOS hosts (the var does not exist there).
   delete hostEnv['XPC_FLAGS'];
 
+  // Strip server-only secret and rollout control env vars so host-mode Agent
+  // subprocesses cannot inherit push credentials or rollout control tokens.
+  delete hostEnv['APNS_RELAY_TOKEN'];
+  delete hostEnv['APNS_RELAY_TOKEN_FILE'];
+  delete hostEnv['APNS_KEY_PATH'];
+  delete hostEnv['HAPPYCLAW_ROLLOUT_TOKEN_FILE'];
+
   // ─── Model connection selection (host mode) ───
   await refreshLaunchOAuthCredentials(
     group.folder,

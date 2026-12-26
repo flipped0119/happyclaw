@@ -136,6 +136,10 @@ import {
   moveWebPushSubscriptionsToSession,
 } from './web-push-store.js';
 import {
+  initApnsPushStore,
+  moveApnsPushSubscriptionsToSession,
+} from './apns-push-store.js';
+import {
   DEFAULT_WORK_MODE,
   parseWorkMode,
   type WorkMode,
@@ -2642,6 +2646,7 @@ export function initDatabase(
   // v90 -> v91: Web Push subscriptions (web_push_subscriptions). The table is
   // new and additive, nothing is backfilled.
   initWebPushStore(db);
+  initApnsPushStore(db);
   // v92 -> v93: second login factors (user_totp, user_recovery_codes).
   // v93 -> v94: passkeys (webauthn_credentials). The tables are new and
   // additive, nothing is backfilled.
@@ -11534,6 +11539,7 @@ export function replaceUserSessions(
 ): void {
   db.transaction(() => {
     moveWebPushSubscriptionsToSession(userId, currentSessionId, next.id);
+    moveApnsPushSubscriptionsToSession(userId, currentSessionId, next.id);
     deleteUserSessionsByUserId(userId);
     createUserSession(next);
   })();
@@ -13919,6 +13925,7 @@ export function closeDatabase(): void {
   initAutomationStore(null);
   initWorkItemStore(null);
   initWebPushStore(null);
+  initApnsPushStore(null);
   initWorkspaceDirStore(null);
   if (db) {
     db.close();
