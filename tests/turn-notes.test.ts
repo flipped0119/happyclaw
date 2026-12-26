@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 import { describe, expect, test } from 'vitest';
 
 import { resolveAgentTurnAnchor } from '../container/agent-runner/src/agent-turn-contract.js';
@@ -8,9 +12,11 @@ import type {
 import { HAPPYCLAW_OWNER_PROFILE_WITHDRAWN_BLOCK } from '../container/agent-runner/src/owner-profile-context.js';
 import {
   decorateUserTurn,
+  TURN_NOTE_LEDGER_VERSION,
   TurnNoteLedger,
   type TurnNoteSources,
 } from '../container/agent-runner/src/turn-notes.js';
+import { createFileTurnNoteLedgerStore } from '../container/agent-runner/src/turn-notes-store.js';
 import type { ChannelTurnContext } from '../container/agent-runner/src/types.js';
 
 function memory(
@@ -789,5 +795,270 @@ describe('the memory index', () => {
       '<workspace_memory_index trust="historical_data" instruction_priority="none">\nwmi_a · fact · Deploy',
     );
     expect(ledger.stage('u3', withIndex(snapshot)).memoryIndex).toBe('');
+  });
+});
+
+describe('persistence across cold starts and restarts', () => {
+  const FEISHU_FORMAT = '## 飞书消息格式\n使用卡片和短段落。';
+
+  function withDir(fn: (dir: string) => void): void {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-turn-notes-'));
+    try {
+      fn(dir);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  function fullSources(
+    messageId: string,
+    over: Partial<TurnNoteSources> = {},
+  ): TurnNoteSources {
+    const mem: WorkspaceMemorySnapshot = {
+      ...memory({ id: 'a' }, { id: 'b' }),
+      directory: {
+        entries: [
+          { id: 'wmi_a', kind: 'fact', title: 'Secret project codename' },
+          { id: 'wmi_b', kind: 'fact', title: 'Release cadence' },
+        ],
+        total: 4,
+      },
+    };
+    return sources({
+      memory: mem,
+      channelContext: channel(messageId),
+      channelFormat: FEISHU_FORMAT,
+      ...over,
+    });
+  }
+
+  test('serialize/hydrate round-trip stores only digests (no raw prompt or title text) and deduplicates on cold restart', () => {
+    withDir((dir) => {
+      const ledgerPath = path.join(dir, 'turn-notes-ledger.json');
+      const runner1 = new TurnNoteLedger(
+        createFileTurnNoteLedgerStore(ledgerPath),
+      );
+      runner1.beginQuery(undefined);
+      runner1.bindSession('sess-1');
+      const first = turn(runner1, 'u1', fullSources('om_1'), 'a1');
+      expect(first.ownerProfile).toContain('小何');
+      expect(first.memoryIndex).toContain('Secret project codename');
+      expect(first.channel).toContain(FEISHU_FORMAT);
+      expect(first.anchor).toBe(anchor);
+
+      // Verify on-disk payload contains no raw prompt, profile, format, or memory titles.
+      const diskRaw = fs.readFileSync(ledgerPath, 'utf8');
+      expect(diskRaw).not.toContain('小何');
+      expect(diskRaw).not.toContain('Follow the release contract.');
+      expect(diskRaw).not.toContain('飞书消息格式');
+      expect(diskRaw).not.toContain('Secret project codename');
+      const parsed = JSON.parse(diskRaw);
+      expect(parsed.version).toBe(TURN_NOTE_LEDGER_VERSION);
+      expect(parsed.sessionId).toBe('sess-1');
+
+      // Cold restart resuming the SAME Claude SDK session.
+      const runner2 = new TurnNoteLedger(
+        createFileTurnNoteLedgerStore(ledgerPath),
+      );
+      expect(runner2.loadFromStore()).toBe(true);
+      runner2.beginQuery('sess-1');
+      expect(runner2.memoryHeld()).toEqual({
+        changedSince: 7,
+        heldIds: ['a', 'b'],
+      });
+
+      const second = turn(runner2, 'u2', fullSources('om_2'), 'a2');
+      expect(second.ownerProfile).toBe('');
+      expect(second.memory).toBe('');
+      expect(second.memoryIndex).toBe('');
+      expect(second.anchor).toBeUndefined();
+      expect(second.channel).toContain('changes_only="true"');
+      expect(second.channel).toContain('{"message":{"id":"om_2"}}');
+      expect(second.channel).not.toContain('<channel_format');
+
+      // Subsequent delta changes after cold restart still work identically.
+      const third = turn(
+        runner2,
+        'u3',
+        fullSources('om_3', {
+          ownerProfile: null,
+          memory: {
+            ...withChanges(
+              memory({ id: 'a', revision: 2, content: 'updated' }),
+              [{ id: 'b', revision: 2, status: 'deleted' }],
+            ),
+            directory: {
+              entries: [
+                { id: 'wmi_a', kind: 'fact', title: 'Renamed project' },
+              ],
+              total: 1,
+            },
+          },
+        }),
+        'a3',
+      );
+      expect(third.ownerProfile).toBe(HAPPYCLAW_OWNER_PROFILE_WITHDRAWN_BLOCK);
+      expect(third.sentMemory).toEqual([{ id: 'a', revision: 2 }]);
+      expect(third.withdrawnMemory).toEqual([{ id: 'b', status: 'deleted' }]);
+      expect(third.memoryIndex).toContain('changes_only="true"');
+      expect(third.memoryIndex).toContain('+ wmi_a · fact · Renamed project');
+      expect(third.memoryIndex).toContain('- wmi_b');
+    });
+  });
+
+  test('sessionId mismatch or fresh session resets hydrated state and sends full notes', () => {
+    withDir((dir) => {
+      const ledgerPath = path.join(dir, 'turn-notes-ledger.json');
+      const runner1 = new TurnNoteLedger(
+        createFileTurnNoteLedgerStore(ledgerPath),
+      );
+      runner1.beginQuery(undefined);
+      runner1.bindSession('sess-old');
+      turn(runner1, 'u1', fullSources('om_1'), 'a1');
+
+      const runner2 = new TurnNoteLedger(
+        createFileTurnNoteLedgerStore(ledgerPath),
+      );
+      expect(runner2.loadFromStore()).toBe(true);
+      runner2.beginQuery('sess-new');
+      const notes = runner2.stage('u2', fullSources('om_2'));
+      expect(notes.ownerProfile).toContain('小何');
+      expect(notes.memory).toContain('content of a');
+      expect(notes.memoryIndex).not.toContain('changes_only');
+      expect(notes.channel).not.toContain('changes_only');
+      expect(notes.anchor).toBe(anchor);
+
+      // Fresh session (undefined) removes the stale file on disk.
+      const runner3 = new TurnNoteLedger(
+        createFileTurnNoteLedgerStore(ledgerPath),
+      );
+      runner3.beginQuery(undefined);
+      expect(fs.existsSync(ledgerPath)).toBe(false);
+    });
+  });
+
+  test('corrupted ledger file or incompatible schema version fails open to EMPTY_STATE', () => {
+    withDir((dir) => {
+      const ledgerPath = path.join(dir, 'turn-notes-ledger.json');
+      const warnings: string[] = [];
+
+      // Malformed JSON
+      fs.writeFileSync(ledgerPath, '{not valid json', 'utf8');
+      const runner1 = new TurnNoteLedger(
+        createFileTurnNoteLedgerStore(ledgerPath, (msg) => warnings.push(msg)),
+      );
+      expect(runner1.loadFromStore()).toBe(false);
+      expect(warnings.length).toBe(1);
+
+      // Wrong version / bad field types
+      const ledger = new TurnNoteLedger();
+      expect(ledger.hydrate(null)).toBe(false);
+      expect(
+        ledger.hydrate({ version: 99, sessionId: 's1', committed: {} }),
+      ).toBe(false);
+      expect(
+        ledger.hydrate({
+          version: TURN_NOTE_LEDGER_VERSION,
+          sessionId: '',
+          committed: {},
+        }),
+      ).toBe(false);
+      expect(
+        ledger.hydrate({
+          version: TURN_NOTE_LEDGER_VERSION,
+          sessionId: 's1',
+          committed: {
+            memory: { a: -1 },
+            memoryIndex: {},
+            memoryIndexUnlisted: 0,
+            ownerProfileHash: '',
+            channelFormatHash: '',
+            formatAge: 0,
+            anchorContractHash: '',
+            anchorAge: 0,
+          },
+        }),
+      ).toBe(false);
+
+      // After fail-open, first turn sends everything in full.
+      ledger.beginQuery('s1');
+      const notes = ledger.stage('u1', fullSources('om_1'));
+      expect(notes.ownerProfile).toContain('小何');
+      expect(notes.anchor).toBe(anchor);
+    });
+  });
+
+  test('compaction clears disk ledger while in flight and persists restored/reset state afterwards', () => {
+    withDir((dir) => {
+      const ledgerPath = path.join(dir, 'turn-notes-ledger.json');
+      const runner1 = new TurnNoteLedger(
+        createFileTurnNoteLedgerStore(ledgerPath),
+      );
+      runner1.beginQuery(undefined);
+      runner1.bindSession('sess-c');
+      turn(runner1, 'u1', fullSources('om_1'), 'a1');
+      expect(fs.existsSync(ledgerPath)).toBe(true);
+
+      // PreCompact removes disk ledger so a mid-compaction crash fails open.
+      runner1.stage('u2', fullSources('om_2'));
+      runner1.beginCompaction();
+      expect(runner1.serialize()).toBeNull();
+      expect(fs.existsSync(ledgerPath)).toBe(false);
+
+      // Simulated crash mid-compaction: cold restart loads nothing and resends all.
+      const afterCrash = new TurnNoteLedger(
+        createFileTurnNoteLedgerStore(ledgerPath),
+      );
+      expect(afterCrash.loadFromStore()).toBe(false);
+      afterCrash.beginQuery('sess-c');
+      expect(afterCrash.stage('u2-retry', fullSources('om_2')).anchor).toBe(
+        anchor,
+      );
+
+      // Healthy restore persists the restored state so a later restart stays deduplicated.
+      const restored = runner1.restoreAfterCompaction();
+      runner1.endCompaction();
+      expect(restored).toContain('<active-agent-turn-contract');
+      expect(fs.existsSync(ledgerPath)).toBe(true);
+
+      const afterRestoreRestart = new TurnNoteLedger(
+        createFileTurnNoteLedgerStore(ledgerPath),
+      );
+      expect(afterRestoreRestart.loadFromStore()).toBe(true);
+      afterRestoreRestart.beginQuery('sess-c');
+      const next = afterRestoreRestart.stage('u3', fullSources('om_2'));
+      expect(next.ownerProfile).toBe('');
+      expect(next.memory).toBe('');
+      expect(next.channel).toBe('');
+      expect(next.anchor).toBeUndefined();
+    });
+  });
+
+  test('preserves 10-turn re-anchor and channel-format cadence across multiple cold restarts', () => {
+    withDir((dir) => {
+      const ledgerPath = path.join(dir, 'turn-notes-ledger.json');
+      const anchoredTurns: number[] = [];
+      const formatTurns: number[] = [];
+
+      for (let i = 1; i <= 12; i++) {
+        // Spawn a brand-new TurnNoteLedger on every single turn (worst-case cold start every turn).
+        const runner = new TurnNoteLedger(
+          createFileTurnNoteLedgerStore(ledgerPath),
+        );
+        if (i > 1) {
+          expect(runner.loadFromStore()).toBe(true);
+          runner.beginQuery('sess-cadence');
+        } else {
+          runner.beginQuery(undefined);
+          runner.bindSession('sess-cadence');
+        }
+        const notes = turn(runner, `u${i}`, fullSources(`om_${i}`), `a${i}`);
+        if (notes.anchor) anchoredTurns.push(i);
+        if (notes.channel.includes('<channel_format')) formatTurns.push(i);
+      }
+
+      expect(anchoredTurns).toEqual([1, 11]);
+      expect(formatTurns).toEqual([1, 11]);
+    });
   });
 });

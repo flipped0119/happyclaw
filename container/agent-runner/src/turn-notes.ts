@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import {
   anchorAgentProfileToUserTurn,
   escapeAttribute,
@@ -55,25 +57,73 @@ export interface TurnNotes {
   withdrawnMemory: WithdrawnMemory[];
 }
 
+/**
+ * Persisted ledger schema version. Any mismatch or malformed payload fails open
+ * to EMPTY_STATE so a cold start safely re-sends full notes.
+ */
+export const TURN_NOTE_LEDGER_VERSION = 1;
+
+/**
+ * Compact, prompt-free representation of committed turn-note state for disk
+ * persistence across runner cold starts and blue-green restarts. Large string
+ * blocks (ownerProfile, channelFormat, anchor contract, memory index lines) are
+ * stored only as SHA-256 hex digests.
+ */
+export interface SerializedTurnNoteLedger {
+  version: typeof TURN_NOTE_LEDGER_VERSION;
+  sessionId: string;
+  committed: {
+    memory: Record<string, number>;
+    memoryRevision?: number;
+    memoryIndex: Record<string, string>;
+    memoryIndexUnlisted: number;
+    ownerProfileHash: string;
+    channel?: Record<string, string>;
+    channelFormatHash: string;
+    formatAge: number;
+    anchorContractHash: string;
+    anchorAge: number;
+  };
+}
+
+/** Persistence hook for saving and loading a session's committed ledger. */
+export interface TurnNoteLedgerStore {
+  load(): unknown | null;
+  save(snapshot: SerializedTurnNoteLedger | null): void;
+}
+
+/** SHA-256 hex digest of a non-empty note text; '' for empty strings. */
+function hashNoteText(text: string): string {
+  return text ? createHash('sha256').update(text, 'utf8').digest('hex') : '';
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
 /** What a Claude session's context already carries from earlier turns. */
 interface NoteState {
   /** The revision of every memory item sent, by id. */
   readonly memory: ReadonlyMap<string, number>;
   /** The store revision the context's memory reflects. */
   readonly memoryRevision?: number;
-  /** The memory index line of every item listed, by id. */
+  /** SHA-256 hex digest of the memory index line of every item listed, by id. */
   readonly memoryIndex: ReadonlyMap<string, string>;
   /** How many recallable items the index said it left out. */
   readonly memoryIndexUnlisted: number;
-  /** The last Owner Profile block sent ('' before the first). */
-  readonly ownerProfile: string;
+  /** SHA-256 hex digest of the last Owner Profile block sent ('' before the first). */
+  readonly ownerProfileHash: string;
   /** Top-level fields of the channel context as sent so far, as JSON. */
   readonly channel?: Readonly<Record<string, string>>;
-  /** The channel format guidance in effect ('' before any), and its age. */
-  readonly channelFormat: string;
+  /** SHA-256 hex digest of the channel format guidance in effect ('' before any), and its age. */
+  readonly channelFormatHash: string;
   readonly formatAge: number;
-  /** The last anchor sent, and the anchorable turns since it. */
-  readonly anchor?: AgentTurnAnchor;
+  /** SHA-256 hex digest of the last anchor contract sent ('' before any), and anchorable turns since it. */
+  readonly anchorContractHash: string;
   readonly anchorAge: number;
 }
 
@@ -81,9 +131,10 @@ const EMPTY_STATE: NoteState = {
   memory: new Map(),
   memoryIndex: new Map(),
   memoryIndexUnlisted: 0,
-  ownerProfile: '',
-  channelFormat: '',
+  ownerProfileHash: '',
+  channelFormatHash: '',
   formatAge: 0,
+  anchorContractHash: '',
   anchorAge: 0,
 };
 
@@ -202,14 +253,16 @@ function planMemoryIndex(
       unlisted: state.memoryIndexUnlisted,
     };
   }
-  const held = new Map(
-    directory.entries.map((entry) => [entry.id, memoryIndexLine(entry)]),
-  );
+  const entryPairs = directory.entries.map((entry) => {
+    const line = memoryIndexLine(entry);
+    return [entry.id, line, hashNoteText(line)] as const;
+  });
+  const held = new Map(entryPairs.map(([id, , digest]) => [id, digest]));
   const unlisted = Math.max(0, directory.total - directory.entries.length);
   const changesOnly =
     state.memoryIndex.size > 0 || state.memoryIndexUnlisted > 0;
-  const lines = [...held]
-    .filter(([id, line]) => state.memoryIndex.get(id) !== line)
+  const lines = entryPairs
+    .filter(([id, , digest]) => state.memoryIndex.get(id) !== digest)
     .map(([, line]) => line);
   const removed = [...state.memoryIndex.keys()].filter((id) => !held.has(id));
   const unlistedChanged = unlisted !== state.memoryIndexUnlisted;
@@ -238,8 +291,10 @@ function planTurnNotes(
   // Without a block of its own, a turn withdraws the one still in context.
   const ownerTarget =
     ownerBlock ||
-    (state.ownerProfile ? HAPPYCLAW_OWNER_PROFILE_WITHDRAWN_BLOCK : '');
-  const ownerProfile = ownerTarget !== state.ownerProfile ? ownerTarget : '';
+    (state.ownerProfileHash ? HAPPYCLAW_OWNER_PROFILE_WITHDRAWN_BLOCK : '');
+  const ownerTargetHash = hashNoteText(ownerTarget);
+  const ownerProfile =
+    ownerTargetHash !== state.ownerProfileHash ? ownerTarget : '';
 
   const snapshot = sources.memory;
   // After a replaced store (or more changes than one turn reports), nothing
@@ -278,13 +333,15 @@ function planTurnNotes(
 
   const context = sources.channelContext;
   const fields = context ? channelFields(context) : state.channel;
-  const channelFormat = context
-    ? (sources.channelFormat ?? '')
-    : state.channelFormat;
+  const channelFormat = context ? (sources.channelFormat ?? '') : undefined;
+  const channelFormatHash =
+    channelFormat !== undefined
+      ? hashNoteText(channelFormat)
+      : state.channelFormatHash;
   const formatDue =
     !!context &&
-    (channelFormat !== state.channelFormat ||
-      (!!channelFormat && state.formatAge >= REPEAT_EVERY_TURNS));
+    (channelFormatHash !== state.channelFormatHash ||
+      (!!channelFormatHash && state.formatAge >= REPEAT_EVERY_TURNS));
   const format =
     context && formatDue
       ? { provider: context.provider, text: channelFormat || NO_CHANNEL_FORMAT }
@@ -300,18 +357,21 @@ function planTurnNotes(
   }
   const formatAge = format
     ? 1
-    : context && channelFormat
+    : context && channelFormatHash
       ? state.formatAge + 1
       : state.formatAge;
 
   let anchor: AgentTurnAnchor | undefined;
+  let anchorContractHash = state.anchorContractHash;
   let anchorAge = state.anchorAge;
   if (sources.anchor) {
+    const nextAnchorHash = hashNoteText(sources.anchor.contract);
     if (
-      sources.anchor.contract !== state.anchor?.contract ||
+      nextAnchorHash !== state.anchorContractHash ||
       anchorAge >= REPEAT_EVERY_TURNS
     ) {
       anchor = sources.anchor;
+      anchorContractHash = nextAnchorHash;
       anchorAge = 1;
     } else {
       anchorAge += 1;
@@ -333,11 +393,11 @@ function planTurnNotes(
       memoryRevision: snapshot?.storeRevision ?? state.memoryRevision,
       memoryIndex: memoryIndex.held,
       memoryIndexUnlisted: memoryIndex.unlisted,
-      ownerProfile: ownerTarget,
+      ownerProfileHash: ownerTargetHash,
       channel: fields,
-      channelFormat,
+      channelFormatHash,
       formatAge,
-      anchor: anchor ?? state.anchor,
+      anchorContractHash,
       anchorAge,
     },
   };
@@ -362,12 +422,16 @@ export function decorateUserTurn(message: string, notes: TurnNotes): string {
 }
 
 /**
- * Per-runner memory of what each user turn has put into the current Claude
+ * Per-session memory of what each user turn has put into the current Claude
  * session, so a turn re-sends only what changed. Sending everything again is
  * always safe; the reverse is not. So a turn's notes count as sent only once
  * the SDK answered it in a healthy result, a query drops whatever was still
  * pending, and anything that replaces the context (a new or different
- * session, a compaction, a cold start) starts over.
+ * session, a compaction, or a corrupted/missing ledger) starts over.
+ *
+ * When configured with a `TurnNoteLedgerStore`, committed digest state is
+ * persisted atomically across runner cold starts and blue-green restarts so
+ * resuming the same Claude SDK session avoids re-sending full notes.
  */
 export class TurnNoteLedger {
   private sessionId: string | undefined;
@@ -388,6 +452,135 @@ export class TurnNoteLedger {
   /** From PreCompact until the notes are restored after it or dropped. */
   private compacting = false;
 
+  constructor(private readonly store?: TurnNoteLedgerStore) {}
+
+  /**
+   * Snapshot committed digest state for disk persistence. Returns null when
+   * no session is bound or a compaction is in flight (fail-open on crash).
+   */
+  serialize(): SerializedTurnNoteLedger | null {
+    if (!this.sessionId || this.compacting) return null;
+    const { committed } = this;
+    return {
+      version: TURN_NOTE_LEDGER_VERSION,
+      sessionId: this.sessionId,
+      committed: {
+        memory: Object.fromEntries(committed.memory),
+        ...(committed.memoryRevision !== undefined
+          ? { memoryRevision: committed.memoryRevision }
+          : {}),
+        memoryIndex: Object.fromEntries(committed.memoryIndex),
+        memoryIndexUnlisted: committed.memoryIndexUnlisted,
+        ownerProfileHash: committed.ownerProfileHash,
+        ...(committed.channel ? { channel: { ...committed.channel } } : {}),
+        channelFormatHash: committed.channelFormatHash,
+        formatAge: committed.formatAge,
+        anchorContractHash: committed.anchorContractHash,
+        anchorAge: committed.anchorAge,
+      },
+    };
+  }
+
+  /**
+   * Restore committed digest state from a previously serialized snapshot.
+   * Strictly validates schema version and field types; any mismatch or
+   * corruption fails open to EMPTY_STATE and returns false.
+   */
+  hydrate(raw: unknown): boolean {
+    if (!isPlainRecord(raw)) {
+      this.resetInMemory(undefined);
+      return false;
+    }
+    if (
+      raw.version !== TURN_NOTE_LEDGER_VERSION ||
+      typeof raw.sessionId !== 'string' ||
+      raw.sessionId.length === 0 ||
+      !isPlainRecord(raw.committed)
+    ) {
+      this.resetInMemory(undefined);
+      return false;
+    }
+    const c = raw.committed;
+    if (
+      !isPlainRecord(c.memory) ||
+      !isPlainRecord(c.memoryIndex) ||
+      !isNonNegativeInt(c.memoryIndexUnlisted) ||
+      typeof c.ownerProfileHash !== 'string' ||
+      typeof c.channelFormatHash !== 'string' ||
+      !isNonNegativeInt(c.formatAge) ||
+      typeof c.anchorContractHash !== 'string' ||
+      !isNonNegativeInt(c.anchorAge)
+    ) {
+      this.resetInMemory(undefined);
+      return false;
+    }
+    if (c.memoryRevision !== undefined && !isNonNegativeInt(c.memoryRevision)) {
+      this.resetInMemory(undefined);
+      return false;
+    }
+
+    const memory = new Map<string, number>();
+    for (const [id, revision] of Object.entries(c.memory)) {
+      if (!isNonNegativeInt(revision)) {
+        this.resetInMemory(undefined);
+        return false;
+      }
+      memory.set(id, revision);
+    }
+
+    const memoryIndex = new Map<string, string>();
+    for (const [id, digest] of Object.entries(c.memoryIndex)) {
+      if (typeof digest !== 'string') {
+        this.resetInMemory(undefined);
+        return false;
+      }
+      memoryIndex.set(id, digest);
+    }
+
+    let channel: Record<string, string> | undefined;
+    if (c.channel !== undefined) {
+      if (!isPlainRecord(c.channel)) {
+        this.resetInMemory(undefined);
+        return false;
+      }
+      channel = {};
+      for (const [key, value] of Object.entries(c.channel)) {
+        if (typeof value !== 'string') {
+          this.resetInMemory(undefined);
+          return false;
+        }
+        channel[key] = value;
+      }
+    }
+
+    this.sessionId = raw.sessionId;
+    this.committed = {
+      memory,
+      memoryRevision: c.memoryRevision,
+      memoryIndex,
+      memoryIndexUnlisted: c.memoryIndexUnlisted,
+      ownerProfileHash: c.ownerProfileHash,
+      channel,
+      channelFormatHash: c.channelFormatHash,
+      formatAge: c.formatAge,
+      anchorContractHash: c.anchorContractHash,
+      anchorAge: c.anchorAge,
+    };
+    this.pending = [];
+    this.resumePoint = undefined;
+    this.latestSources = undefined;
+    this.compacting = false;
+    return true;
+  }
+
+  /** Hydrate from the configured store if one is attached. */
+  loadFromStore(): boolean {
+    if (!this.store) return false;
+    const raw = this.store.load();
+    if (raw === null) return false;
+    return this.hydrate(raw);
+  }
+
   /**
    * A query starts on `sessionId` (undefined: a new session), resumed at
    * `resumeAt` (undefined: its latest message). Turns not yet answered were
@@ -405,10 +598,12 @@ export class TurnNoteLedger {
     if (this.compacting) {
       this.compacting = false;
       this.committed = EMPTY_STATE;
+      this.persist();
     }
     if (!resumeAt) return;
     if (resumeAt === this.resumePoint?.uuid) {
       this.committed = this.resumePoint.state;
+      this.persist();
     } else {
       this.resumePoint = { uuid: resumeAt, state: this.committed };
     }
@@ -419,6 +614,7 @@ export class TurnNoteLedger {
     if (sessionId === this.sessionId) return;
     if (this.sessionId === undefined) {
       this.sessionId = sessionId;
+      this.persist();
       return;
     }
     // Not the session that was resumed: none of what was sent is in it.
@@ -439,6 +635,7 @@ export class TurnNoteLedger {
     this.sessionId = sessionId;
     this.resumePoint = undefined;
     this.compacting = false;
+    this.persist();
     return notes;
   }
 
@@ -493,11 +690,13 @@ export class TurnNoteLedger {
     this.committed = this.pending[last].after;
     this.pending = this.pending.slice(last + 1);
     if (anchor) this.resumePoint = { uuid: anchor, state: this.committed };
+    this.persist();
   }
 
   /** PreCompact: a summary is about to replace the conversation. */
   beginCompaction(): void {
     this.compacting = true;
+    this.persist();
   }
 
   /**
@@ -509,7 +708,9 @@ export class TurnNoteLedger {
    */
   restoreAfterCompaction(): string {
     this.compacting = false;
-    return this.restore(true);
+    const restored = this.restore(true);
+    this.persist();
+    return restored;
   }
 
   /** PostCompact: without a restore, nothing sent survives the summary. */
@@ -517,6 +718,9 @@ export class TurnNoteLedger {
     if (this.compacting) {
       this.pending = [];
       this.committed = EMPTY_STATE;
+      this.compacting = false;
+      this.persist();
+      return;
     }
     this.compacting = false;
   }
@@ -533,7 +737,7 @@ export class TurnNoteLedger {
    * block withdraws it.
    */
   private restore(withdrawOwner: boolean): string {
-    const hadOwnerProfile = this.latest.ownerProfile !== '';
+    const hadOwnerProfile = this.latest.ownerProfileHash !== '';
     const sources =
       this.pending.find((entry) => !entry.answered)?.sources ??
       this.latestSources;
@@ -550,19 +754,30 @@ export class TurnNoteLedger {
         : planned.notes;
     this.committed = {
       ...planned.after,
-      ownerProfile: notes.ownerProfile || planned.after.ownerProfile,
+      ownerProfileHash: notes.ownerProfile
+        ? hashNoteText(notes.ownerProfile)
+        : planned.after.ownerProfileHash,
     };
     return [notes.anchor?.contract ?? '', ...noteBlocks(notes)]
       .filter(Boolean)
       .join('\n\n');
   }
 
-  private clear(sessionId: string | undefined): void {
+  private resetInMemory(sessionId: string | undefined): void {
     this.sessionId = sessionId;
     this.committed = EMPTY_STATE;
     this.pending = [];
     this.resumePoint = undefined;
     this.latestSources = undefined;
     this.compacting = false;
+  }
+
+  private clear(sessionId: string | undefined): void {
+    this.resetInMemory(sessionId);
+    this.persist();
+  }
+
+  private persist(): void {
+    this.store?.save(this.serialize());
   }
 }
