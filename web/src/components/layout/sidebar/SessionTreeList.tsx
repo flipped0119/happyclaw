@@ -190,7 +190,9 @@ export const SessionTreeList = memo(function SessionTreeList({
   };
 
   if (runningOnly && items.length === 0) {
-    return <div ref={containerRef} className="hidden" />;
+    // Keep a 1px observable sentinel so useWorkspaceSessions's
+    // IntersectionObserver still triggers loadAgents for uncached workspaces.
+    return <div ref={containerRef} aria-hidden="true" className="h-px" />;
   }
 
   return (

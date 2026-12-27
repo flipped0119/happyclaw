@@ -1341,7 +1341,7 @@ describe('background tasks status bar, unified dock, panel & Beautiful UI plan c
     expect(refreshBtn().disabled).toBe(true);
     expect(refreshBtn().querySelector('.animate-spin')).not.toBeNull();
 
-    // Resolve initial load -> spinner stops, quiet hint shows 已静默 5m
+    // Resolve initial load -> spinner stops, quiet hint must NOT falsely report task age as silence
     await act(async () => {
       resolveNextFetch!({
         text: 'compiling module A...\n',
@@ -1352,15 +1352,31 @@ describe('background tasks status bar, unified dock, panel & Beautiful UI plan c
     expect(refreshBtn().disabled).toBe(false);
     expect(refreshBtn().querySelector('.animate-spin')).toBeNull();
     expect(
+      document.querySelector('[data-testid="background-output-quiet"]'),
+    ).toBeNull();
+
+    // Advance 65s with unchanged output -> quiet hint appears with 已静默 1m
+    await act(async () => {
+      vi.advanceTimersByTime(65_000);
+    });
+    await act(async () => {
+      resolveNextFetch!({
+        text: 'compiling module A...\n',
+        truncated: false,
+        totalBytes: 22,
+      });
+    });
+    expect(
       document.querySelector('[data-testid="background-output-quiet"]')
         ?.textContent,
-    ).toBe('已静默 5m');
+    ).toBe('已静默 1m');
 
     // Trigger silent 2s background poll -> refresh icon must NOT spin or disable
+    const callsBeforePoll = vi.mocked(api.get).mock.calls.length;
     await act(async () => {
       vi.advanceTimersByTime(2000);
     });
-    expect(api.get).toHaveBeenCalledTimes(2);
+    expect(api.get).toHaveBeenCalledTimes(callsBeforePoll + 1);
     expect(refreshBtn().disabled).toBe(false);
     expect(refreshBtn().querySelector('.animate-spin')).toBeNull();
 

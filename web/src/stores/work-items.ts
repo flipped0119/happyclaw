@@ -139,6 +139,7 @@ export const useWorkItemsStore = create<WorkItemsState>((set, get) => {
       void get()
         .loadDetail(id)
         .catch(() => undefined);
+      return data;
     } finally {
       set((state) => {
         const busy = { ...state.busy };
@@ -239,14 +240,31 @@ export const useWorkItemsStore = create<WorkItemsState>((set, get) => {
       }
     },
 
-    stop: (id) => act(id, 'stop'),
-    approve: (id) => act(id, 'approve'),
+    stop: async (id) => {
+      await act(id, 'stop');
+    },
+    approve: async (id) => {
+      await act(id, 'approve');
+    },
 
     followupItem: async (id, message, steer) => {
       if (get().busy[id]) return false;
       try {
-        await act(id, 'followup', { message, steer });
-        toast.success(steer ? '已插话引导' : '已排队跟进');
+        const res = await act(id, 'followup', { message, steer });
+        const delivery = 'delivery' in res ? res.delivery : undefined;
+        const notice =
+          delivery === 'steered'
+            ? '已插话引导'
+            : delivery === 'waiting'
+              ? '任务正在等待额度恢复，恢复后继续'
+              : delivery === 'started'
+                ? '已唤醒 Worker 处理'
+                : delivery === 'queued'
+                  ? '已排队跟进'
+                  : steer
+                    ? '已插话引导'
+                    : '已排队跟进';
+        toast.success(notice);
         return true;
       } catch (err) {
         toast.error((err as ApiError)?.message || '发送跟进失败');

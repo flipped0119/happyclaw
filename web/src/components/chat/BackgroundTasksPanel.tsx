@@ -258,8 +258,8 @@ function BackgroundTaskDetail({
   const [output, setOutput] = useState<BackgroundTaskOutputTail | null>(null);
   const [manualLoading, setManualLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [lastOutputChangedAt, setLastOutputChangedAt] = useState<number>(
-    () => task.startedAt,
+  const [lastOutputChangedAt, setLastOutputChangedAt] = useState<number | null>(
+    null,
   );
 
   const detailRef = useRef<HTMLDivElement | null>(null);
@@ -307,11 +307,14 @@ function BackgroundTaskDetail({
         if (reqId !== reqIdRef.current) return;
         hasLoadedOnceRef.current = true;
         const cleanedText = sanitizeTerminalOutput(res.text ?? '').text;
-        if (lastObservedTextRef.current === null) {
-          lastObservedTextRef.current = cleanedText;
-        } else if (cleanedText !== lastObservedTextRef.current) {
-          lastObservedTextRef.current = cleanedText;
-          setLastOutputChangedAt(Date.now());
+        if (!res.waiting && !res.missing && !res.binary) {
+          if (lastObservedTextRef.current === null) {
+            lastObservedTextRef.current = cleanedText;
+            setLastOutputChangedAt(Date.now());
+          } else if (cleanedText !== lastObservedTextRef.current) {
+            lastObservedTextRef.current = cleanedText;
+            setLastOutputChangedAt(Date.now());
+          }
         }
         setOutput(res);
         setError(null);
@@ -495,9 +498,13 @@ function BackgroundTaskDetail({
         ? `最后 ${sanitized.lineCount} 行 · ${tailLimitLabel}`
         : `${sanitized.lineCount} 行`
       : null;
-  const quietLabel = running
-    ? formatQuietDuration(Math.max(0, now - lastOutputChangedAt))
-    : null;
+  const quietLabel =
+    running &&
+    canPollShellOutput &&
+    lastOutputChangedAt !== null &&
+    !output?.waiting
+      ? formatQuietDuration(Math.max(0, now - lastOutputChangedAt))
+      : null;
 
   const commandBlock = task.command ? (
     <Collapsible

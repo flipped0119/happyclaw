@@ -553,7 +553,10 @@ export const MessageBubble = memo(
       !settledSteps &&
       !(traceEvents && traceEvents.length > 0);
     const isUser = !message.is_from_me;
-    const isWorkItemInput = isUser && message.source_kind === 'work_item_input';
+    const isWorkReport =
+      isUser &&
+      message.source_kind === 'work_item_input' &&
+      message.id.startsWith('work-report-');
     const presentedContent = getPresentedMessageContent(message);
     // An automation's input names its automation above the bubble.
     const automationOrigin =
@@ -975,7 +978,7 @@ export const MessageBubble = memo(
               className="min-w-0 overflow-hidden [&>div>*:first-child]:!mt-0"
               {...pressToOpenMenu}
             >
-              {isAI || isWorkItemInput ? (
+              {isAI || isWorkReport ? (
                 <FinalMarkdown
                   content={isAI ? bodyContent : presentedContent}
                   groupJid={workspaceJid}
@@ -1021,7 +1024,7 @@ export const MessageBubble = memo(
           {menuButton}
         </MessageContextMenu>
       );
-      if (isWorkItemInput) {
+      if (isWorkReport) {
         return (
           <div
             className="group mb-5 flex justify-start"
