@@ -140,3 +140,78 @@ describe('the new-session dialog in the workspace menu', () => {
     ).not.toBeNull();
   });
 });
+
+describe('workspace archive and custom icon items in the workspace menu', () => {
+  async function openMenuWithOptions(options: {
+    isHome?: boolean;
+    isArchived?: boolean;
+    onToggleArchive?: () => void;
+    onEditIcon?: () => void;
+  }) {
+    useAuthStore.setState({
+      user: { id: 'u1', username: 'owner', role: 'admin' },
+    } as never);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () =>
+      root!.render(
+        <WorkspaceRowMenu
+          group={group}
+          isHome={options.isHome ?? false}
+          isArchived={options.isArchived ?? false}
+          displayName="Dev"
+          actions={{
+            onClearHistory: vi.fn(),
+            onToggleArchive: options.onToggleArchive,
+            onEditIcon: options.onEditIcon,
+          }}
+        />,
+      ),
+    );
+    const trigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Dev的更多操作"]',
+    )!;
+    await act(async () => {
+      trigger.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+      );
+    });
+  }
+
+  test('offers 归档工作区 and 设置图标 on non-home workspaces', async () => {
+    const onToggleArchive = vi.fn();
+    const onEditIcon = vi.fn();
+    await openMenuWithOptions({ onToggleArchive, onEditIcon });
+
+    expect(items()).toEqual(expect.arrayContaining(['设置图标', '归档工作区']));
+    await choose('归档工作区');
+    expect(onToggleArchive).toHaveBeenCalledWith('web:dev');
+  });
+
+  test('switches to 取消归档 when workspace is already archived', async () => {
+    const onToggleArchive = vi.fn();
+    await openMenuWithOptions({ isArchived: true, onToggleArchive });
+
+    expect(items()).toContain('取消归档');
+    expect(items()).not.toContain('归档工作区');
+    await choose('取消归档');
+    expect(onToggleArchive).toHaveBeenCalledWith('web:dev');
+  });
+
+  test('hides archive actions on the home workspace while keeping 设置图标', async () => {
+    const onToggleArchive = vi.fn();
+    const onEditIcon = vi.fn();
+    await openMenuWithOptions({
+      isHome: true,
+      onToggleArchive,
+      onEditIcon,
+    });
+
+    expect(items()).toContain('设置图标');
+    expect(items()).not.toContain('归档工作区');
+    expect(items()).not.toContain('取消归档');
+    await choose('设置图标');
+    expect(onEditIcon).toHaveBeenCalledWith('web:dev');
+  });
+});

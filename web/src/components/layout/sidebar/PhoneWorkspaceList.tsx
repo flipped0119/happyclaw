@@ -11,7 +11,12 @@ import {
 } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AnimatePresence, m } from 'motion/react';
-import { ChevronRight, Folder, Link2, Pin, Timer } from 'lucide-react';
+import { Archive, ChevronRight, Link2, Pin, Timer } from 'lucide-react';
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible';
 import { useNewConversation } from '../../../hooks/useNewConversation';
 import type { NewSessionOptions } from '../../../hooks/useSessionActions';
 import { Spinner } from '@/components/ui/spinner';
@@ -19,7 +24,12 @@ import { cn } from '@/lib/utils';
 import { TeamSessionTag } from '../../team/TeamSessionTag';
 import { isTeamSession } from '../../../lib/team-mode';
 import { useChatStore } from '../../../stores/chat';
-import { useAuthStore } from '../../../stores/auth';
+import { useAuthStore, useIsGuest } from '../../../stores/auth';
+import {
+  setWorkspaceCustomIcon,
+  useSidebarWorkspacePrefs,
+  useWorkspaceCustomIcon,
+} from '../../../lib/sidebar-workspace-prefs';
 import {
   isSessionRunning,
   isWorkspaceRunning,
@@ -59,7 +69,6 @@ import { useLongPress } from '../../../hooks/useLongPress';
 import type { MenuAction } from '../../common/ResponsiveMenu';
 import type { GroupEntry } from '../../../utils/group-utils';
 import {
-  AgentAvatar,
   RowMenu,
   WorkspaceRowMenu,
   profileIdOf,
@@ -67,6 +76,7 @@ import {
   workspaceDisplayName,
   type WorkspaceMenuActions,
 } from './WorkspaceTree';
+import { WorkspaceGlyph, WorkspaceIconPopover } from './WorkspaceIconPicker';
 import {
   RenameSessionDialog,
   useSessionRowActions,
@@ -122,6 +132,9 @@ export function PhoneWorkspaceList({
   const navigate = useNavigate();
   const appearance = useAuthStore((s) => s.appearance);
   const username = useAuthStore((s) => s.user?.username);
+  const isGuest = useIsGuest();
+  const { archivedSet, toggleArchive } = useSidebarWorkspacePrefs();
+  const [archivedOpen, setArchivedOpen] = useState(false);
   // Workspaces are open unless collapsed, and the choice is kept with the
   // desktop tree's.
   const expandedWorkspaces = useShellStore((s) => s.expandedWorkspaces);
@@ -129,12 +142,18 @@ export function PhoneWorkspaceList({
   const revealWorkspace = useShellStore((s) => s.revealWorkspace);
   const { startNewConversation } = useNewConversation();
 
-  const sections = useMemo(() => {
+  const { sections, archivedEntries } = useMemo(() => {
     const pinned: WorkspaceEntry[] = [];
     const primaryRows: WorkspaceEntry[] = [];
     const customRows: WorkspaceEntry[] = [];
-    const add = (rows: WorkspaceEntry[], entry: WorkspaceEntry) =>
+    const archived: WorkspaceEntry[] = [];
+    const add = (rows: WorkspaceEntry[], entry: WorkspaceEntry) => {
+      if (!entry.isHome && archivedSet.has(entry.group.jid)) {
+        archived.push(entry);
+        return;
+      }
       (entry.group.pinned_at && !entry.isHome ? pinned : rows).push(entry);
+    };
     if (primary) {
       const identity = sectionIdentity(primary, appearance, true);
       for (const group of getPrimaryAgentWorkspaceRows(primary)) {
@@ -161,12 +180,15 @@ export function PhoneWorkspaceList({
         });
       }
     }
-    return [
-      { title: '已固定', entries: pinned },
-      { title: '主智能体', entries: primaryRows },
-      { title: '自定义智能体', entries: customRows },
-    ].filter((section) => section.entries.length > 0);
-  }, [primary, custom, appearance, username]);
+    return {
+      sections: [
+        { title: '已固定', entries: pinned },
+        { title: '主智能体', entries: primaryRows },
+        { title: '自定义智能体', entries: customRows },
+      ].filter((section) => section.entries.length > 0),
+      archivedEntries: archived,
+    };
+  }, [primary, custom, appearance, username, archivedSet]);
 
   // `?sessions=1` or a new workspace: open it and bring it into view, once
   // per request. Going back to the list asks for nothing, so the list stays
@@ -176,11 +198,14 @@ export function PhoneWorkspaceList({
   const clearReveal = useShellStore((s) => s.clearPhoneHomeReveal);
   useEffect(() => {
     if (!reveal) return;
-    const entry = sections
-      .flatMap((section) => section.entries)
-      .find((item) => item.group.folder === reveal.folder);
+    const entry =
+      sections
+        .flatMap((section) => section.entries)
+        .find((item) => item.group.folder === reveal.folder) ??
+      archivedEntries.find((item) => item.group.folder === reveal.folder);
     // A new workspace may not be listed yet: wait for it.
     if (!entry) return;
+    if (archivedSet.has(entry.group.jid)) setArchivedOpen(true);
     clearReveal();
     revealWorkspace(entry.group.jid);
     // Not cancelled with the effect: clearing the request re-runs it.
@@ -189,7 +214,14 @@ export function PhoneWorkspaceList({
         ?.querySelector(`[data-phone-workspace="${CSS.escape(reveal.folder)}"]`)
         ?.scrollIntoView({ block: 'start' }),
     );
-  }, [reveal, sections, clearReveal, revealWorkspace]);
+  }, [
+    reveal,
+    sections,
+    archivedEntries,
+    archivedSet,
+    clearReveal,
+    revealWorkspace,
+  ]);
 
   const navigateTo = useStableCallback((to: string) => navigate(to));
   const toggleExpanded = useStableCallback((jid: string, expanded: boolean) =>
@@ -199,9 +231,16 @@ export function PhoneWorkspaceList({
     (group: GroupEntry, options?: NewSessionOptions) =>
       startNewConversation({ target: { jid: group.jid }, create: options }),
   );
+  const handleToggleArchive = useStableCallback((jid: string) => {
+    toggleArchive(jid);
+  });
   const menuActions = useMemo<WorkspaceMenuActions>(
-    () => ({ ...actions, onCreateSession: createWorkspaceSession }),
-    [actions, createWorkspaceSession],
+    () => ({
+      ...actions,
+      onCreateSession: createWorkspaceSession,
+      onToggleArchive: isGuest ? undefined : handleToggleArchive,
+    }),
+    [actions, createWorkspaceSession, isGuest, handleToggleArchive],
   );
 
   return (
@@ -220,12 +259,61 @@ export function PhoneWorkspaceList({
                   expanded={expandedWorkspaces[entry.group.jid] !== false}
                   onExpandedChange={toggleExpanded}
                   menuActions={menuActions}
+                  allowIconPicker={!isGuest}
                   navigate={navigateTo}
                 />
               ))}
             </ul>
           </section>
         ))}
+        {archivedEntries.length > 0 && (
+          <Collapsible
+            open={archivedOpen}
+            onOpenChange={setArchivedOpen}
+            asChild
+          >
+            <section
+              aria-label={`已归档（${archivedEntries.length}）`}
+              data-hc-phone-archived-section
+              className="mt-2 border-t border-surface-border/70"
+            >
+              <CollapsibleTrigger asChild>
+                <button
+                  type="button"
+                  className="flex h-12 w-full cursor-pointer items-center gap-2.5 px-4 text-left text-label font-medium text-faint-foreground outline-none active:bg-surface-hover focus-visible:ring-2 focus-visible:ring-ring/40"
+                >
+                  <Archive className="size-4 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate">
+                    已归档（{archivedEntries.length}）
+                  </span>
+                  <ChevronRight
+                    aria-hidden="true"
+                    className={cn(
+                      'size-4 shrink-0 text-faint-foreground transition-transform duration-150 motion-reduce:transition-none',
+                      archivedOpen && 'rotate-90',
+                    )}
+                  />
+                </button>
+              </CollapsibleTrigger>
+              <CollapsibleContent>
+                <ul className="opacity-85">
+                  {archivedEntries.map((entry) => (
+                    <WorkspaceBlock
+                      key={entry.group.jid}
+                      entry={entry}
+                      isArchived
+                      expanded={expandedWorkspaces[entry.group.jid] === true}
+                      onExpandedChange={toggleExpanded}
+                      menuActions={menuActions}
+                      allowIconPicker={!isGuest}
+                      navigate={navigateTo}
+                    />
+                  ))}
+                </ul>
+              </CollapsibleContent>
+            </section>
+          </Collapsible>
+        )}
       </div>
     </ListPausedContext.Provider>
   );
@@ -233,67 +321,95 @@ export function PhoneWorkspaceList({
 
 const WorkspaceBlock = memo(function WorkspaceBlock({
   entry,
+  isArchived = false,
   expanded,
   onExpandedChange,
   menuActions,
+  allowIconPicker = true,
   navigate,
 }: {
   entry: WorkspaceEntry;
+  isArchived?: boolean;
   expanded: boolean;
   onExpandedChange: (jid: string, expanded: boolean) => void;
   menuActions: WorkspaceMenuActions;
+  allowIconPicker?: boolean;
   navigate: NavigateToPath;
 }) {
   const { group, label, agentName, identity, agentId, isHome } = entry;
   const contentId = useId();
+  const userId = useAuthStore((s) => s.user?.id);
+  const customEmoji = useWorkspaceCustomIcon(group.jid);
+  const [iconPickerOpen, setIconPickerOpen] = useState(false);
   const isRunning = useGroupsStore((s) =>
     isWorkspaceRunning(s.runnerStates, group.jid),
   );
   // Unread replies are counted per workspace, not per session.
   const unread = useChatStore((s) => s.unreadReplies[group.jid] ?? 0);
+  const openIconPicker = useStableCallback(() => setIconPickerOpen(true));
+  const blockMenuActions = useMemo<WorkspaceMenuActions>(
+    () => ({
+      ...menuActions,
+      onEditIcon: allowIconPicker ? openIconPicker : undefined,
+    }),
+    [menuActions, allowIconPicker, openIconPicker],
+  );
 
   return (
     <li className="scroll-mt-14 list-none" data-phone-workspace={group.folder}>
       <div className="flex h-14 items-center gap-1 pr-2 pl-4">
-        <button
-          type="button"
-          onClick={() => onExpandedChange(group.jid, !expanded)}
-          aria-expanded={expanded}
-          aria-controls={contentId}
-          className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+        <WorkspaceIconPopover
+          open={iconPickerOpen}
+          onOpenChange={setIconPickerOpen}
+          workspaceName={label}
+          value={customEmoji}
+          onChange={(emoji) => setWorkspaceCustomIcon(userId, group.jid, emoji)}
+          side="bottom"
+          anchorClassName="flex h-full min-w-0 flex-1"
         >
-          {identity ? (
-            <AgentAvatar identity={identity} touch />
-          ) : (
+          <button
+            type="button"
+            onClick={() => onExpandedChange(group.jid, !expanded)}
+            aria-expanded={expanded}
+            aria-controls={contentId}
+            className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+          >
             <span
               aria-hidden="true"
               className="grid size-6 shrink-0 place-items-center text-faint-foreground"
             >
-              <Folder className="size-5" />
+              <WorkspaceGlyph
+                group={group}
+                customEmoji={customEmoji}
+                identity={identity}
+                expanded={expanded}
+                touch
+                iconSize="md"
+              />
             </span>
-          )}
-          <span className="truncate text-base leading-7 font-medium text-foreground">
-            {label}
-          </span>
-          {agentName && (
-            <span className="max-w-[40%] shrink-0 truncate text-label text-faint-foreground">
-              {agentName}
+            <span className="truncate text-base leading-7 font-medium text-foreground">
+              {label}
             </span>
-          )}
-          {group.pinned_at && !isHome && (
-            <Pin
-              className="size-3.5 shrink-0 text-faint-foreground"
-              aria-label="已固定"
-            />
-          )}
-          <ChevronRight
-            aria-hidden="true"
-            className={cn(
-              'size-4 shrink-0 text-faint-foreground transition-transform duration-150 motion-reduce:transition-none',
-              expanded && 'rotate-90',
+            {agentName && (
+              <span className="max-w-[40%] shrink-0 truncate text-label text-faint-foreground">
+                {agentName}
+              </span>
             )}
-          />
-        </button>
+            {group.pinned_at && !isHome && (
+              <Pin
+                className="size-3.5 shrink-0 text-faint-foreground"
+                aria-label="已固定"
+              />
+            )}
+            <ChevronRight
+              aria-hidden="true"
+              className={cn(
+                'size-4 shrink-0 text-faint-foreground transition-transform duration-150 motion-reduce:transition-none',
+                expanded && 'rotate-90',
+              )}
+            />
+          </button>
+        </WorkspaceIconPopover>
         {isRunning ? (
           <Spinner
             className="size-3.5 shrink-0 text-muted-foreground"
@@ -311,9 +427,10 @@ const WorkspaceBlock = memo(function WorkspaceBlock({
         <WorkspaceRowMenu
           group={group}
           isHome={isHome}
+          isArchived={isArchived}
           displayName={label}
           agentId={agentId}
-          actions={menuActions}
+          actions={blockMenuActions}
           touch
           withCreateSession
         />

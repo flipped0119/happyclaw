@@ -399,6 +399,7 @@ export function ChatPage() {
                 primary={agentPartitions.primary}
                 custom={agentPartitions.custom}
                 currentGroupJid={currentGroup}
+                allowLocalPrefs={!isGuest}
                 onSelect={selectMobileWorkspace}
                 {...workspaceActions}
               />
