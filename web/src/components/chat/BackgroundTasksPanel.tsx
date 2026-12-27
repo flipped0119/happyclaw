@@ -25,6 +25,7 @@ import {
   Copy,
   GitBranch,
   Layers,
+  Plug,
   Radio,
   RefreshCw,
   Terminal,
@@ -45,6 +46,7 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from '@/components/ui/empty';
+import { Input } from '@/components/ui/input';
 import { IconButton } from '@/components/common/IconButton';
 import { PixelLoader } from '@/components/ui/bui/PixelLoader';
 import {
@@ -164,6 +166,7 @@ function formatCompactTokens(tokens: number): string {
 }
 
 function taskKindIcon(taskType: string): typeof Terminal {
+  if (taskType.startsWith('mcp_')) return Plug;
   if (taskType === 'local_bash') return Terminal;
   if (taskType === 'monitor' || taskType.startsWith('monitor_')) return Radio;
   if (taskType === 'local_workflow') return GitBranch;
@@ -886,6 +889,83 @@ function BackgroundTaskDetail({
   );
 }
 
+function WorkerFollowup({ id, busy }: { id: string; busy: boolean }) {
+  const followupItem = useWorkItemsStore((s) => s.followupItem);
+  const [open, setOpen] = useState(false);
+  const [followupText, setFollowupText] = useState('');
+  const trimmed = followupText.trim();
+
+  const close = () => {
+    setFollowupText('');
+    setOpen(false);
+  };
+  const submit = async (steer: boolean) => {
+    if (busy || !trimmed) return;
+    const ok = await followupItem(id, trimmed, steer);
+    if (ok) close();
+  };
+
+  return (
+    <>
+      <Button
+        variant="ghost"
+        size="xs"
+        data-testid="work-item-followup-toggle"
+        aria-expanded={open}
+        disabled={busy}
+        onClick={() => (open ? close() : setOpen(true))}
+      >
+        引导 / 跟进
+      </Button>
+      {open && (
+        <div className="flex min-w-0 basis-full flex-wrap gap-1.5">
+          <Input
+            autoFocus
+            aria-label="引导或跟进内容"
+            className="h-7 text-foreground md:text-caption"
+            data-testid="work-item-followup-input"
+            placeholder="输入引导或跟进内容…"
+            value={followupText}
+            disabled={busy}
+            onChange={(e) => setFollowupText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)
+                return;
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                close();
+              } else if (e.key === 'Enter') {
+                e.preventDefault();
+                void submit(true);
+              }
+            }}
+          />
+          <Button
+            size="xs"
+            data-testid="work-item-followup-steer"
+            disabled={busy || !trimmed}
+            onClick={() => void submit(true)}
+          >
+            插话引导
+          </Button>
+          <Button
+            variant="outline"
+            size="xs"
+            data-testid="work-item-followup-queue"
+            disabled={busy || !trimmed}
+            onClick={() => void submit(false)}
+          >
+            排队跟进
+          </Button>
+          <Button variant="ghost" size="xs" disabled={busy} onClick={close}>
+            取消
+          </Button>
+        </div>
+      )}
+    </>
+  );
+}
+
 function PanelItemRow({
   entry,
   expanded,
@@ -907,7 +987,8 @@ function PanelItemRow({
   const tone = pillToneForStatus(entry.status);
 
   if (workItem) {
-    const stoppable = workItem.status === 'open';
+    const stoppable =
+      workItem.status === 'open' && workItem.origin === 'delegated';
     const openWorker = () => {
       if (!navigate) return;
       openWorkspaceSession(
@@ -964,6 +1045,9 @@ function PanelItemRow({
                 >
                   停止
                 </Button>
+              )}
+              {expanded && stoppable && (
+                <WorkerFollowup id={workItem.id} busy={busy} />
               )}
             </div>
           </div>

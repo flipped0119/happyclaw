@@ -8,6 +8,7 @@ import {
   isDockExpanded,
   reconcileDockExpandState,
   sanitizeTerminalOutput,
+  sdkKindLabel,
   selectDockBackgroundItems,
   selectPanelBackgroundSections,
   summarizeBackgroundItems,
@@ -64,6 +65,13 @@ function sdkTask(
     ...overrides,
   };
 }
+
+test.each(['mcp_task', 'mcp_server_call'])(
+  'labels %s as an MCP task',
+  (taskType) => {
+    expect(sdkKindLabel(taskType)).toBe('MCP 任务');
+  },
+);
 
 describe('background work dock auto-expand threshold (<=2 expanded, >=3 collapsed)', () => {
   test('defaultDockExpanded enforces <=2 expanded and >=3 collapsed', () => {

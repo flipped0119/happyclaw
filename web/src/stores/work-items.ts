@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { toast } from 'sonner';
 import { create } from 'zustand';
 
 import { api, type ApiError } from '../api/client';
@@ -31,7 +32,7 @@ interface WorkItemsState {
   loaded: boolean;
   loading: boolean;
   error: string | null;
-  /** Items with a stop or approve request in flight. */
+  /** Items with an action in flight. */
   busy: Record<string, boolean>;
 
   /** The page: every listed workspace's items and recorded decisions. */
@@ -48,6 +49,11 @@ interface WorkItemsState {
   loadDetail: (id: string) => Promise<void>;
   stop: (id: string) => Promise<void>;
   approve: (id: string) => Promise<void>;
+  followupItem: (
+    id: string,
+    message: string,
+    steer: boolean,
+  ) => Promise<boolean>;
   handleUpdated: (event: WorkItemWsEvent) => void;
 }
 
@@ -114,12 +120,21 @@ export const useWorkItemsStore = create<WorkItemsState>((set, get) => {
         : state.details,
     }));
 
-  const act = async (id: string, action: 'stop' | 'approve') => {
+  const act = async (
+    id: string,
+    action: 'stop' | 'approve' | 'followup',
+    body?: { message: string; steer: boolean },
+  ) => {
     set((state) => ({ busy: { ...state.busy, [id]: true } }));
     try {
-      const data = await api.post<{ item: WorkItemView }>(
-        `/api/work-items/${enc(id)}/${action}`,
-      );
+      const url = `/api/work-items/${enc(id)}/${action}`;
+      const data =
+        body === undefined
+          ? await api.post<{ item: WorkItemView }>(url)
+          : await api.post<{ item: WorkItemView; delivery?: string }>(
+              url,
+              body,
+            );
       putItem(data.item);
       void get()
         .loadDetail(id)
@@ -226,6 +241,18 @@ export const useWorkItemsStore = create<WorkItemsState>((set, get) => {
 
     stop: (id) => act(id, 'stop'),
     approve: (id) => act(id, 'approve'),
+
+    followupItem: async (id, message, steer) => {
+      if (get().busy[id]) return false;
+      try {
+        await act(id, 'followup', { message, steer });
+        toast.success(steer ? '已插话引导' : '已排队跟进');
+        return true;
+      } catch (err) {
+        toast.error((err as ApiError)?.message || '发送跟进失败');
+        return false;
+      }
+    },
 
     handleUpdated: (event) => {
       if (!event?.item?.id) return;

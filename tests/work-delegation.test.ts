@@ -1217,6 +1217,75 @@ describe('the reply route of a report', () => {
   });
 });
 
+describe('followupWorkItem', () => {
+  const actor = { userId: OWNER, isAdmin: false };
+
+  test.each([true, false, undefined])(
+    'answers a blocked worker with steer=%s',
+    async (steer) => {
+      const item = await delegateOk();
+      await report(item, 'blocked', '预算上限是多少？');
+      admission = steer === false ? 'queued' : 'steered';
+      admitModes.length = 0;
+      const result = service.followupWorkItem(item.id, actor, {
+        message: '  一万以内  ',
+        steer,
+      });
+      expect(result).toMatchObject({
+        item: { id: item.id, attention: null, lastReport: 'progress' },
+        delivery: admission,
+      });
+      expect(admitModes).toEqual([steer === false ? undefined : 'steer']);
+      expect(store.listWorkEvents(item.id).at(-1)).toMatchObject({
+        kind: 'input',
+        text: '一万以内',
+      });
+      expect(rows(laneOf(item.agentId)).at(-1)?.content).toBe('一万以内');
+    },
+  );
+
+  test('validates trimmed messages by code point before recording input', async () => {
+    const item = await delegateOk();
+    const send = (message: string) =>
+      service.followupWorkItem(item.id, actor, { message });
+    const events = store.listWorkEvents(item.id);
+    expect(() => send('   ')).toThrow(
+      expect.objectContaining({ status: 400, message: '跟进内容不能为空' }),
+    );
+    expect(() => send('😀'.repeat(4001))).toThrow(
+      expect.objectContaining({
+        status: 400,
+        message: '跟进内容不能超过 4000 字',
+      }),
+    );
+    expect(store.listWorkEvents(item.id)).toEqual(events);
+    expect(send('😀'.repeat(4000)).delivery).toBe('started');
+  });
+
+  test('rejects missing, ended and team items', async () => {
+    const item = await delegateOk();
+    await report(item, 'ready');
+    const team = store.insertWorkItem({
+      ...item,
+      id: 'team-followup',
+      agentId: 'team-followup-worker',
+      sourceMessageId: 'team-followup-source',
+      now: new Date().toISOString(),
+    });
+    const send = (id: string) =>
+      service.followupWorkItem(id, actor, { message: '继续' });
+    expect(() => send('missing')).toThrow(
+      expect.objectContaining({ status: 404 }),
+    );
+    expect(() => send(item.id)).toThrow(
+      expect.objectContaining({ status: 409 }),
+    );
+    expect(() => send(team.id)).toThrow(
+      expect.objectContaining({ status: 400, message: '仅支持对派发任务跟进' }),
+    );
+  });
+});
+
 describe('work_stop and work_followup', () => {
   test('work_stop ends the item, stops its worker and reports stopped', async () => {
     const item = await delegateOk();

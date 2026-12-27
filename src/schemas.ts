@@ -178,6 +178,11 @@ export const AutomationMarkReadSchema = z.object({
   runIds: z.array(z.string().min(1).max(128)).max(500).optional(),
 });
 
+export const WorkItemFollowupBodySchema = z.object({
+  message: z.string(),
+  steer: z.boolean().optional(),
+});
+
 // Team mode (团队模式): a group mount's settings as the owner saves them.
 // `version` is the server's to bump, so the body never carries it.
 

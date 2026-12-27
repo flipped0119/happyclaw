@@ -2,6 +2,7 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { toast } from 'sonner';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
@@ -71,7 +72,12 @@ afterEach(async () => {
   document.body.innerHTML = '';
   vi.clearAllMocks();
   useBackgroundTasksStore.setState({ tasksBySession: {} });
-  useWorkItemsStore.setState({ items: {}, requested: {}, busy: {} });
+  useWorkItemsStore.setState({
+    items: {},
+    details: {},
+    requested: {},
+    busy: {},
+  });
   useAuthStore.setState({ user: null });
   useShellStore.setState({ backgroundPanelRequest: null });
   useChatStore.setState({ agentWaiting: {}, agentStreaming: {} });
@@ -260,6 +266,145 @@ describe('background tasks status bar, unified dock, panel & Beautiful UI plan c
     expect(
       document.querySelector('[data-testid="background-work-dock"]'),
     ).toBeNull();
+  });
+
+  describe('inline worker follow-up', () => {
+    const control = (name: string) =>
+      document.querySelector<HTMLButtonElement>(
+        `[data-testid="work-item-followup-${name}"]`,
+      );
+    const input = () =>
+      document.querySelector<HTMLInputElement>(
+        '[data-testid="work-item-followup-input"]',
+      );
+    const toggleRow = () =>
+      act(async () =>
+        document
+          .querySelector<HTMLButtonElement>(
+            '[data-work-item="wi-1"] button[aria-expanded]',
+          )!
+          .click(),
+      );
+
+    async function renderWorker(item = makeWorkItem(1)) {
+      useWorkItemsStore.setState({
+        items: { [item.id]: item },
+        requested: { 'web:g1': 'recent' },
+      });
+      useBackgroundTasksStore.setState({ tasksBySession: { 'sess-1': [] } });
+      api.get.mockResolvedValue({ item, events: [], subscriptions: [] });
+      api.post.mockResolvedValue({ item });
+      root = createRoot(
+        document.body.appendChild(document.createElement('div')),
+      );
+      await act(async () =>
+        root!.render(
+          <BackgroundTasksPanel
+            groupJid="web:g1"
+            agentId="sess-1"
+            workMode="multi"
+          />,
+        ),
+      );
+      expect(control('toggle')).toBeNull();
+      await toggleRow();
+    }
+
+    async function typeFollowup() {
+      await act(async () => control('toggle')!.click());
+      expect(control('steer')!.disabled).toBe(true);
+      expect(control('queue')!.disabled).toBe(true);
+      await act(async () => {
+        const field = input()!;
+        Object.getOwnPropertyDescriptor(
+          HTMLInputElement.prototype,
+          'value',
+        )!.set!.call(field, '  继续检查  ');
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+
+    async function press(key: string, isComposing = false) {
+      await act(async () => {
+        input()!.dispatchEvent(
+          new KeyboardEvent('keydown', { key, bubbles: true, isComposing }),
+        );
+      });
+    }
+
+    test.each(['Enter', 'steer', 'queue'])(
+      'sends a trimmed message via %s and closes on success',
+      async (action) => {
+        await renderWorker();
+        await typeFollowup();
+        if (action === 'Enter') {
+          await press('Enter', true);
+          expect(api.post).not.toHaveBeenCalled();
+          await press('Enter');
+        } else {
+          await act(async () => control(action)!.click());
+        }
+        const steer = action !== 'queue';
+        expect(api.post).toHaveBeenCalledExactlyOnceWith(
+          '/api/work-items/wi-1/followup',
+          { message: '继续检查', steer },
+        );
+        expect(api.get).toHaveBeenCalledWith('/api/work-items/wi-1');
+        expect(toast.success).toHaveBeenCalledWith(
+          steer ? '已插话引导' : '已排队跟进',
+        );
+        expect(input()).toBeNull();
+      },
+    );
+
+    test('keeps failed input for retry and discards drafts on Escape or collapse', async () => {
+      await renderWorker();
+      await typeFollowup();
+      api.post.mockRejectedValueOnce(new Error('发送失败'));
+      await press('Enter');
+      expect(toast.error).toHaveBeenCalledWith('发送失败');
+      expect(input()!.value).toBe('  继续检查  ');
+      await press('Escape');
+      expect(input()).toBeNull();
+      await typeFollowup();
+      await toggleRow();
+      await toggleRow();
+      expect(input()).toBeNull();
+      await act(async () => control('toggle')!.click());
+      expect(input()!.value).toBe('');
+    });
+
+    test('ended workers have no follow-up action', async () => {
+      await renderWorker(
+        makeWorkItem(1, { status: 'ended', outcome: 'completed' }),
+      );
+      expect(control('toggle')).toBeNull();
+    });
+  });
+
+  test('BackgroundTasksPanel labels native MCP tasks', async () => {
+    useBackgroundTasksStore.setState({
+      tasksBySession: {
+        'sess-1': [
+          {
+            id: 'bg-mcp',
+            taskType: 'mcp_task',
+            title: '整理资料',
+            status: 'running',
+            startedAt: Date.now(),
+            updatedAt: Date.now(),
+            hasOutputFile: false,
+          },
+        ],
+      },
+    });
+    root = createRoot(document.body.appendChild(document.createElement('div')));
+    await act(async () =>
+      root!.render(<BackgroundTasksPanel groupJid="web:g1" agentId="sess-1" />),
+    );
+    expect(
+      document.querySelector('[data-bg-task="bg-mcp"]')?.textContent,
+    ).toContain('MCP 任务');
   });
 
   test('BackgroundTasksPanel lists unified delegated + SDK tasks, collapses >=3 ended items when active tasks exist, and loads bounded tail output', async () => {

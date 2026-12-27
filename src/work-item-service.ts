@@ -2929,7 +2929,40 @@ function handleWorkFollowup(
   if (payload.steer !== undefined && typeof payload.steer !== 'boolean') {
     fail('steer must be a boolean.');
   }
-  const steer = payload.steer === true;
+  const { delivery } = sendWorkerFollowup(
+    item,
+    message,
+    payload.steer === true,
+  );
+  return { delivery };
+}
+
+export function followupWorkItem(
+  id: string,
+  _actor: WorkItemActor,
+  input: { message: string; steer?: boolean },
+): { item: WorkItemView; delivery: WorkFollowupResult['delivery'] } {
+  const item = requireItem(id);
+  if (item.origin !== 'delegated') {
+    throw new WorkItemError('仅支持对派发任务跟进', 400);
+  }
+  if (item.status !== 'open') throw new WorkItemError('工作项已经结束', 409);
+  const message = input.message.trim();
+  if (!message) throw new WorkItemError('跟进内容不能为空', 400);
+  if ([...message].length > DELEGATE_FOLLOWUP_CHAR_LIMIT) {
+    throw new WorkItemError(
+      `跟进内容不能超过 ${DELEGATE_FOLLOWUP_CHAR_LIMIT} 字`,
+      400,
+    );
+  }
+  return sendWorkerFollowup(item, message, input.steer ?? true);
+}
+
+function sendWorkerFollowup(
+  item: WorkItem,
+  message: string,
+  steer: boolean,
+): { item: WorkItemView; delivery: WorkFollowupResult['delivery'] } {
   const eventId = recordWorkEvent({
     workItemId: item.id,
     kind: 'input',
@@ -2953,12 +2986,12 @@ function handleWorkFollowup(
     message,
     steer,
   );
-  broadcast(updated);
+  const view = broadcast(updated);
   // A worker waiting out a usage limit takes no input until the reset.
   const waiting =
     getUsageLimitWait(laneJidOf(item.workspaceJid, item.agentId))?.state ===
     'waiting';
-  return { delivery: waiting ? 'waiting' : (admitted ?? 'queued') };
+  return { item: view, delivery: waiting ? 'waiting' : (admitted ?? 'queued') };
 }
 
 /** Put a follow-up into the session of a delegated item's worker. */

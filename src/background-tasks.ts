@@ -270,6 +270,7 @@ function defaultTitle(
     const firstLine = command.split(/\r?\n/, 1)[0]?.trim();
     if (firstLine) return clip(firstLine, MAX_TITLE_CHARS) || '后台命令';
   }
+  if (taskType.startsWith('mcp_')) return '后台 MCP 任务';
   if (taskType === 'local_bash') return '后台命令';
   if (taskType === 'monitor' || taskType.startsWith('monitor_'))
     return '监视器';
@@ -623,6 +624,7 @@ export function recordBackgroundTaskEvent(
       task.title === '后台命令' ||
       task.title === '后台任务' ||
       task.title === '后台子代理' ||
+      task.title === '后台 MCP 任务' ||
       task.title === 'Task')
   ) {
     task.title = incomingTitle;

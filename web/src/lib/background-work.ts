@@ -140,6 +140,7 @@ export function sdkStatusLabel(
 }
 
 export function sdkKindLabel(taskType: string): string {
+  if (taskType.startsWith('mcp_')) return 'MCP 任务';
   if (taskType === 'local_bash') return '命令';
   if (taskType === 'monitor' || taskType.startsWith('monitor_')) {
     return '监视器';

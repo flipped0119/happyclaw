@@ -13,7 +13,10 @@ import { getGroupsByOwner, getRegisteredGroup } from '../db.js';
 import { canModifyGroup } from '../group-acl.js';
 import { GUEST_READ_ONLY_ERROR } from '../guest-access.js';
 import { authMiddleware } from '../middleware/auth.js';
-import { TeamSettingsBodySchema } from '../schemas.js';
+import {
+  TeamSettingsBodySchema,
+  WorkItemFollowupBodySchema,
+} from '../schemas.js';
 import type { AuthUser, RegisteredGroup } from '../types.js';
 import {
   hasHostExecutionPermission,
@@ -28,6 +31,7 @@ import {
 } from '../route-helpers.js';
 import {
   approveWorkItem,
+  followupWorkItem,
   getWorkItemDetail,
   listTeamMountViews,
   listWorkDecisionsForWorkspace,
@@ -203,6 +207,26 @@ workItemRoutes.post(
     if (!ownedItemDetail(user, id))
       return c.json({ error: ITEM_NOT_FOUND }, 404);
     return c.json({ item: await approveWorkItem(id, actorOf(user)) });
+  }),
+);
+
+workItemRoutes.post(
+  '/work-items/:id/followup',
+  authMiddleware,
+  handle(async (c, user) => {
+    const id = param(c, 'id');
+    if (!ownedItemDetail(user, id))
+      return c.json({ error: ITEM_NOT_FOUND }, 404);
+    const body = await readBody(
+      c,
+      WorkItemFollowupBodySchema,
+      () => new WorkItemError('请求格式不正确', 400),
+    );
+    const result = followupWorkItem(id, actorOf(user), {
+      message: body.message,
+      steer: body.steer ?? true,
+    });
+    return c.json(result);
   }),
 );
 

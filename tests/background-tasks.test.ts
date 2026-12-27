@@ -41,6 +41,24 @@ afterEach(() => {
 });
 
 describe('background task registry', () => {
+  it.each(['mcp_task', 'mcp_tool'])(
+    'replaces the default %s title with a later description',
+    (taskType) => {
+      const task = { taskId: 'background-1', taskType, isBackground: true };
+      const start = recordBackgroundTaskEvent(JID, {
+        ...task,
+        eventType: 'task_start',
+      });
+      expect(start.tasks[0].title).toBe('后台 MCP 任务');
+      const progress = recordBackgroundTaskEvent(JID, {
+        ...task,
+        eventType: 'task_progress',
+        taskDescription: '整理资料',
+      });
+      expect(progress.tasks[0].title).toBe('整理资料');
+    },
+  );
+
   it('tracks detached local_bash lifecycle and never leaks outputFile path', () => {
     const outPath = makeTempFile('bg.output', 'line 1\nline 2\n');
 

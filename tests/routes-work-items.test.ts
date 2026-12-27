@@ -51,6 +51,7 @@ const service = vi.hoisted(() => ({
   listWorkItemViews: vi.fn(),
   getWorkItemDetail: vi.fn(),
   stopWorkItem: vi.fn(),
+  followupWorkItem: vi.fn(),
   approveWorkItem: vi.fn(),
   listWorkDecisionsForWorkspace: vi.fn(),
 }));
@@ -234,6 +235,7 @@ describe('permissions', () => {
   ];
   const itemCalls = (id: string) => [
     ['GET', `/api/work-items/${id}`],
+    ['POST', `/api/work-items/${id}/followup`],
     ['POST', `/api/work-items/${id}/stop`],
     ['POST', `/api/work-items/${id}/approve`],
   ];
@@ -302,6 +304,57 @@ describe('permissions', () => {
     expect(
       (await call('GET', `/api/workspaces/${enc(GROUP)}/team-mounts`)).status,
     ).toBe(404);
+  });
+});
+
+describe('POST /work-items/:id/followup', () => {
+  const url = '/api/work-items/wi-1/followup';
+
+  test.each([true, false, undefined])(
+    'owner follows up with steer=%s',
+    async (steer) => {
+      const result = {
+        item: item({ origin: 'delegated' }),
+        delivery: steer === false ? 'queued' : 'steered',
+      };
+      service.followupWorkItem.mockReturnValue(result);
+      expect(await call('POST', url, { message: '继续', steer })).toEqual({
+        status: 200,
+        body: result,
+      });
+      expect(service.followupWorkItem).toHaveBeenCalledWith(
+        'wi-1',
+        { userId: 'alice', isAdmin: false },
+        { message: '继续', steer: steer ?? true },
+      );
+    },
+  );
+
+  test('rejects malformed input before invoking the service', async () => {
+    for (const body of [
+      {},
+      { message: 1 },
+      { message: '继续', steer: 'yes' },
+    ]) {
+      expect(await call('POST', url, body)).toEqual({
+        status: 400,
+        body: { error: '请求格式不正确' },
+      });
+    }
+    expect(service.followupWorkItem).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ['  ', 400, '跟进内容不能为空'],
+    ['继续', 409, '工作项已经结束'],
+  ] as const)('maps service errors for %s', async (message, status, error) => {
+    service.followupWorkItem.mockImplementation(() => {
+      throw new WorkItemError(error, status);
+    });
+    expect(await call('POST', url, { message })).toEqual({
+      status,
+      body: { error },
+    });
   });
 });
 
