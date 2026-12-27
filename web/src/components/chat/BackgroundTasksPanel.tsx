@@ -57,11 +57,39 @@ import {
   type BackgroundTaskOutputTail,
   type SessionBackgroundTask,
 } from '../../stores/background-tasks';
+import {
+  useChatStore,
+  type StreamingTaskRuntimeState,
+} from '../../stores/chat';
 import { useWorkItemsStore } from '../../stores/work-items';
 import type { WorkMode } from '../../work-items';
 import { confirmWorkItemAction } from '../team/work-item-actions';
+import { SubAgentBody, subAgentHasBody } from './SubAgentCard';
+import { WorkflowRunCard } from './WorkflowRunCard';
 
 const OUTPUT_POLL_MS = 2000;
+
+function isSubagentTaskType(taskType: string): boolean {
+  return (
+    taskType === 'local_agent' ||
+    taskType === 'remote_agent' ||
+    taskType === 'in_process_teammate'
+  );
+}
+
+function isShellOrMonitorTaskType(taskType: string): boolean {
+  return (
+    taskType === 'local_bash' ||
+    taskType === 'monitor' ||
+    taskType.startsWith('monitor_')
+  );
+}
+
+function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M tokens`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k tokens`;
+  return `${tokens} tokens`;
+}
 
 function taskKindIcon(taskType: string): typeof Terminal {
   if (taskType === 'local_bash') return Terminal;
@@ -130,6 +158,12 @@ function BackgroundTaskDetail({
 }) {
   const running = task.status === 'running';
   useTick(running);
+  const subagent = isSubagentTaskType(task.taskType);
+  const shellLike = isShellOrMonitorTaskType(task.taskType);
+  const liveStreamTask = useChatStore(
+    (s) => s.agentStreaming[agentId]?.taskStates[task.id],
+  );
+  const canPollShellOutput = Boolean(task.hasOutputFile || task.hasLiveOutput);
   const [commandExpanded, setCommandExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const [output, setOutput] = useState<BackgroundTaskOutputTail | null>(null);
@@ -140,7 +174,7 @@ function BackgroundTaskDetail({
   const reqIdRef = useRef(0);
 
   const loadOutput = useCallback(async () => {
-    if (!task.hasOutputFile) return;
+    if (!subagent && !canPollShellOutput) return;
     const reqId = ++reqIdRef.current;
     setLoading(true);
     try {
@@ -154,23 +188,26 @@ function BackgroundTaskDetail({
       setError(null);
     } catch {
       if (reqId !== reqIdRef.current) return;
-      setError('无法读取后台任务输出');
+      if (!subagent) setError('无法读取后台任务输出');
     } finally {
       if (reqId === reqIdRef.current) setLoading(false);
     }
-  }, [groupJid, agentId, task.id, task.hasOutputFile]);
+  }, [groupJid, agentId, task.id, subagent, canPollShellOutput]);
 
-  // Poll live while running; when status flips to ended, re-run once to fetch
-  // the final tail output and stop polling.
+  // For shell/monitor tasks: poll live while running, and re-run once on
+  // transition to ended to fetch the final tail.
+  // For subagent tasks: live deltas stream over WebSocket into `liveStreamTask`;
+  // fetch the server-retained trace once on open and once when ended so page
+  // reloads and post-turn inspection always retain the full subagent activity.
   useEffect(() => {
-    if (!task.hasOutputFile) return;
+    if (!subagent && !canPollShellOutput) return;
     let active = true;
     const tick = async () => {
       if (!active) return;
       await loadOutput();
     };
     void tick();
-    if (!running) {
+    if (!running || subagent) {
       return () => {
         active = false;
       };
@@ -182,7 +219,53 @@ function BackgroundTaskDetail({
       active = false;
       window.clearInterval(timer);
     };
-  }, [task.hasOutputFile, running, loadOutput]);
+  }, [subagent, canPollShellOutput, running, loadOutput]);
+
+  const mergedSubagentTask = useMemo<StreamingTaskRuntimeState | null>(() => {
+    if (!subagent) return null;
+    const trace = output?.subagentTrace;
+    const activeTools = liveStreamTask?.activeTools?.length
+      ? liveStreamTask.activeTools
+      : (trace?.activeTools ?? []).map((t) => ({
+          ...t,
+          startTime: task.updatedAt,
+        }));
+    const recentTools =
+      liveStreamTask && liveStreamTask.recentTools.length > 0
+        ? liveStreamTask.recentTools
+        : (trace?.recentTools ?? []).map((r) => ({
+            id: r.id,
+            kind: r.kind,
+            text: r.text,
+            timestamp: task.updatedAt,
+          }));
+    const thinkingTail =
+      liveStreamTask?.thinkingTail || trace?.thinkingTail || '';
+    const textTail =
+      liveStreamTask?.textTail || trace?.finalResult || trace?.textTail || '';
+    return {
+      id: task.id,
+      title: liveStreamTask?.title || task.title,
+      status:
+        task.status === 'running'
+          ? 'running'
+          : task.status === 'completed'
+            ? 'completed'
+            : task.status === 'stopped'
+              ? 'stopped'
+              : 'error',
+      subagentType: liveStreamTask?.subagentType || task.subagentType,
+      taskType: task.taskType,
+      usage: liveStreamTask?.usage || task.usage,
+      latestSummary: liveStreamTask?.latestSummary || task.summary,
+      lastToolName: liveStreamTask?.lastToolName || task.lastToolName,
+      thinkingTail,
+      textTail,
+      activeTools,
+      recentTools,
+      updatedAt: liveStreamTask?.updatedAt ?? task.updatedAt,
+    };
+  }, [subagent, liveStreamTask, output?.subagentTrace, task]);
 
   useEffect(() => {
     const el = outputRef.current;
@@ -205,6 +288,12 @@ function BackgroundTaskDetail({
   const kindLabel = sdkKindLabel(task.taskType);
   const st = statusMeta(task.status);
   const duration = formatDurationSeconds(task.startedAt, task.endedAt);
+  const subagentType = liveStreamTask?.subagentType || task.subagentType;
+  const lastToolName = liveStreamTask?.lastToolName || task.lastToolName;
+  const summaryText = liveStreamTask?.latestSummary || task.summary;
+  const usage = liveStreamTask?.usage || task.usage;
+  const hasSubagentBody =
+    mergedSubagentTask !== null && subAgentHasBody(mergedSubagentTask);
 
   return (
     <div
@@ -232,12 +321,32 @@ function BackgroundTaskDetail({
             <KindIcon className="size-3.5 shrink-0" aria-hidden="true" />
             {kindLabel}
           </span>
-          <span aria-hidden="true">·</span>
-          <span className="tabular-nums">{duration}</span>
-          {task.lastToolName && (
+          {subagentType && (
             <>
               <span aria-hidden="true">·</span>
-              <span className="truncate">{task.lastToolName}</span>
+              <span className="truncate">{subagentType}</span>
+            </>
+          )}
+          <span aria-hidden="true">·</span>
+          <span className="tabular-nums">{duration}</span>
+          {lastToolName && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="truncate">{lastToolName}</span>
+            </>
+          )}
+          {usage && usage.toolUses > 0 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">{usage.toolUses} 次工具</span>
+            </>
+          )}
+          {usage && usage.totalTokens > 0 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">
+                {formatCompactTokens(usage.totalTokens)}
+              </span>
             </>
           )}
         </div>
@@ -288,19 +397,20 @@ function BackgroundTaskDetail({
           </Collapsible>
         )}
 
-        {task.summary && (
+        {summaryText && (
           <div className="rounded-xl bg-surface-raised px-3 py-2 text-caption text-foreground ring-1 ring-surface-border whitespace-pre-wrap break-words">
-            {task.summary}
+            {summaryText}
           </div>
         )}
 
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-caption font-medium text-muted-foreground">
-              实时输出
-              {output?.truncated ? '（仅显示最后 64 KB）' : ''}
-            </span>
-            {task.hasOutputFile && (
+        {task.taskType === 'local_workflow' && liveStreamTask?.workflowRun ? (
+          <WorkflowRunCard run={liveStreamTask.workflowRun} />
+        ) : subagent ? (
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-caption font-medium text-muted-foreground">
+                {running ? '实时活动' : '执行记录'}
+              </span>
               <Button
                 variant="ghost"
                 size="xs"
@@ -312,47 +422,101 @@ function BackgroundTaskDetail({
                 />
                 刷新
               </Button>
+            </div>
+
+            {hasSubagentBody && mergedSubagentTask ? (
+              <div
+                data-testid="background-subagent-stream"
+                className="space-y-2 rounded-xl bg-surface-raised p-3 text-caption ring-1 ring-surface-border [--md-table-bg:var(--surface-raised)]"
+              >
+                <SubAgentBody task={mergedSubagentTask} groupJid={groupJid} />
+              </div>
+            ) : (
+              <Empty className="rounded-xl border border-surface-border bg-surface-raised py-6">
+                <EmptyHeader>
+                  <EmptyDescription>
+                    {running
+                      ? '子代理正在运行，等待工具调用或输出…'
+                      : loading
+                        ? '正在读取执行记录…'
+                        : '暂无子代理执行详情'}
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
             )}
           </div>
-
-          {!task.hasOutputFile ? (
-            <Empty className="rounded-xl border border-surface-border bg-surface-raised py-6">
-              <EmptyHeader>
-                <EmptyDescription>该任务未提供独立输出文件</EmptyDescription>
-              </EmptyHeader>
-            </Empty>
-          ) : error ? (
-            <div className="rounded-xl bg-surface-raised px-3 py-4 text-center text-caption text-error ring-1 ring-surface-border">
-              {error}
+        ) : (
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-caption font-medium text-muted-foreground">
+                实时输出
+                {output?.truncated
+                  ? output.liveSource === 'sdk_control'
+                    ? '（仅显示最后 8 KB）'
+                    : '（仅显示最后 64 KB）'
+                  : ''}
+              </span>
+              {canPollShellOutput && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  disabled={loading}
+                  onClick={() => void loadOutput()}
+                >
+                  <RefreshCw
+                    className={cn('size-3', loading && 'animate-spin')}
+                  />
+                  刷新
+                </Button>
+              )}
             </div>
-          ) : output?.binary ? (
-            <Empty className="rounded-xl border border-surface-border bg-surface-raised py-6">
-              <EmptyHeader>
-                <EmptyDescription>
-                  输出包含二进制内容，无法直接预览
-                </EmptyDescription>
-              </EmptyHeader>
-            </Empty>
-          ) : output?.missing ? (
-            <Empty className="rounded-xl border border-surface-border bg-surface-raised py-6">
-              <EmptyHeader>
-                <EmptyDescription>输出文件尚未生成或已清理</EmptyDescription>
-              </EmptyHeader>
-            </Empty>
-          ) : (
-            <pre
-              ref={outputRef}
-              onScroll={(e) => {
-                const el = e.currentTarget;
-                followBottomRef.current =
-                  el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-              }}
-              className="max-h-96 min-h-32 overflow-auto rounded-xl bg-surface-raised p-3 font-mono text-micro leading-5 text-foreground ring-1 ring-surface-border whitespace-pre-wrap break-words"
-            >
-              {output?.text || (loading ? '正在读取输出…' : '暂无输出')}
-            </pre>
-          )}
-        </div>
+
+            {(!canPollShellOutput && running && shellLike) ||
+            output?.waiting ? (
+              <Empty className="rounded-xl border border-surface-border bg-surface-raised py-6">
+                <EmptyHeader>
+                  <EmptyDescription>正在等待命令输出…</EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ) : !canPollShellOutput ? (
+              <Empty className="rounded-xl border border-surface-border bg-surface-raised py-6">
+                <EmptyHeader>
+                  <EmptyDescription>该任务没有可预览的输出</EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ) : error ? (
+              <div className="rounded-xl bg-surface-raised px-3 py-4 text-center text-caption text-error ring-1 ring-surface-border">
+                {error}
+              </div>
+            ) : output?.binary ? (
+              <Empty className="rounded-xl border border-surface-border bg-surface-raised py-6">
+                <EmptyHeader>
+                  <EmptyDescription>
+                    输出包含二进制内容，无法直接预览
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ) : output?.missing ? (
+              <Empty className="rounded-xl border border-surface-border bg-surface-raised py-6">
+                <EmptyHeader>
+                  <EmptyDescription>输出文件尚未生成或已清理</EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ) : (
+              <pre
+                ref={outputRef}
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  followBottomRef.current =
+                    el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+                }}
+                className="max-h-96 min-h-32 overflow-auto rounded-xl bg-surface-raised p-3 font-mono text-micro leading-5 text-foreground ring-1 ring-surface-border whitespace-pre-wrap break-words"
+              >
+                {output?.text || (loading ? '正在读取输出…' : '暂无输出')}
+              </pre>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -458,7 +622,13 @@ function PanelItemRow({
       subtitle={
         <span className="inline-flex items-center gap-1.5">
           <span>{sdkKindLabel(sdkTask.taskType)}</span>
-          {sdkTask.hasOutputFile && <span>· 可查看输出</span>}
+          {isSubagentTaskType(sdkTask.taskType)
+            ? (sdkTask.status === 'running' || sdkTask.hasSubagentTrace) && (
+                <span>· 可查看活动流</span>
+              )
+            : (sdkTask.hasOutputFile || sdkTask.hasLiveOutput) && (
+                <span>· 可查看输出</span>
+              )}
           {sdkTask.summary && <span>· {sdkTask.summary}</span>}
         </span>
       }

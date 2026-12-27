@@ -25,9 +25,15 @@ import { authMiddleware } from '../middleware/auth.js';
 import { canAccessGroup, canModifyGroup } from '../group-acl.js';
 import { canViewGroup, previewForGuest } from '../guest-access.js';
 import {
+  getSessionBackgroundTaskInternal,
+  isSubagentTaskType,
   listSessionBackgroundTasks,
   readBackgroundTaskOutputTail,
+  readBackgroundTaskSubagentOutput,
+  requestBackgroundTaskLiveOutput,
+  supportsLiveSdkTaskOutput,
 } from '../background-tasks.js';
+import { sessionIpcDir } from '../utils.js';
 import {
   getRegisteredGroup,
   getAllRegisteredGroups,
@@ -2052,17 +2058,71 @@ router.get(
     if (!agent || agent.chat_jid !== jid) {
       return c.json({ error: 'Session not found' }, 404);
     }
-    // Task output files live on the host temp filesystem for Host-mode admin
-    // workspaces; Container-mode workspaces cannot read host paths.
-    if (group.executionMode !== 'host' || user.role !== 'admin') {
-      return c.json({ error: 'Background task output not available' }, 404);
-    }
     const runtimeJid = `${agent.chat_jid}#agent:${agentId}`;
-    const tail = readBackgroundTaskOutputTail(runtimeJid, taskId);
-    if (!tail) {
+    const task = getSessionBackgroundTaskInternal(runtimeJid, taskId);
+    if (!task) {
       return c.json({ error: 'Background task output not available' }, 404);
     }
-    return c.json(tail);
+
+    // Subagent tasks render their own retained activity trace / final report
+    // (works in both Host and Container workspaces without reading host files).
+    if (isSubagentTaskType(task.taskType)) {
+      const subagentOutput = readBackgroundTaskSubagentOutput(
+        runtimeJid,
+        taskId,
+      );
+      if (!subagentOutput) {
+        return c.json({ error: 'Background task output not available' }, 404);
+      }
+      return c.json(subagentOutput);
+    }
+
+    // 1) Host-mode admin workspaces with a recorded temp outputFile can read
+    // the bounded 64 KiB file tail directly (survives runner exit too).
+    const canReadHostFile =
+      group.executionMode === 'host' && user.role === 'admin';
+    if (canReadHostFile && task.outputFile) {
+      const fileTail = readBackgroundTaskOutputTail(runtimeJid, taskId);
+      if (fileTail && !fileTail.missing) {
+        return c.json(fileTail);
+      }
+    }
+
+    // 2) Live SDK `get_task_output` control query over the session IPC channel
+    // (works for both Host and Container workspaces, even before outputFile
+    // exists on disk).
+    if (task.sdkTaskId && supportsLiveSdkTaskOutput(task.taskType)) {
+      const ipcRootDir = sessionIpcDir(group.folder, agentId);
+      const liveTail = await requestBackgroundTaskLiveOutput(
+        ipcRootDir,
+        task.sdkTaskId,
+      );
+      if (liveTail) {
+        return c.json(liveTail);
+      }
+    }
+
+    // 3) Graceful fallback while a shell/Monitor is still running before any
+    // output source is ready.
+    if (task.status === 'running' && supportsLiveSdkTaskOutput(task.taskType)) {
+      return c.json({
+        text: '',
+        truncated: false,
+        totalBytes: 0,
+        waiting: true,
+      });
+    }
+
+    if (canReadHostFile && task.outputFile) {
+      return c.json({
+        text: '',
+        truncated: false,
+        totalBytes: 0,
+        missing: true,
+      });
+    }
+
+    return c.json({ error: 'Background task output not available' }, 404);
   },
 );
 

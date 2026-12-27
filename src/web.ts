@@ -3924,11 +3924,19 @@ export function broadcastStreamEvent(
     }
     return;
   }
-  // A finished sub-agent's answer (up to 16k characters) only feeds the
-  // host's replay checkpoint; the Web never reads it.
-  if (event.taskResult !== undefined) {
+  // Keep host-only fields (taskResult, outputFile, sdkTaskId) for the
+  // server-side background task registry, and strip them before stream events
+  // reach the Web.
+  const rawEventForBackground = event;
+  if (
+    event.taskResult !== undefined ||
+    event.outputFile !== undefined ||
+    event.sdkTaskId !== undefined
+  ) {
     event = { ...event };
     delete event.taskResult;
+    delete event.outputFile;
+    delete event.sdkTaskId;
   }
 
   const jid = normalizeHomeJid(chatJid);
@@ -3944,19 +3952,23 @@ export function broadcastStreamEvent(
     // after the turn that launched it has already settled. Allow terminal
     // notifications for already-tracked tasks to settle the registry even when
     // the stream fence rejects superseded query frames.
-    const lateTaskId = event.taskId || event.toolUseId;
+    const lateTaskId =
+      rawEventForBackground.taskId || rawEventForBackground.toolUseId;
     const isLateTerminalTaskEvent =
-      event.eventType === 'task_notification' ||
-      (event.eventType === 'task_updated' &&
-        typeof event.taskPatch?.status === 'string' &&
-        TERMINAL_TASK_STATUSES.has(event.taskPatch.status));
+      rawEventForBackground.eventType === 'task_notification' ||
+      (rawEventForBackground.eventType === 'task_updated' &&
+        typeof rawEventForBackground.taskPatch?.status === 'string' &&
+        TERMINAL_TASK_STATUSES.has(rawEventForBackground.taskPatch.status));
     if (
       agentId &&
       lateTaskId &&
       isLateTerminalTaskEvent &&
       hasSessionBackgroundTask(snapshotJid, lateTaskId)
     ) {
-      const bgUpdate = recordBackgroundTaskEvent(snapshotJid, event);
+      const bgUpdate = recordBackgroundTaskEvent(
+        snapshotJid,
+        rawEventForBackground,
+      );
       if (bgUpdate.changed) {
         broadcastBackgroundTasksUpdate(jid, agentId, bgUpdate.tasks);
       }
@@ -3972,16 +3984,13 @@ export function broadcastStreamEvent(
     return;
   }
   if (agentId) {
-    const bgUpdate = recordBackgroundTaskEvent(snapshotJid, event);
+    const bgUpdate = recordBackgroundTaskEvent(
+      snapshotJid,
+      rawEventForBackground,
+    );
     if (bgUpdate.changed) {
       broadcastBackgroundTasksUpdate(jid, agentId, bgUpdate.tasks);
     }
-  }
-  // Keep raw host outputFile paths on the server; clients fetch bounded tails
-  // via the owner-only background-tasks output endpoint by taskId.
-  if (event.outputFile !== undefined) {
-    event = { ...event };
-    delete event.outputFile;
   }
   const msg: WsMessageOut = agentId
     ? {

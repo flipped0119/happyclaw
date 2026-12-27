@@ -1561,14 +1561,31 @@ export class StreamEventProcessor {
         typeof message.output_file === 'string' && message.output_file.trim()
           ? message.output_file.trim()
           : undefined;
+      const isMonitorTask =
+        message.task_type === 'monitor' ||
+        (typeof message.task_type === 'string' &&
+          message.task_type.startsWith('monitor_'));
+      const subAgentOwned =
+        this.isSubAgentOwnedTask(message) ||
+        typeof message.parent_task_id === 'string';
+      const isAmbientOrSkipped =
+        message.skip_transcript === true || message.ambient === true;
       const isBgTask =
-        this.taskRanInBackground.get(message.task_id) === true ||
-        this.backgroundTaskToolUseIds.has(effectiveToolUseId) ||
-        message.task_type === 'local_bash';
+        !subAgentOwned &&
+        !isAmbientOrSkipped &&
+        (this.taskRanInBackground.get(message.task_id) === true ||
+          this.backgroundTaskToolUseIds.has(effectiveToolUseId) ||
+          message.task_type === 'local_workflow' ||
+          isMonitorTask);
+      const sdkTaskId =
+        typeof message.task_id === 'string' && message.task_id
+          ? message.task_id
+          : undefined;
       this.emitStreamEvent({
         eventType: 'task_start',
         agentScope: 'task',
         taskId: effectiveToolUseId,
+        ...(sdkTaskId ? { sdkTaskId } : {}),
         toolUseId: effectiveToolUseId,
         taskDescription: desc,
         summary: message.summary,
@@ -1577,7 +1594,7 @@ export class StreamEventProcessor {
         workflowName: message.workflow_name,
         subagentType: message.subagent_type,
         ...(outputFile ? { outputFile } : {}),
-        ...(isBgTask ? { isBackground: true } : {}),
+        isBackground: isBgTask,
         ...(bashCommand ? { toolInput: { command: bashCommand } } : {}),
         displayLevel: message.skip_transcript ? 'detail' : 'primary',
       });
@@ -1604,10 +1621,15 @@ export class StreamEventProcessor {
       if (workflowRun) {
         this.workflowRunsByToolUseId.set(effectiveToolUseId, workflowRun);
       }
+      const sdkTaskId =
+        typeof message.task_id === 'string' && message.task_id
+          ? message.task_id
+          : undefined;
       this.emitStreamEvent({
         eventType: 'task_progress',
         agentScope: 'task',
         taskId: effectiveToolUseId,
+        ...(sdkTaskId ? { sdkTaskId } : {}),
         toolUseId: effectiveToolUseId,
         taskDescription: message.description,
         summary: message.summary,
@@ -1642,11 +1664,30 @@ export class StreamEventProcessor {
           `task_updated:${patchStatus}`,
         );
       }
+      const sdkTaskId =
+        typeof message.task_id === 'string' && message.task_id
+          ? message.task_id
+          : undefined;
+      const subAgentOwned =
+        pending?.launchedBySubAgent === true ||
+        message.owned_by_subagent === true;
+      const becameBackground =
+        message.patch?.is_backgrounded === true && !subAgentOwned;
+      const bashCommand = this.bashCommandsByToolUseId.get(effectiveToolUseId);
       this.emitStreamEvent({
         eventType: 'task_updated',
         agentScope: 'task',
         taskId: effectiveToolUseId,
+        ...(sdkTaskId ? { sdkTaskId } : {}),
         toolUseId: effectiveToolUseId,
+        ...(pending?.taskType ? { taskType: pending.taskType } : {}),
+        ...(pending?.description
+          ? { taskDescription: pending.description }
+          : {}),
+        ...(becameBackground ? { isBackground: true } : {}),
+        ...(becameBackground && bashCommand
+          ? { toolInput: { command: bashCommand } }
+          : {}),
         taskPatch: message.patch,
         summary: message.patch?.error || message.patch?.description,
         displayLevel: 'detail',
@@ -1969,7 +2010,17 @@ export class StreamEventProcessor {
    * Returns true if the message was handled as a sub-agent message.
    */
   processSubAgentMessage(message: any): boolean {
-    const msgParentToolUseId = message.parent_tool_use_id ?? null;
+    const rawParentId = message.parent_tool_use_id ?? null;
+    const mappedAgentTaskId =
+      typeof message.agent_id === 'string' && message.agent_id
+        ? this.sdkTaskIdToToolUseId.get(message.agent_id)
+        : undefined;
+    const msgParentToolUseId =
+      (rawParentId && this.taskToolUseIds.has(rawParentId)
+        ? rawParentId
+        : null) ??
+      mappedAgentTaskId ??
+      rawParentId;
     if (msgParentToolUseId && message.type === 'assistant') {
       const content = message.message?.content;
       if (Array.isArray(content)) {
@@ -2242,11 +2293,12 @@ export class StreamEventProcessor {
           streamEvent: { eventType: 'todo_update', todos },
         });
       }
-      if (!isError && toolName === 'Bash') {
+      if (!isError && (toolName === 'Bash' || toolName === 'Monitor')) {
         this.emitBackgroundBashLaunchFromResult(
           block.tool_use_id,
           block.content,
           structured,
+          toolName,
         );
       }
       this.toolCalls.delete(block.tool_use_id);
@@ -2308,7 +2360,7 @@ export class StreamEventProcessor {
       if (block?.type !== 'tool_use' || !block.id || !block.name) continue;
       const taskUpdate = block.name === 'TaskUpdate' ? block.input : undefined;
       if (
-        block.name === 'Bash' &&
+        (block.name === 'Bash' || block.name === 'Monitor') &&
         block.input &&
         typeof block.input === 'object' &&
         typeof (block.input as Record<string, unknown>).command === 'string'
@@ -2482,6 +2534,7 @@ export class StreamEventProcessor {
             toolUseId: block.id,
             toolName: 'Workflow',
             taskType: 'local_workflow',
+            isBackground: true,
             workflowName: workflowRun.workflowName,
             taskDescription: workflowRun.summary,
             workflowRun,
@@ -2608,6 +2661,9 @@ export class StreamEventProcessor {
         eventType: 'task_notification',
         agentScope: 'task',
         taskId: effectiveToolUseId,
+        ...(typeof message.task_id === 'string' && message.task_id
+          ? { sdkTaskId: message.task_id }
+          : {}),
         toolUseId: effectiveToolUseId,
         taskStatus: message.status,
         taskSummary: message.summary,
@@ -3024,6 +3080,7 @@ export class StreamEventProcessor {
     toolUseId: string,
     content: unknown,
     structured: unknown,
+    toolName: 'Bash' | 'Monitor' = 'Bash',
   ): void {
     const rawText = extractPlainTextFromToolContent(content);
     const structuredObj =
@@ -3031,12 +3088,21 @@ export class StreamEventProcessor {
         ? (structured as Record<string, unknown>)
         : undefined;
     const structuredTaskId =
-      typeof structuredObj?.backgroundTaskId === 'string'
+      toolName === 'Bash' && typeof structuredObj?.backgroundTaskId === 'string'
         ? structuredObj.backgroundTaskId.trim()
         : undefined;
-    const anchoredTextMatch = rawText
-      .trimStart()
-      .match(/^Command running in background with ID:\s*([A-Za-z0-9_-]+)/i);
+    const anchoredTextMatch =
+      toolName === 'Monitor'
+        ? rawText.match(/^Monitor started \(task:?\s*([A-Za-z0-9_-]+)/im)
+        : rawText.match(
+            /^Command running in background with ID:?\s*([A-Za-z0-9_-]+)/im,
+          ) ||
+          rawText.match(
+            /^Command\b[^\n]*?moved to the background \(ID:\s*([A-Za-z0-9_-]+)\)/im,
+          ) ||
+          rawText.match(
+            /^Command\b[^\n]*?manually backgrounded by user with ID:?\s*([A-Za-z0-9_-]+)/im,
+          );
     const sdkTaskId = structuredTaskId || anchoredTextMatch?.[1];
     // Require a real background task ID (structured SDK field or anchored
     // Claude Code background-launch banner) so arbitrary foreground stdout
@@ -3062,8 +3128,9 @@ export class StreamEventProcessor {
       eventType: 'task_updated',
       agentScope: 'task',
       taskId: toolUseId,
+      sdkTaskId,
       toolUseId,
-      taskType: 'local_bash',
+      taskType: toolName === 'Monitor' ? 'monitor' : 'local_bash',
       isBackground: true,
       taskPatch: { is_backgrounded: true },
       ...(outputFile ? { outputFile } : {}),

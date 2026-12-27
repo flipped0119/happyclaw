@@ -7,9 +7,26 @@ export type SessionBackgroundTaskStatus =
   | 'failed'
   | 'stopped';
 
+export interface BackgroundTaskSubagentTool {
+  toolUseId: string;
+  toolName: string;
+  skillName?: string;
+  toolInputSummary?: string;
+  elapsedSeconds?: number;
+}
+
+export interface BackgroundTaskSubagentTrace {
+  activeTools: BackgroundTaskSubagentTool[];
+  recentTools: Array<{ id: string; text: string; kind: 'tool' | 'skill' }>;
+  thinkingTail: string;
+  textTail: string;
+  finalResult?: string;
+}
+
 export interface SessionBackgroundTask {
   id: string;
   taskType: string;
+  subagentType?: string;
   title: string;
   command?: string;
   status: SessionBackgroundTaskStatus;
@@ -18,6 +35,8 @@ export interface SessionBackgroundTask {
   endedAt?: number;
   summary?: string;
   hasOutputFile: boolean;
+  hasLiveOutput?: boolean;
+  hasSubagentTrace?: boolean;
   lastToolName?: string;
   usage?: {
     totalTokens: number;
@@ -32,6 +51,9 @@ export interface BackgroundTaskOutputTail {
   totalBytes: number;
   missing?: boolean;
   binary?: boolean;
+  waiting?: boolean;
+  liveSource?: 'file' | 'sdk_control';
+  subagentTrace?: BackgroundTaskSubagentTrace;
 }
 
 export const EMPTY_BACKGROUND_TASKS: SessionBackgroundTask[] = [];

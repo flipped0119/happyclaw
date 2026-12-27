@@ -235,6 +235,12 @@ function UnifiedDockRow({
       .getState()
       .requestBackgroundPanel(groupJid, sessionId, sdkTask.id);
 
+  const isSubagentOrWorkflow =
+    sdkTask.taskType === 'local_agent' ||
+    sdkTask.taskType === 'remote_agent' ||
+    sdkTask.taskType === 'in_process_teammate' ||
+    sdkTask.taskType === 'local_workflow';
+
   return (
     <TaskRowItem
       data-bg-dock-item={entry.key}
@@ -253,7 +259,7 @@ function UnifiedDockRow({
       onSelect={openOutput}
       actions={
         <Button variant="ghost" size="xs" onClick={openOutput}>
-          输出
+          {isSubagentOrWorkflow ? '查看' : '输出'}
         </Button>
       }
     />

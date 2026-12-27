@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -9,9 +10,26 @@ export type BackgroundTaskStatus =
   | 'failed'
   | 'stopped';
 
+export interface BackgroundTaskSubagentTool {
+  toolUseId: string;
+  toolName: string;
+  skillName?: string;
+  toolInputSummary?: string;
+  elapsedSeconds?: number;
+}
+
+export interface BackgroundTaskSubagentTrace {
+  activeTools: BackgroundTaskSubagentTool[];
+  recentTools: Array<{ id: string; text: string; kind: 'tool' | 'skill' }>;
+  thinkingTail: string;
+  textTail: string;
+  finalResult?: string;
+}
+
 export interface PublicBackgroundTask {
   id: string;
   taskType: string;
+  subagentType?: string;
   title: string;
   command?: string;
   status: BackgroundTaskStatus;
@@ -20,6 +38,8 @@ export interface PublicBackgroundTask {
   endedAt?: number;
   summary?: string;
   hasOutputFile: boolean;
+  hasLiveOutput?: boolean;
+  hasSubagentTrace?: boolean;
   lastToolName?: string;
   usage?: {
     totalTokens: number;
@@ -30,6 +50,8 @@ export interface PublicBackgroundTask {
 
 interface InternalBackgroundTask extends PublicBackgroundTask {
   outputFile?: string;
+  sdkTaskId?: string;
+  subagentTrace?: BackgroundTaskSubagentTrace;
 }
 
 export interface BackgroundTaskOutputTail {
@@ -38,6 +60,9 @@ export interface BackgroundTaskOutputTail {
   totalBytes: number;
   missing?: boolean;
   binary?: boolean;
+  waiting?: boolean;
+  liveSource?: 'file' | 'sdk_control';
+  subagentTrace?: BackgroundTaskSubagentTrace;
 }
 
 const MAX_TASKS_PER_SESSION = 30;
@@ -46,6 +71,13 @@ const MAX_COMMAND_CHARS = 4000;
 const MAX_SUMMARY_CHARS = 500;
 const MAX_TITLE_CHARS = 200;
 const DEFAULT_TAIL_BYTES = 65_536;
+const MAX_SUBAGENT_TEXT_TAIL = 8_000;
+const MAX_SUBAGENT_THINKING_TAIL = 4_000;
+const MAX_SUBAGENT_FINAL_RESULT = 16_000;
+const MAX_SUBAGENT_ACTIVE_TOOLS = 10;
+const MAX_SUBAGENT_RECENT_TOOLS = 20;
+const SAFE_SDK_TASK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const TASK_OUTPUT_IPC_SUBDIR = 'task-output';
 
 export const TERMINAL_TASK_STATUSES = new Set([
   'completed',
@@ -55,7 +87,26 @@ export const TERMINAL_TASK_STATUSES = new Set([
   'aborted',
 ]);
 
+const SUBAGENT_TASK_TYPES = new Set([
+  'local_agent',
+  'remote_agent',
+  'in_process_teammate',
+]);
+
 const sessionTasks = new Map<string, Map<string, InternalBackgroundTask>>();
+let recentToolSeq = 0;
+
+export function isSubagentTaskType(taskType: string): boolean {
+  return SUBAGENT_TASK_TYPES.has(taskType);
+}
+
+export function supportsLiveSdkTaskOutput(taskType: string): boolean {
+  return (
+    taskType === 'local_bash' ||
+    taskType === 'monitor' ||
+    taskType.startsWith('monitor_')
+  );
+}
 
 function allowedOutputTempRoots(): string[] {
   const candidates = [os.tmpdir(), '/tmp', '/private/tmp'];
@@ -118,10 +169,27 @@ function mapTerminalStatus(
   return 'failed';
 }
 
+function traceHasContent(
+  trace: BackgroundTaskSubagentTrace | undefined,
+): boolean {
+  if (!trace) return false;
+  return (
+    trace.activeTools.length > 0 ||
+    trace.recentTools.length > 0 ||
+    trace.thinkingTail.length > 0 ||
+    trace.textTail.length > 0 ||
+    Boolean(trace.finalResult)
+  );
+}
+
 function toPublic(task: InternalBackgroundTask): PublicBackgroundTask {
+  const hasLiveOutput =
+    Boolean(task.sdkTaskId) && supportsLiveSdkTaskOutput(task.taskType);
+  const hasSubagentTrace = traceHasContent(task.subagentTrace);
   return {
     id: task.id,
     taskType: task.taskType,
+    ...(task.subagentType ? { subagentType: task.subagentType } : {}),
     title: task.title,
     ...(task.command ? { command: task.command } : {}),
     status: task.status,
@@ -130,6 +198,8 @@ function toPublic(task: InternalBackgroundTask): PublicBackgroundTask {
     ...(task.endedAt !== undefined ? { endedAt: task.endedAt } : {}),
     ...(task.summary ? { summary: task.summary } : {}),
     hasOutputFile: Boolean(task.outputFile),
+    ...(hasLiveOutput ? { hasLiveOutput: true } : {}),
+    ...(hasSubagentTrace ? { hasSubagentTrace: true } : {}),
     ...(task.lastToolName ? { lastToolName: task.lastToolName } : {}),
     ...(task.usage ? { usage: task.usage } : {}),
   };
@@ -182,6 +252,10 @@ function clip(value: string | undefined, max: number): string | undefined {
   return trimmed.length > max ? `${trimmed.slice(0, max - 1)}…` : trimmed;
 }
 
+function tailText(value: string, max: number): string {
+  return value.length > max ? value.slice(value.length - max) : value;
+}
+
 function defaultTitle(
   taskType: string,
   command: string | undefined,
@@ -200,7 +274,42 @@ function defaultTitle(
   if (taskType === 'monitor' || taskType.startsWith('monitor_'))
     return '监视器';
   if (taskType === 'local_workflow') return '工作流';
+  if (isSubagentTaskType(taskType)) return '后台子代理';
   return '后台任务';
+}
+
+function ensureSubagentTrace(
+  task: InternalBackgroundTask,
+): BackgroundTaskSubagentTrace {
+  if (!task.subagentTrace) {
+    task.subagentTrace = {
+      activeTools: [],
+      recentTools: [],
+      thinkingTail: '',
+      textTail: '',
+    };
+  }
+  return task.subagentTrace;
+}
+
+function cloneSubagentTrace(
+  trace: BackgroundTaskSubagentTrace | undefined,
+): BackgroundTaskSubagentTrace {
+  if (!trace) {
+    return {
+      activeTools: [],
+      recentTools: [],
+      thinkingTail: '',
+      textTail: '',
+    };
+  }
+  return {
+    activeTools: trace.activeTools.map((t) => ({ ...t })),
+    recentTools: trace.recentTools.map((r) => ({ ...r })),
+    thinkingTail: trace.thinkingTail,
+    textTail: trace.textTail,
+    ...(trace.finalResult ? { finalResult: trace.finalResult } : {}),
+  };
 }
 
 export function listSessionBackgroundTasks(
@@ -218,18 +327,176 @@ export function hasSessionBackgroundTask(
   return Boolean(sessionTasks.get(runtimeJid)?.has(taskId));
 }
 
+export function getSessionBackgroundTaskInternal(
+  runtimeJid: string,
+  taskId: string,
+): {
+  id: string;
+  taskType: string;
+  status: BackgroundTaskStatus;
+  outputFile?: string;
+  sdkTaskId?: string;
+  hasSubagentTrace: boolean;
+} | null {
+  const task = sessionTasks.get(runtimeJid)?.get(taskId);
+  if (!task) return null;
+  return {
+    id: task.id,
+    taskType: task.taskType,
+    status: task.status,
+    ...(task.outputFile ? { outputFile: task.outputFile } : {}),
+    ...(task.sdkTaskId ? { sdkTaskId: task.sdkTaskId } : {}),
+    hasSubagentTrace: traceHasContent(task.subagentTrace),
+  };
+}
+
+export function readBackgroundTaskSubagentOutput(
+  runtimeJid: string,
+  taskId: string,
+): BackgroundTaskOutputTail | null {
+  const task = sessionTasks.get(runtimeJid)?.get(taskId);
+  if (!task) return null;
+  const trace = cloneSubagentTrace(task.subagentTrace);
+  const text = trace.finalResult || trace.textTail || '';
+  return {
+    text,
+    truncated: false,
+    totalBytes: Buffer.byteLength(text, 'utf8'),
+    subagentTrace: trace,
+  };
+}
+
+function recordSubagentStreamEvent(
+  map: Map<string, InternalBackgroundTask>,
+  event: StreamEvent,
+  now: number,
+): boolean {
+  const parentId = event.parentToolUseId;
+  if (!parentId) return false;
+  const task = map.get(parentId);
+  if (!task) return false;
+
+  const trace = ensureSubagentTrace(task);
+  if (event.eventType === 'text_delta' && event.text) {
+    trace.textTail = tailText(
+      trace.textTail + event.text,
+      MAX_SUBAGENT_TEXT_TAIL,
+    );
+    task.updatedAt = now;
+    return true;
+  }
+  if (event.eventType === 'thinking_delta' && event.text) {
+    trace.thinkingTail = tailText(
+      trace.thinkingTail + event.text,
+      MAX_SUBAGENT_THINKING_TAIL,
+    );
+    task.updatedAt = now;
+    return true;
+  }
+  if (event.eventType === 'tool_use_start') {
+    const toolUseId = event.toolUseId || `subtool-${++recentToolSeq}`;
+    const toolName = event.toolName || 'unknown';
+    const nextTool: BackgroundTaskSubagentTool = {
+      toolUseId,
+      toolName,
+      ...(event.skillName ? { skillName: event.skillName } : {}),
+      ...(event.toolInputSummary
+        ? { toolInputSummary: event.toolInputSummary }
+        : {}),
+    };
+    const idx = trace.activeTools.findIndex((t) => t.toolUseId === toolUseId);
+    if (idx >= 0) {
+      trace.activeTools[idx] = { ...trace.activeTools[idx], ...nextTool };
+    } else {
+      trace.activeTools = [
+        ...trace.activeTools.slice(-(MAX_SUBAGENT_ACTIVE_TOOLS - 1)),
+        nextTool,
+      ];
+    }
+    const label = `${event.skillName ? `技能 ${event.skillName}` : `工具 ${toolName}`}${event.toolInputSummary ? ` (${event.toolInputSummary})` : ''}`;
+    trace.recentTools = [
+      ...trace.recentTools.slice(-(MAX_SUBAGENT_RECENT_TOOLS - 1)),
+      {
+        id: `rt-${++recentToolSeq}`,
+        kind: event.skillName ? 'skill' : 'tool',
+        text: label,
+      },
+    ];
+    task.lastToolName = toolName;
+    task.updatedAt = now;
+    return true;
+  }
+  if (event.eventType === 'tool_use_end') {
+    if (event.toolUseId) {
+      const ended = trace.activeTools.find(
+        (t) => t.toolUseId === event.toolUseId,
+      );
+      trace.activeTools = trace.activeTools.filter(
+        (t) => t.toolUseId !== event.toolUseId,
+      );
+      const label = ended?.toolName || event.toolName || event.toolUseId;
+      trace.recentTools = [
+        ...trace.recentTools.slice(-(MAX_SUBAGENT_RECENT_TOOLS - 1)),
+        {
+          id: `rt-${++recentToolSeq}`,
+          kind: 'tool',
+          text: `✓ ${label}`,
+        },
+      ];
+    }
+    task.updatedAt = now;
+    return true;
+  }
+  if (event.eventType === 'tool_progress' && event.toolUseId) {
+    trace.activeTools = trace.activeTools.map((t) =>
+      t.toolUseId === event.toolUseId
+        ? {
+            ...t,
+            ...(event.elapsedSeconds !== undefined
+              ? { elapsedSeconds: event.elapsedSeconds }
+              : {}),
+            ...(event.toolInputSummary
+              ? { toolInputSummary: event.toolInputSummary }
+              : {}),
+          }
+        : t,
+    );
+    task.updatedAt = now;
+    return true;
+  }
+  return false;
+}
+
 /**
  * Update the per-session background task registry from an agent StreamEvent.
- * Tracks all SDK task lifecycle events (`task_start`, `task_progress`,
- * `task_updated`, `task_notification`) so background commands (`local_bash`),
- * monitors, sub-agents and workflows remain observable across turn settlement
- * and page reloads.
+ * Tracks truly background SDK tasks (`task_start`, `task_progress`,
+ * `task_updated`, `task_notification`) while ignoring foreground-only commands
+ * and sub-agents (`isBackground === false`). Also retains bounded subagent
+ * streaming traces silently (without triggering extra WS list broadcasts) so
+ * right-sidebar subagent details survive turn completion and page reloads.
  */
 export function recordBackgroundTaskEvent(
   runtimeJid: string,
   event: StreamEvent,
   now = Date.now(),
 ): { changed: boolean; tasks: PublicBackgroundTask[] } {
+  // Capture live subagent text/thinking/tool deltas into the tracked task's
+  // bounded trace without broadcasting `background_tasks_updated` per token.
+  if (
+    event.parentToolUseId &&
+    (event.eventType === 'text_delta' ||
+      event.eventType === 'thinking_delta' ||
+      event.eventType === 'tool_use_start' ||
+      event.eventType === 'tool_use_end' ||
+      event.eventType === 'tool_progress')
+  ) {
+    const map = sessionTasks.get(runtimeJid);
+    if (map) {
+      recordSubagentStreamEvent(map, event, now);
+    }
+    return { changed: false, tasks: [] };
+  }
+
   if (
     event.eventType !== 'task_start' &&
     event.eventType !== 'task_progress' &&
@@ -244,19 +511,71 @@ export function recordBackgroundTaskEvent(
     return { changed: false, tasks: listSessionBackgroundTasks(runtimeJid) };
   }
 
-  let map = sessionTasks.get(runtimeJid);
+  const existingMap = sessionTasks.get(runtimeJid);
+  const existing = existingMap?.get(taskId);
+
+  // Guard against foreground-only tasks entering the background task list:
+  // - Foreground `task_start` (`isBackground === false`, or early bare
+  //   `content_block_start` before `task_started` sets `taskType`/`isBackground`)
+  // - `task_progress` for an untracked (foreground) task
+  // - `task_updated` for an untracked task unless it explicitly moves to background
+  // - `task_notification` for an untracked foreground task (`isBackground !== true`)
+  if (!existing) {
+    if (event.eventType === 'task_start') {
+      if (event.isBackground === false) {
+        return {
+          changed: false,
+          tasks: listSessionBackgroundTasks(runtimeJid),
+        };
+      }
+      if (event.isBackground !== true && !event.taskType) {
+        return {
+          changed: false,
+          tasks: listSessionBackgroundTasks(runtimeJid),
+        };
+      }
+    } else if (event.eventType === 'task_progress') {
+      return { changed: false, tasks: listSessionBackgroundTasks(runtimeJid) };
+    } else if (event.eventType === 'task_updated') {
+      const movedToBg =
+        event.isBackground === true ||
+        event.taskPatch?.is_backgrounded === true;
+      const isTerminal =
+        typeof event.taskPatch?.status === 'string' &&
+        TERMINAL_TASK_STATUSES.has(event.taskPatch.status);
+      if (!movedToBg || isTerminal) {
+        return {
+          changed: false,
+          tasks: listSessionBackgroundTasks(runtimeJid),
+        };
+      }
+    } else if (event.eventType === 'task_notification') {
+      if (event.isBackground !== true) {
+        return {
+          changed: false,
+          tasks: listSessionBackgroundTasks(runtimeJid),
+        };
+      }
+    }
+  }
+
+  let map = existingMap;
   if (!map) {
     map = new Map();
     sessionTasks.set(runtimeJid, map);
   }
 
-  const existing = map.get(taskId);
   const command = extractCommand(event) ?? existing?.command;
   const taskType = event.taskType || existing?.taskType || 'unknown';
   const outputFile =
     (typeof event.outputFile === 'string' && event.outputFile.trim()
       ? event.outputFile.trim()
       : undefined) ?? existing?.outputFile;
+  const sdkTaskId =
+    (typeof event.sdkTaskId === 'string' &&
+    SAFE_SDK_TASK_ID_RE.test(event.sdkTaskId.trim())
+      ? event.sdkTaskId.trim()
+      : undefined) ?? existing?.sdkTaskId;
 
   let task: InternalBackgroundTask;
   if (existing) {
@@ -265,6 +584,7 @@ export function recordBackgroundTaskEvent(
     task = {
       id: taskId,
       taskType,
+      ...(event.subagentType ? { subagentType: event.subagentType } : {}),
       title: defaultTitle(taskType, command, event),
       ...(command ? { command } : {}),
       status: 'running',
@@ -272,11 +592,15 @@ export function recordBackgroundTaskEvent(
       updatedAt: now,
       hasOutputFile: Boolean(outputFile),
       ...(outputFile ? { outputFile } : {}),
+      ...(sdkTaskId ? { sdkTaskId } : {}),
     };
   }
 
   if (event.taskType && (!existing || existing.taskType === 'unknown')) {
     task.taskType = event.taskType;
+  }
+  if (event.subagentType && !task.subagentType) {
+    task.subagentType = event.subagentType;
   }
   if (command && !task.command) {
     task.command = command;
@@ -284,6 +608,9 @@ export function recordBackgroundTaskEvent(
   if (outputFile) {
     task.outputFile = outputFile;
     task.hasOutputFile = true;
+  }
+  if (sdkTaskId) {
+    task.sdkTaskId = sdkTaskId;
   }
   const incomingTitle = clip(
     event.taskDescription || event.workflowName,
@@ -295,6 +622,7 @@ export function recordBackgroundTaskEvent(
     (!existing ||
       task.title === '后台命令' ||
       task.title === '后台任务' ||
+      task.title === '后台子代理' ||
       task.title === 'Task')
   ) {
     task.title = incomingTitle;
@@ -329,6 +657,7 @@ export function recordBackgroundTaskEvent(
     if (patch?.status && TERMINAL_TASK_STATUSES.has(patch.status)) {
       task.status = mapTerminalStatus(patch.status);
       task.endedAt = patch.end_time ?? task.endedAt ?? now;
+      if (task.subagentTrace) task.subagentTrace.activeTools = [];
     } else if (
       patch?.is_backgrounded === true &&
       (!existing || task.status === 'running')
@@ -345,6 +674,14 @@ export function recordBackgroundTaskEvent(
     task.endedAt = task.endedAt ?? now;
     const summary = clip(event.taskSummary || event.summary, MAX_SUMMARY_CHARS);
     if (summary) task.summary = summary;
+    if (task.subagentTrace) task.subagentTrace.activeTools = [];
+    if (typeof event.taskResult === 'string' && event.taskResult.trim()) {
+      const trace = ensureSubagentTrace(task);
+      trace.activeTools = [];
+      trace.finalResult = event.taskResult
+        .trim()
+        .slice(0, MAX_SUBAGENT_FINAL_RESULT);
+    }
   }
 
   map.set(taskId, task);
@@ -367,6 +704,7 @@ export function markSessionBackgroundTasksEndedOnRunnerExit(
   let changed = false;
   for (const [id, task] of map) {
     if (task.status === 'running') {
+      if (task.subagentTrace) task.subagentTrace.activeTools = [];
       map.set(id, {
         ...task,
         status: 'stopped',
@@ -382,6 +720,136 @@ export function markSessionBackgroundTasksEndedOnRunnerExit(
 
 export function clearSessionBackgroundTasks(runtimeJid: string): boolean {
   return sessionTasks.delete(runtimeJid);
+}
+
+/**
+ * Request the live tail of a background shell or Monitor task from the running
+ * agent-runner via the session's `task-output` IPC directory (backed by Claude
+ * Agent SDK's read-only `get_task_output` control request). Works identically
+ * for Host and Container workspaces and does not require a host outputFile.
+ */
+export async function requestBackgroundTaskLiveOutput(
+  ipcRootDir: string,
+  sdkTaskId: string,
+  timeoutMs = 3_500,
+): Promise<BackgroundTaskOutputTail | null> {
+  if (!SAFE_SDK_TASK_ID_RE.test(sdkTaskId)) return null;
+  if (!fs.existsSync(ipcRootDir)) return null;
+
+  const dir = path.join(ipcRootDir, TASK_OUTPUT_IPC_SUBDIR);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    return null;
+  }
+
+  const requestId = crypto.randomUUID().replace(/-/g, '');
+  const reqPath = path.join(dir, `req-${requestId}.json`);
+  const tmpPath = `${reqPath}.${process.pid}.tmp`;
+  const resPath = path.join(dir, `res-${requestId}.json`);
+
+  try {
+    fs.writeFileSync(
+      tmpPath,
+      JSON.stringify({ requestId, taskId: sdkTaskId }),
+      'utf8',
+    );
+    fs.renameSync(tmpPath, reqPath);
+  } catch {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+
+  return new Promise<BackgroundTaskOutputTail | null>((resolve) => {
+    let settled = false;
+    let watcher: fs.FSWatcher | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (value: BackgroundTaskOutputTail | null) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (pollTimer) clearInterval(pollTimer);
+      try {
+        watcher?.close();
+      } catch {
+        /* ignore */
+      }
+      if (!value) {
+        try {
+          fs.unlinkSync(reqPath);
+        } catch {
+          /* ignore */
+        }
+      }
+      resolve(value);
+    };
+
+    const tryReadResponse = () => {
+      if (settled) return;
+      if (!fs.existsSync(resPath)) return;
+      let raw: string;
+      try {
+        raw = fs.readFileSync(resPath, 'utf8');
+        fs.unlinkSync(resPath);
+      } catch {
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw) as {
+          ok?: boolean;
+          text?: string;
+          totalBytes?: number;
+          truncated?: boolean;
+          binary?: boolean;
+        };
+        if (!parsed.ok) {
+          finish(null);
+          return;
+        }
+        const text = typeof parsed.text === 'string' ? parsed.text : '';
+        const totalBytes =
+          typeof parsed.totalBytes === 'number' &&
+          Number.isFinite(parsed.totalBytes)
+            ? parsed.totalBytes
+            : Buffer.byteLength(text, 'utf8');
+        finish({
+          text: parsed.binary ? '' : text,
+          truncated: parsed.truncated === true,
+          totalBytes,
+          ...(parsed.binary ? { binary: true } : {}),
+          liveSource: 'sdk_control',
+        });
+      } catch {
+        finish(null);
+      }
+    };
+
+    try {
+      watcher = fs.watch(dir, () => tryReadResponse());
+      watcher.on('error', () => {
+        try {
+          watcher?.close();
+        } catch {
+          /* ignore */
+        }
+        watcher = null;
+      });
+    } catch {
+      watcher = null;
+    }
+
+    pollTimer = setInterval(tryReadResponse, 80);
+    pollTimer.unref?.();
+    timeoutTimer = setTimeout(() => finish(null), timeoutMs);
+    timeoutTimer.unref?.();
+    tryReadResponse();
+  });
 }
 
 /**
@@ -415,7 +883,7 @@ export function readBackgroundTaskOutputTail(
     }
     const totalBytes = stat.size;
     if (totalBytes === 0) {
-      return { text: '', truncated: false, totalBytes: 0 };
+      return { text: '', truncated: false, totalBytes: 0, liveSource: 'file' };
     }
     const clampedMax = Math.max(1024, Math.min(maxBytes, 262_144));
     const truncated = totalBytes > clampedMax;
@@ -441,6 +909,7 @@ export function readBackgroundTaskOutputTail(
         truncated,
         totalBytes,
         binary: true,
+        liveSource: 'file',
       };
     }
     // Trim incomplete leading UTF-8 continuation bytes when reading a suffix.
@@ -457,7 +926,7 @@ export function readBackgroundTaskOutputTail(
         text = text.slice(nl + 1);
       }
     }
-    return { text, truncated, totalBytes };
+    return { text, truncated, totalBytes, liveSource: 'file' };
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
       return { text: '', truncated: false, totalBytes: 0, missing: true };
@@ -477,4 +946,5 @@ export function readBackgroundTaskOutputTail(
 /** Test-only helper to reset the in-memory registry between unit tests. */
 export function _resetBackgroundTasksForTests(): void {
   sessionTasks.clear();
+  recentToolSeq = 0;
 }

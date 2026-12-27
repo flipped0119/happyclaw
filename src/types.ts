@@ -1249,6 +1249,7 @@ export type WsMessageOut =
       tasks: Array<{
         id: string;
         taskType: string;
+        subagentType?: string;
         title: string;
         command?: string;
         status: 'running' | 'completed' | 'failed' | 'stopped';
@@ -1257,6 +1258,8 @@ export type WsMessageOut =
         endedAt?: number;
         summary?: string;
         hasOutputFile: boolean;
+        hasLiveOutput?: boolean;
+        hasSubagentTrace?: boolean;
         lastToolName?: string;
         usage?: {
           totalTokens: number;

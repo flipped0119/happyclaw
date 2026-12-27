@@ -34,10 +34,12 @@ export function SubAgentBody({
   inline?: boolean;
 }) {
   const isRunning = task.status === 'running' || task.status === 'backgrounded';
-  const textTailMarkdown = useThrottledValue(
-    markdownTail(task.textTail, PROGRESS_TAIL_CHARS),
+  const rawTailMarkdown = markdownTail(task.textTail, PROGRESS_TAIL_CHARS);
+  const throttledTailMarkdown = useThrottledValue(
+    rawTailMarkdown,
     STREAMING_MARKDOWN_INTERVAL_MS,
   );
+  const textTailMarkdown = isRunning ? throttledTailMarkdown : rawTailMarkdown;
   return (
     <>
       {task.activeTools.length > 0 && (

@@ -606,4 +606,205 @@ describe('background tasks status bar, unified dock, panel & Beautiful UI plan c
         ?.status,
     ).toBe('completed');
   });
+
+  test('BackgroundTasksPanel renders live SubAgentBody stream for background subagents and hydrates retained trace after turn ends', async () => {
+    api.get.mockResolvedValue({
+      text: 'Server retained report',
+      truncated: false,
+      totalBytes: 22,
+      subagentTrace: {
+        activeTools: [],
+        recentTools: [
+          { id: 'rt-1', kind: 'tool', text: '工具 Grep (background)' },
+        ],
+        thinkingTail: '分析后台任务链路',
+        textTail: '已定位到 BackgroundTasksPanel',
+        finalResult: '最终汇报：后台子代理流式已接入。',
+      },
+    });
+
+    useBackgroundTasksStore.setState({
+      tasksBySession: {
+        'sess-sub': [
+          {
+            id: 'sub-1',
+            taskType: 'local_agent',
+            subagentType: 'Explore',
+            title: '排查子代理流式接入',
+            status: 'running',
+            startedAt: Date.now() - 8_000,
+            updatedAt: Date.now(),
+            hasOutputFile: false,
+            hasSubagentTrace: true,
+            lastToolName: 'Read',
+            usage: { totalTokens: 4200, toolUses: 3, durationMs: 8000 },
+          },
+        ],
+      },
+    });
+    useChatStore.setState({
+      agentStreaming: {
+        'sess-sub': {
+          partialText: '',
+          thinkingText: '',
+          isThinking: false,
+          activeTools: [],
+          activeHook: null,
+          systemStatus: null,
+          recentEvents: [],
+          todos: [],
+          steps: [],
+          progress: [],
+          taskStates: {
+            'sub-1': {
+              id: 'sub-1',
+              title: '排查子代理流式接入',
+              status: 'running',
+              subagentType: 'Explore',
+              taskType: 'local_agent',
+              thinkingTail: '正在读取 BackgroundTasksPanel.tsx',
+              textTail: '发现右侧详情页尚未订阅 taskStates',
+              activeTools: [
+                {
+                  toolName: 'Read',
+                  toolUseId: 't-read-1',
+                  startTime: Date.now() - 2_000,
+                  toolInputSummary: 'BackgroundTasksPanel.tsx',
+                },
+              ],
+              recentTools: [],
+              updatedAt: Date.now(),
+            },
+          },
+        },
+      },
+    });
+
+    const host = document.body.appendChild(document.createElement('div'));
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <BackgroundTasksPanel
+            groupJid="web:g1"
+            agentId="sess-sub"
+            focusTaskId="sub-1"
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    const detail = document.querySelector(
+      '[data-testid="background-task-detail"]',
+    )!;
+    expect(detail.textContent).not.toContain('该任务未提供独立输出文件');
+    expect(detail.textContent).toContain('Explore');
+    expect(detail.textContent).toContain('3 次工具');
+    expect(detail.textContent).toContain('4.2k tokens');
+    expect(detail.textContent).toContain('BackgroundTasksPanel.tsx');
+    expect(detail.textContent).toContain('发现右侧详情页尚未订阅 taskStates');
+
+    // Once the turn finishes and agentStreaming clears, the detail falls back to
+    // the server-retained subagentTrace without losing the subagent report.
+    await act(async () => {
+      useChatStore.setState({ agentStreaming: {} });
+      useBackgroundTasksStore.setState({
+        tasksBySession: {
+          'sess-sub': [
+            {
+              id: 'sub-1',
+              taskType: 'local_agent',
+              subagentType: 'Explore',
+              title: '排查子代理流式接入',
+              status: 'completed',
+              startedAt: Date.now() - 12_000,
+              updatedAt: Date.now(),
+              endedAt: Date.now(),
+              hasOutputFile: false,
+              hasSubagentTrace: true,
+            },
+          ],
+        },
+      });
+    });
+
+    expect(detail.textContent).toContain('工具 Grep (background)');
+    expect(detail.textContent).toContain('最终汇报：后台子代理流式已接入。');
+  });
+
+  test('BackgroundTasksPanel polls live SDK get_task_output when hasLiveOutput is true and shows waiting hint before output arrives', async () => {
+    api.get.mockResolvedValue({
+      text: 'Building image...\nStep 3/5',
+      truncated: true,
+      totalBytes: 12_000,
+      liveSource: 'sdk_control',
+    });
+
+    useBackgroundTasksStore.setState({
+      tasksBySession: {
+        'sess-sh': [
+          {
+            id: 'sh-live',
+            taskType: 'local_bash',
+            title: 'Rebuild Multica compose',
+            command: 'docker compose up -d --build',
+            status: 'running',
+            startedAt: Date.now() - 13_000,
+            updatedAt: Date.now(),
+            hasOutputFile: false,
+            hasLiveOutput: true,
+          },
+          {
+            id: 'sh-wait',
+            taskType: 'monitor',
+            title: 'Wait for pipeline',
+            status: 'running',
+            startedAt: Date.now() - 3_000,
+            updatedAt: Date.now(),
+            hasOutputFile: false,
+          },
+        ],
+      },
+    });
+
+    const host = document.body.appendChild(document.createElement('div'));
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <BackgroundTasksPanel
+            groupJid="web:g1"
+            agentId="sess-sh"
+            focusTaskId="sh-live"
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    const detail = document.querySelector(
+      '[data-testid="background-task-detail"]',
+    )!;
+    expect(detail.textContent).toContain('Building image...');
+    expect(detail.textContent).toContain('仅显示最后 8 KB');
+    expect(detail.textContent).not.toContain('该任务未提供独立输出文件');
+
+    // Switching to a running monitor before its output source is ready shows
+    // a calm waiting message instead of the misleading "no output file" notice.
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <BackgroundTasksPanel
+            groupJid="web:g1"
+            agentId="sess-sh"
+            focusTaskId="sh-wait"
+          />
+        </MemoryRouter>,
+      );
+    });
+    const waitDetail = document.querySelector(
+      '[data-testid="background-task-detail"]',
+    )!;
+    expect(waitDetail.textContent).toContain('正在等待命令输出…');
+    expect(waitDetail.textContent).not.toContain('该任务未提供独立输出文件');
+  });
 });
