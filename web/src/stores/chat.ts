@@ -140,6 +140,7 @@ export interface Message {
     | 'sdk_final'
     | 'sdk_send_message'
     | 'automation_prompt'
+    | 'work_item_input'
     | 'interrupt_partial'
     | 'legacy'
     | null;
