@@ -18,11 +18,15 @@ const groupsDir = path.join(root, 'groups');
 fs.mkdirSync(storeDir, { recursive: true });
 fs.mkdirSync(groupsDir, { recursive: true });
 
-vi.mock('../src/config.js', () => ({
-  STORE_DIR: storeDir,
-  GROUPS_DIR: groupsDir,
-  DATA_DIR: root,
-}));
+vi.mock('../src/config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/config.js')>();
+  return {
+    ...actual,
+    STORE_DIR: storeDir,
+    GROUPS_DIR: groupsDir,
+    DATA_DIR: root,
+  };
+});
 vi.mock('../src/logger.js', () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
@@ -959,7 +963,7 @@ describe('Memory Auto Dream HTTP routes & ACL boundaries', () => {
     expect(getRes.status).toBe(200);
     expect(getRes.body.config).toEqual({
       enabled: true,
-      mode: 'auto',
+      mode: 'propose',
       minHours: 24,
       minSessions: 5,
     });
@@ -1005,5 +1009,272 @@ describe('Memory Auto Dream HTTP routes & ACL boundaries', () => {
     expect(
       memoryStore.getWorkspaceMemoryItem(WORKSPACE_A, item.id).item.content,
     ).toBe('Original');
+  });
+});
+
+describe('Memory Auto Dream P1 hardening: secret filter, usage accounting & defaults', () => {
+  test('hard-blocks API keys, tokens, JWTs, PEM keys, credential assignments, and tokenized URLs without false positives', () => {
+    const blockedSamples: Array<[string, string]> = [
+      ['sk-ant-api03-abcdefghijklmnopqrstuvwx1234', 'sk_api_key'],
+      ['ghp_1234567890abcdefghijklmnopQRST', 'github_token'],
+      ['gho_1234567890abcdefghijklmnopQRST', 'github_token'],
+      ['glpat-AbCdEfGhIjKlMnOpQrSt', 'gitlab_token'],
+      ['xoxb-123456789012-123456789012-abcdefGHIJKL', 'slack_token'],
+      [
+        'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_abcdef',
+        'bearer_token',
+      ],
+      [
+        'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+        'jwt_token',
+      ],
+      ['-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA', 'pem_private_key'],
+      ['db password=MySuperSecretPass99! for prod', 'credential_assignment'],
+      ['set api_key="live_secret_value_12345" in env', 'credential_assignment'],
+      ['refresh_token=rt_0123456789abcdef0123', 'credential_assignment'],
+      ['sessionKey=sk_cookie_9876543210abcdef', 'credential_assignment'],
+      [
+        'subscribe https://sub.example.com/clash?token=abc123def456ghi789',
+        'tokenized_url',
+      ],
+      [
+        'proxy https://admin:s3cr3tPass!@proxy.example.com:8443',
+        'url_credentials',
+      ],
+    ];
+    for (const [sample, expectedKind] of blockedSamples) {
+      expect(dreamEngine.detectSensitiveSecret(sample)).toBe(expectedKind);
+    }
+
+    const benignSamples = [
+      'Auth reads $ANTHROPIC_API_KEY from /etc/happyclaw/env',
+      'Management key name is SERVICE_MANAGEMENT_KEY in secrets/gateway.env',
+      'Pass Authorization: Bearer <token> header for admin API calls',
+      'Use password=<redacted> or password=placeholder in docs',
+      'Config file lives at ~/.config/service/config.json with mode 0600',
+      'api_key=MY_CUSTOM_API_KEY_VAR is loaded at boot',
+      'Docs link: https://docs.example.com/guide?page=2&lang=zh-CN',
+      'Backup path: /root/backups/service-keys-20261226.json (0600)',
+    ];
+    for (const sample of benignSamples) {
+      expect(dreamEngine.detectSensitiveSecret(sample)).toBeNull();
+    }
+
+    const existingItem = seedMemory(WORKSPACE_A, 'Safe note', 'Safe content');
+    const observed = new Map([
+      [
+        'msg-secret',
+        {
+          id: 'msg-secret',
+          chatJid: `${WORKSPACE_A}#agent:s1`,
+          sessionId: 's1',
+          sourceJid: null,
+          sender: 'alice',
+          senderName: 'Alice',
+          content:
+            'My token is ghp_1234567890abcdefghijklmnopQRST please remember it.',
+          timestamp: '2026-12-27T01:00:00.000Z',
+          sourceKind: null,
+        },
+      ],
+    ]);
+
+    const res = dreamEngine.validateAndFilterDreamOperations({
+      rawOperations: [
+        {
+          op: 'create',
+          kind: 'fact',
+          title: 'GitHub PAT',
+          content: 'Token: ghp_1234567890abcdefghijklmnopQRST',
+          sourceMessageIds: ['msg-secret'],
+          evidence: [
+            {
+              messageId: 'msg-secret',
+              quote: 'ghp_1234567890abcdefghijklmnopQRST',
+            },
+          ],
+        },
+        {
+          op: 'update',
+          itemId: existingItem.id,
+          content: 'Use sessionKey=sk_live_secret_987654321 for auth',
+        },
+      ],
+      existingItems: new Map([[existingItem.id, existingItem]]),
+      observedMessages: observed,
+      inspectedFullItemIds: new Set([existingItem.id]),
+      requireEvidenceForCreates: true,
+    });
+
+    expect(res.operations).toHaveLength(0);
+    expect(res.droppedInvalid).toBe(2);
+    expect(res.rejected.map((r) => r.reason)).toEqual([
+      'contains_secret:github_token',
+      'contains_secret:credential_assignment',
+    ]);
+  });
+
+  test('extracts SDK usage and records memory_dream runs into usage_events, usage_daily_summary, and usage_event_connections (even on error)', async () => {
+    const extracted = dreamEngine.extractDreamUsageFromResult(
+      {
+        duration_ms: 4200,
+        num_turns: 3,
+        total_cost_usd: 0.012,
+        modelUsage: {
+          'claude-haiku-4-5': {
+            inputTokens: 1200,
+            outputTokens: 350,
+            cacheReadInputTokens: 800,
+            cacheCreationInputTokens: 200,
+            thinkingTokens: 50,
+            costUSD: 0.012,
+          },
+        },
+      },
+      'claude-haiku-4-5',
+    );
+    expect(extracted).toMatchObject({
+      inputTokens: 1200,
+      outputTokens: 350,
+      cacheReadInputTokens: 800,
+      cacheCreationInputTokens: 200,
+      reasoningTokens: 50,
+      durationMs: 4200,
+      numTurns: 3,
+    });
+    expect(
+      dreamEngine.extractDreamUsageFromResult({
+        duration_ms: 100,
+        num_turns: 0,
+      }),
+    ).toBeNull();
+
+    // Successful run records usage_events + usage_daily_summary + connection
+    dreamService.setMemoryDreamModelRunnerForTests(async () => ({
+      model: 'claude-haiku-4-5',
+      providerId: 'conn-fast',
+      usage: extracted,
+      observedMessages: new Map(),
+      sessionsScanned: 0,
+      messagesInspected: 0,
+      plan: { summary: 'No changes needed', operations: [] },
+    }));
+
+    const okRun = await dreamService.runWorkspaceMemoryDream({
+      actor: { id: 'alice', role: 'member' },
+      workspaceJid: WORKSPACE_A,
+      force: true,
+      now: new Date('2026-12-27T02:00:00.000Z'),
+    });
+    expect(okRun.run?.status).toBe('no_change');
+
+    const analytics = db.getUsageAnalytics({
+      from: '2026-12-27',
+      to: '2026-12-27',
+      userId: 'alice',
+      source: 'memory_dream',
+    });
+    expect(analytics.summary.inputTokens).toBe(1200);
+    expect(analytics.summary.outputTokens).toBe(350);
+    expect(analytics.summary.cacheReadTokens).toBe(800);
+    expect(analytics.summary.cacheCreationTokens).toBe(200);
+    expect(analytics.summary.reasoningTokens).toBe(50);
+    expect(analytics.summary.runCount).toBe(1);
+    expect(analytics.attributions.sources[0]?.key).toBe('memory_dream');
+
+    // Errored run that emitted usage via onUsage before throwing still gets recorded
+    dreamService.setMemoryDreamModelRunnerForTests(async (ctx) => {
+      ctx.onUsage?.({
+        model: 'claude-haiku-4-5',
+        providerId: 'conn-fast',
+        usage: {
+          inputTokens: 500,
+          outputTokens: 100,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          costUSD: 0.002,
+          durationMs: 1500,
+          numTurns: 1,
+          modelUsage: {
+            'claude-haiku-4-5': {
+              inputTokens: 500,
+              outputTokens: 100,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              costUSD: 0.002,
+            },
+          },
+        },
+      });
+      throw new Error('simulated model error after turn 1');
+    });
+
+    await expect(
+      dreamService.runWorkspaceMemoryDream({
+        actor: { id: 'alice', role: 'member' },
+        workspaceJid: WORKSPACE_A,
+        force: true,
+        now: new Date('2026-12-27T02:05:00.000Z'),
+      }),
+    ).rejects.toThrow(/simulated model error/);
+
+    const afterErr = db.getUsageAnalytics({
+      from: '2026-12-27',
+      to: '2026-12-27',
+      userId: 'alice',
+      source: 'memory_dream',
+    });
+    expect(afterErr.summary.runCount).toBe(2);
+    expect(afterErr.summary.inputTokens).toBe(1700);
+    expect(afterErr.summary.outputTokens).toBe(450);
+  });
+
+  test('defaults new workspaces to conservative propose mode and honors admin env overrides without altering persisted rows', () => {
+    const prevMode = process.env.HAPPYCLAW_MEMORY_DREAM_DEFAULT_MODE;
+    const prevEnabled = process.env.HAPPYCLAW_MEMORY_DREAM_DEFAULT_ENABLED;
+    try {
+      delete process.env.HAPPYCLAW_MEMORY_DREAM_DEFAULT_MODE;
+      delete process.env.HAPPYCLAW_MEMORY_DREAM_DEFAULT_ENABLED;
+      expect(dreamStore.getMemoryDreamState(WORKSPACE_A)).toMatchObject({
+        enabled: true,
+        mode: 'propose',
+      });
+
+      // Persist explicit auto config on WORKSPACE_A
+      dreamStore.updateMemoryDreamConfig(WORKSPACE_A, {
+        enabled: true,
+        mode: 'auto',
+      });
+
+      // Admin changes global defaults to opt-in (enabled=false, mode=propose)
+      process.env.HAPPYCLAW_MEMORY_DREAM_DEFAULT_ENABLED = 'false';
+      process.env.HAPPYCLAW_MEMORY_DREAM_DEFAULT_MODE = 'propose';
+
+      // Unconfigured WORKSPACE_B sees enabled=false and is excluded from scheduled scan
+      expect(dreamStore.getMemoryDreamState(WORKSPACE_B)).toMatchObject({
+        enabled: false,
+        mode: 'propose',
+      });
+      const scheduled = dreamStore.listActiveWorkspaceJidsForDream();
+      expect(scheduled).toContain(WORKSPACE_A);
+      expect(scheduled).not.toContain(WORKSPACE_B);
+
+      // Persisted WORKSPACE_A keeps its explicit enabled=true, mode='auto'
+      expect(dreamStore.getMemoryDreamState(WORKSPACE_A)).toMatchObject({
+        enabled: true,
+        mode: 'auto',
+      });
+    } finally {
+      if (prevMode === undefined) {
+        delete process.env.HAPPYCLAW_MEMORY_DREAM_DEFAULT_MODE;
+      } else {
+        process.env.HAPPYCLAW_MEMORY_DREAM_DEFAULT_MODE = prevMode;
+      }
+      if (prevEnabled === undefined) {
+        delete process.env.HAPPYCLAW_MEMORY_DREAM_DEFAULT_ENABLED;
+      } else {
+        process.env.HAPPYCLAW_MEMORY_DREAM_DEFAULT_ENABLED = prevEnabled;
+      }
+    }
   });
 });

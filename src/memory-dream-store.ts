@@ -58,10 +58,48 @@ export interface MemoryDreamConfig {
 
 export const DEFAULT_MEMORY_DREAM_CONFIG: Readonly<MemoryDreamConfig> = {
   enabled: true,
-  mode: 'auto',
+  mode: 'propose',
   minHours: 24,
   minSessions: 5,
 };
+
+/**
+ * Resolve default Auto Dream settings for workspaces without a persisted row.
+ * Existing workspaces with rows in `workspace_memory_dream_state` always keep
+ * their saved settings unchanged.
+ *
+ * Admin environment overrides:
+ * - `HAPPYCLAW_MEMORY_DREAM_DEFAULT_ENABLED`: `false`/`0`/`no` makes Auto Dream
+ *   opt-in per workspace (default `true`).
+ * - `HAPPYCLAW_MEMORY_DREAM_DEFAULT_MODE`: `auto` or `propose` (default
+ *   `propose`, so new workspaces review proposals instead of auto-mutating).
+ */
+export function resolveDefaultMemoryDreamConfig(): MemoryDreamConfig {
+  const rawEnabled =
+    process.env.HAPPYCLAW_MEMORY_DREAM_DEFAULT_ENABLED?.trim().toLowerCase();
+  const enabled =
+    rawEnabled === '0' || rawEnabled === 'false' || rawEnabled === 'no'
+      ? false
+      : rawEnabled === '1' || rawEnabled === 'true' || rawEnabled === 'yes'
+        ? true
+        : DEFAULT_MEMORY_DREAM_CONFIG.enabled;
+
+  const rawMode =
+    process.env.HAPPYCLAW_MEMORY_DREAM_DEFAULT_MODE?.trim().toLowerCase();
+  const mode: MemoryDreamMode =
+    rawMode === 'auto'
+      ? 'auto'
+      : rawMode === 'propose'
+        ? 'propose'
+        : DEFAULT_MEMORY_DREAM_CONFIG.mode;
+
+  return {
+    enabled,
+    mode,
+    minHours: DEFAULT_MEMORY_DREAM_CONFIG.minHours,
+    minSessions: DEFAULT_MEMORY_DREAM_CONFIG.minSessions,
+  };
+}
 
 /** Max runs retained per workspace in the dream history journal. */
 export const MEMORY_DREAM_HISTORY_LIMIT = 30;
@@ -204,7 +242,7 @@ export function initMemoryDreamStore(db: SqliteDatabase | null): void {
     CREATE TABLE IF NOT EXISTS workspace_memory_dream_state (
       workspace_jid TEXT PRIMARY KEY,
       enabled INTEGER NOT NULL DEFAULT 1,
-      mode TEXT NOT NULL DEFAULT 'auto' CHECK (mode IN ('auto', 'propose')),
+      mode TEXT NOT NULL DEFAULT 'propose' CHECK (mode IN ('auto', 'propose')),
       min_hours INTEGER NOT NULL DEFAULT 24 CHECK (min_hours >= 1 AND min_hours <= 720),
       min_sessions INTEGER NOT NULL DEFAULT 5 CHECK (min_sessions >= 1 AND min_sessions <= 100),
       last_consolidated_at TEXT,
@@ -288,12 +326,13 @@ function mapState(row: StateRow): MemoryDreamState {
 }
 
 function defaultState(workspaceJid: string, at: string): MemoryDreamState {
+  const defaults = resolveDefaultMemoryDreamConfig();
   return {
     workspaceJid,
-    enabled: DEFAULT_MEMORY_DREAM_CONFIG.enabled,
-    mode: DEFAULT_MEMORY_DREAM_CONFIG.mode,
-    minHours: DEFAULT_MEMORY_DREAM_CONFIG.minHours,
-    minSessions: DEFAULT_MEMORY_DREAM_CONFIG.minSessions,
+    enabled: defaults.enabled,
+    mode: defaults.mode,
+    minHours: defaults.minHours,
+    minSessions: defaults.minSessions,
     lastConsolidatedAt: null,
     lastMessageTimestamp: null,
     lastStoreRevision: 0,
@@ -319,6 +358,7 @@ export function getMemoryDreamState(workspaceJid: string): MemoryDreamState {
 export function ensureMemoryDreamState(workspaceJid: string): MemoryDreamState {
   const db = requireDatabase();
   const at = nowIso();
+  const defaults = resolveDefaultMemoryDreamConfig();
   db.prepare(
     `INSERT OR IGNORE INTO workspace_memory_dream_state (
       workspace_jid, enabled, mode, min_hours, min_sessions,
@@ -326,10 +366,10 @@ export function ensureMemoryDreamState(workspaceJid: string): MemoryDreamState {
     ) VALUES (?, ?, ?, ?, ?, 0, ?)`,
   ).run(
     workspaceJid,
-    DEFAULT_MEMORY_DREAM_CONFIG.enabled ? 1 : 0,
-    DEFAULT_MEMORY_DREAM_CONFIG.mode,
-    DEFAULT_MEMORY_DREAM_CONFIG.minHours,
-    DEFAULT_MEMORY_DREAM_CONFIG.minSessions,
+    defaults.enabled ? 1 : 0,
+    defaults.mode,
+    defaults.minHours,
+    defaults.minSessions,
     at,
   );
   return getMemoryDreamState(workspaceJid);
@@ -682,13 +722,14 @@ export function recoverStaleMemoryDreamRuns(
  */
 export function listActiveWorkspaceJidsForDream(): string[] {
   const db = requireDatabase();
+  const defaultEnabled = resolveDefaultMemoryDreamConfig().enabled ? 1 : 0;
   const rows = db
     .prepare(
       `SELECT w.jid
        FROM workspaces w
        LEFT JOIN workspace_memory_dream_state d ON d.workspace_jid = w.jid
        WHERE w.status = 'active'
-         AND COALESCE(d.enabled, 1) = 1
+         AND COALESCE(d.enabled, ?) = 1
        ORDER BY
          CASE
            WHEN d.last_status IN ('failed', 'blocked') THEN d.updated_at
@@ -697,7 +738,7 @@ export function listActiveWorkspaceJidsForDream(): string[] {
          w.updated_at DESC,
          w.jid ASC`,
     )
-    .all() as Array<{ jid: string }>;
+    .all(defaultEnabled) as Array<{ jid: string }>;
   return rows.map((row) => row.jid);
 }
 

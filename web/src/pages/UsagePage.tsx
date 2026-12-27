@@ -83,6 +83,7 @@ const SOURCE_LABELS: Record<string, string> = {
   scheduled_task: '自动化',
   task: '自动化',
   automation: '自动化任务',
+  memory_dream: '记忆整理',
   chat: '网页对话',
   im: '消息渠道',
   unknown: '未标记来源',

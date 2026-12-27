@@ -121,7 +121,7 @@ export function MemoryDreamDialog({
   );
 
   const [enabled, setEnabled] = useState(true);
-  const [mode, setMode] = useState<MemoryDreamMode>('auto');
+  const [mode, setMode] = useState<MemoryDreamMode>('propose');
   const [minHours, setMinHours] = useState('24');
   const [minSessions, setMinSessions] = useState('5');
   const loadGenRef = useRef(0);
@@ -371,8 +371,8 @@ export function MemoryDreamDialog({
                     启用后台定时整理
                   </div>
                   <p className="text-caption text-muted-foreground">
-                    空闲期满足时间与活跃会话门禁后自动使用轻量模型整理，零增量不消耗
-                    Token。
+                    空闲期满足时间与活跃会话门禁后自动整理，优先使用连接的轻量模型（roles.smallFast），未配置时回退至主力模型；零增量不消耗
+                    Token，实际消耗记入用量统计。
                   </p>
                 </div>
                 <Switch

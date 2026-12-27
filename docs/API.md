@@ -1884,9 +1884,11 @@ idempotency key 被不同请求复用时返回 409 `idempotency_conflict`。校�
 仅工作区 owner 可访问与操作（非 owner 统一返回 404，访客被拒绝）：
 
 - `GET /api/memory/workspaces/:workspaceJid/dream`：返回当前工作区的自动整理配置、上次整理状态与水位、目录预算与门禁指标，以及最近整理历史（最多 15 条）。
-- `PATCH /api/memory/workspaces/:workspaceJid/dream/config`：更新工作区级配置 `{ enabled?, mode?: "auto" | "propose", minHours?: 1..720, minSessions?: 1..100 }`。
-- `POST /api/memory/workspaces/:workspaceJid/dream/run`：手动触发或预览整理，请求体 `{ dryRun?, force?, allowHighChurn? }`。`dryRun: true` 仅返回建议变更与原文依据，不落库也不推进水位；默认在移除/替代比例超过 40%（活跃记忆 ≥5 条）时触发熔断返回 `status: "blocked"`。
+- `PATCH /api/memory/workspaces/:workspaceJid/dream/config`：更新工作区级配置 `{ enabled?, mode?: "auto" | "propose", minHours?: 1..720, minSessions?: 1..100 }`。未单独配置的新工作区默认 `mode: "propose"`（可通过管理员环境变量 `HAPPYCLAW_MEMORY_DREAM_DEFAULT_MODE`、`HAPPYCLAW_MEMORY_DREAM_DEFAULT_ENABLED`、`HAPPYCLAW_MEMORY_DREAM_DISABLED` 与 `HAPPYCLAW_MEMORY_DREAM_MAX_PER_TICK` 调整全局默认）。
+- `POST /api/memory/workspaces/:workspaceJid/dream/run`：手动触发或预览整理，请求体 `{ dryRun?, force?, allowHighChurn? }`。`dryRun: true` 仅返回建议变更与原文依据，不落库也不推进水位；默认在移除/替代比例超过 40%（活跃记忆 ≥5 条）或批量重写过多时触发熔断返回 `status: "blocked"`；校验层对密钥/凭据字面量执行代码级硬拦截。
 - `POST /api/memory/workspaces/:workspaceJid/dream/runs/:runId/undo`：对已应用的整理批次执行单事务一键撤回（45 天内有效）；若批次中的任一条目在整理后被手动编辑，返回 409 `undo_conflict` 且不覆盖后续修改。
+
+模型选择沿用工作区绑定顺序（`resolveModelBinding(..., { includeSession: false })`），在解析到的连接内优先使用 `roles.smallFast`（后台轻量模型），未配置 `roles.smallFast` 时回退至连接主模型；每次运行的真实 Token 消耗以 `source: "memory_dream"` 记入 `usage_events` 与 `usage_daily_summary`。
 
 旧的 `/api/memory/sources`、`/api/memory/search`、`/api/memory/file` 和
 `/api/memory/global` 已退役并返回 410。旧文件只保留用于显式离线导出/迁移，

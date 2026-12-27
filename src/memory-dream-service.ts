@@ -66,8 +66,10 @@ import {
   runMemoryDreamModelPass,
   validateAndFilterDreamOperations,
   type DreamModelRunner,
+  type DreamModelUsage,
   type MemoryDreamGateDecision,
 } from './memory-dream-engine.js';
+import { recordUsageEventConnection } from './runtime-state-store.js';
 import {
   isWorkspaceOwnerInput,
   type WorkspaceOwnerIdentityLookup,
@@ -78,6 +80,47 @@ import type { RegisteredGroup } from './types.js';
 const MAX_RECENT_MESSAGES_FETCH = 400;
 const MAX_RAW_MESSAGES_SCAN = 2_500;
 const RAW_MESSAGES_PAGE_SIZE = 500;
+
+/** Source tag written to `usage_events` and `usage_records` for Auto Dream runs. */
+export const MEMORY_DREAM_USAGE_SOURCE = 'memory_dream';
+
+async function recordMemoryDreamUsage(input: {
+  runId: string;
+  userId: string;
+  groupFolder: string;
+  providerId?: string | null;
+  usage: DreamModelUsage;
+  createdAt: string;
+}): Promise<void> {
+  const eventId = `dream:${input.runId}`;
+  try {
+    const { recordUsageEvent } = await import('./usage-service.js');
+    const recorded = recordUsageEvent({
+      userId: input.userId,
+      groupFolder: input.groupFolder,
+      agentId: null,
+      messageId: null,
+      source: MEMORY_DREAM_USAGE_SOURCE,
+      eventId,
+      createdAt: input.createdAt,
+      usage: {
+        ...input.usage,
+        eventId,
+      },
+    });
+    if (recorded.inserted && input.providerId) {
+      recordUsageEventConnection(eventId, input.providerId);
+    }
+  } catch (err) {
+    logger.warn(
+      {
+        runId: input.runId,
+        err: (err as Error).message?.slice(0, 200),
+      },
+      'Failed to record memory dream usage event',
+    );
+  }
+}
 
 let modelRunnerOverride: DreamModelRunner | null = null;
 let workspaceBusyCheckerOverride:
@@ -542,6 +585,24 @@ export async function runWorkspaceMemoryDream(input: {
     startedAt: now.toISOString(),
   });
 
+  let pendingUsageReport: {
+    usage: DreamModelUsage;
+    providerId: string | null;
+  } | null = null;
+  let usageRecorded = false;
+  const flushUsage = async (): Promise<void> => {
+    if (usageRecorded || !pendingUsageReport) return;
+    usageRecorded = true;
+    await recordMemoryDreamUsage({
+      runId: runRecord.id,
+      userId: ownerUserId,
+      groupFolder: group.folder,
+      providerId: pendingUsageReport.providerId,
+      usage: pendingUsageReport.usage,
+      createdAt: now.toISOString(),
+    });
+  };
+
   try {
     const bindingRow = getWorkspaceAgentProfileBinding(group.folder);
     const agentProfile = bindingRow
@@ -561,7 +622,21 @@ export async function runWorkspaceMemoryDream(input: {
       existingItems,
       ownerMessagesSinceWatermark: signals.ownerMessages,
       sessionSummaries: signals.sessionSummaries,
+      onUsage: (report) => {
+        pendingUsageReport = {
+          usage: report.usage,
+          providerId: report.providerId,
+        };
+      },
     });
+
+    if (output.usage && !pendingUsageReport) {
+      pendingUsageReport = {
+        usage: output.usage,
+        providerId: output.providerId ?? null,
+      };
+    }
+    await flushUsage();
 
     const itemMap = new Map(existingItems.map((item) => [item.id, item]));
     const validated = validateAndFilterDreamOperations({
@@ -776,6 +851,7 @@ export async function runWorkspaceMemoryDream(input: {
 
     return { skipped: false, run: finished, state: updatedState };
   } catch (error) {
+    await flushUsage();
     const message =
       error instanceof Error ? error.message.slice(0, 300) : 'Dream run failed';
     const reason =

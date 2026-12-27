@@ -360,6 +360,202 @@ function isProtectedItem(item: WorkspaceMemoryItem): boolean {
   );
 }
 
+const PLACEHOLDER_SECRET_VALUES = new Set([
+  'redacted',
+  'placeholder',
+  'changeme',
+  'example',
+  'required',
+  'optional',
+  'configured',
+  'disabled',
+  'enabled',
+  'undefined',
+  'null',
+  'true',
+  'false',
+  'empty',
+  'omitted',
+  'masked',
+  'your_token',
+  'your-token',
+  'your_api_key',
+  'your-api-key',
+  'your_password',
+  'your-password',
+  'secret',
+  'password',
+  'token',
+]);
+
+const HIGH_SIGNAL_SECRET_PATTERNS: ReadonlyArray<{
+  name: string;
+  regex: RegExp;
+}> = [
+  {
+    name: 'pem_private_key',
+    regex: /-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----/,
+  },
+  {
+    name: 'sk_api_key',
+    regex:
+      /(?<![A-Za-z0-9_-])sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/,
+  },
+  {
+    name: 'github_token',
+    regex:
+      /(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})(?![A-Za-z0-9_])/,
+  },
+  {
+    name: 'gitlab_token',
+    regex: /(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/,
+  },
+  {
+    name: 'slack_token',
+    regex: /(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{16,}(?![A-Za-z0-9-])/,
+  },
+  {
+    name: 'aws_access_key',
+    regex: /(?<![A-Z0-9])AKIA[0-9A-Z]{16}(?![A-Z0-9])/,
+  },
+  {
+    name: 'google_api_key',
+    regex: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/,
+  },
+  {
+    name: 'telegram_bot_token',
+    regex: /(?<![0-9A-Za-z_:])\d{8,11}:AA[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])/,
+  },
+  {
+    name: 'bearer_token',
+    regex: /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*(?![A-Za-z0-9._~+/-])/,
+  },
+  {
+    name: 'jwt_token',
+    regex:
+      /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/,
+  },
+];
+
+const KV_SECRET_ASSIGNMENT_RE =
+  /(?<![A-Za-z0-9_])(?:password|passwd|api[_-]?key|refresh[_-]?token|access[_-]?token|session[_-]?key|sessionKey|client[_-]?secret|app[_-]?secret|private[_-]?key|secret[_-]?key|auth[_-]?token)\s*[:=]\s*["']?([^\s"'`,;)}\]]{8,})["']?/gi;
+
+const URL_TOKEN_QUERY_RE =
+  /https?:\/\/[^\s"'<>]+?[?&](?:token|access_token|api_key|apikey|key|auth|secret|password|pwd|sessionKey|session_key)=([A-Za-z0-9._~%+/-]{12,})/gi;
+
+const URL_USERINFO_CREDENTIAL_RE =
+  /https?:\/\/[^/\s:@"'<>]+:([^/\s@"'<>]{6,})@[^\s"'<>]+/gi;
+
+function isBenignPlaceholderValue(raw: string): boolean {
+  const value = raw.trim();
+  if (!value) return true;
+  if (
+    value.startsWith('$') ||
+    value.startsWith('<') ||
+    value.startsWith('{') ||
+    value.startsWith('[') ||
+    value.startsWith('/') ||
+    value.startsWith('~/') ||
+    value.startsWith('./') ||
+    /^\*+$/.test(value) ||
+    /^x{6,}$/i.test(value) ||
+    /^[•·]+$/.test(value)
+  ) {
+    return true;
+  }
+  // Ignore environment variable references like `SERVICE_MANAGEMENT_KEY` or `ANTHROPIC_API_KEY`.
+  if (/^[A-Z][A-Z0-9_]{3,}$/.test(value) && value.includes('_')) {
+    return true;
+  }
+  const lower = value.toLowerCase();
+  if (PLACEHOLDER_SECRET_VALUES.has(lower)) return true;
+  if (
+    lower.includes('example') ||
+    lower.includes('placeholder') ||
+    lower.includes('your_') ||
+    lower.includes('your-')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Deterministic code-level credential/secret scanner for Auto Dream outputs.
+ * Returns a short category slug when text appears to contain a live secret,
+ * API key, token, private key, password assignment, or tokenized URL, or null
+ * when clean. Designed to avoid false positives on normal technical paths,
+ * env var names, and documentation placeholders.
+ */
+export function detectSensitiveSecret(text: string): string | null {
+  if (!text) return null;
+  for (const { name, regex } of HIGH_SIGNAL_SECRET_PATTERNS) {
+    if (regex.test(text)) return name;
+  }
+
+  KV_SECRET_ASSIGNMENT_RE.lastIndex = 0;
+  for (
+    let match = KV_SECRET_ASSIGNMENT_RE.exec(text);
+    match !== null;
+    match = KV_SECRET_ASSIGNMENT_RE.exec(text)
+  ) {
+    const value = match[1] ?? '';
+    if (!isBenignPlaceholderValue(value)) {
+      return 'credential_assignment';
+    }
+  }
+
+  URL_TOKEN_QUERY_RE.lastIndex = 0;
+  for (
+    let match = URL_TOKEN_QUERY_RE.exec(text);
+    match !== null;
+    match = URL_TOKEN_QUERY_RE.exec(text)
+  ) {
+    const value = match[1] ?? '';
+    if (!isBenignPlaceholderValue(value)) {
+      return 'tokenized_url';
+    }
+  }
+
+  URL_USERINFO_CREDENTIAL_RE.lastIndex = 0;
+  for (
+    let match = URL_USERINFO_CREDENTIAL_RE.exec(text);
+    match !== null;
+    match = URL_USERINFO_CREDENTIAL_RE.exec(text)
+  ) {
+    const passwordPart = match[1] ?? '';
+    if (!isBenignPlaceholderValue(passwordPart)) {
+      return 'url_credentials';
+    }
+  }
+
+  return null;
+}
+
+function detectSecretInOperationFields(fields: {
+  title?: string | null;
+  content?: string | null;
+  evidence?: ReadonlyArray<{ quote?: string }> | undefined;
+}): string | null {
+  if (fields.title) {
+    const hit = detectSensitiveSecret(fields.title);
+    if (hit) return hit;
+  }
+  if (fields.content) {
+    const hit = detectSensitiveSecret(fields.content);
+    if (hit) return hit;
+  }
+  if (fields.evidence) {
+    for (const entry of fields.evidence) {
+      if (typeof entry.quote === 'string') {
+        const hit = detectSensitiveSecret(entry.quote);
+        if (hit) return hit;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Resolve an item reference from the model: accepts exact full UUID, per-run
  * short alias (`m1`, `m2`, ...), or an unambiguous prefix (>= 10 chars).
@@ -472,6 +668,20 @@ export function validateAndFilterDreamOperations(input: {
           index,
           op: 'create',
           reason: 'invalid_create_fields',
+        });
+        continue;
+      }
+      const createSecretHit = detectSecretInOperationFields({
+        title,
+        content,
+        evidence: raw.evidence,
+      });
+      if (createSecretHit) {
+        droppedInvalid += 1;
+        rejected.push({
+          index,
+          op: 'create',
+          reason: `contains_secret:${createSecretHit}`,
         });
         continue;
       }
@@ -736,6 +946,22 @@ export function validateAndFilterDreamOperations(input: {
       continue;
     }
 
+    const updateSecretHit = detectSecretInOperationFields({
+      title: titleChanged ? nextTitle : null,
+      content: contentChanged ? nextContent : null,
+      evidence: verifiedQuotes,
+    });
+    if (updateSecretHit) {
+      droppedInvalid += 1;
+      rejected.push({
+        index,
+        op: 'update',
+        itemId: existing.id,
+        reason: `contains_secret:${updateSecretHit}`,
+      });
+      continue;
+    }
+
     // Safety guard: never allow overwriting a long item's content without
     // having read its full untruncated content first via `dream_get_items`.
     if (
@@ -911,9 +1137,159 @@ export function computeDirectoryStats(items: readonly WorkspaceMemoryItem[]): {
   return { count: active.length, chars, visibleInPrompt };
 }
 
+export interface DreamModelUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadInputTokens: number;
+  cacheCreationInputTokens: number;
+  reasoningTokens?: number;
+  costUSD: number;
+  durationMs: number;
+  numTurns: number;
+  modelUsage?: Record<
+    string,
+    {
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadInputTokens: number;
+      cacheCreationInputTokens: number;
+      reasoningTokens?: number;
+      costUSD: number;
+    }
+  >;
+}
+
+function nonNegativeNum(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : 0;
+}
+
 /**
- * Resolve the model connection & preferred small-fast model for a workspace's
- * background Auto Dream pass using HappyClaw's authoritative binding order.
+ * Extract a normalized usage payload from a Claude Agent SDK `result` message
+ * (both `success` and `is_error` outcomes) for `recordUsageEvent()`.
+ */
+export function extractDreamUsageFromResult(
+  event: Record<string, unknown>,
+  fallbackModel?: string | null,
+): DreamModelUsage | null {
+  const durationMs = nonNegativeNum(event.duration_ms);
+  const numTurns = nonNegativeNum(event.num_turns);
+  const rawModelUsage = event.modelUsage;
+
+  const modelUsage: NonNullable<DreamModelUsage['modelUsage']> = {};
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadInputTokens = 0;
+  let cacheCreationInputTokens = 0;
+  let reasoningTokens = 0;
+  let costUSD = 0;
+
+  if (
+    rawModelUsage &&
+    typeof rawModelUsage === 'object' &&
+    !Array.isArray(rawModelUsage)
+  ) {
+    for (const [modelName, rawEntry] of Object.entries(
+      rawModelUsage as Record<string, Record<string, unknown>>,
+    )) {
+      if (!rawEntry || typeof rawEntry !== 'object') continue;
+      const entry = {
+        inputTokens: nonNegativeNum(rawEntry.inputTokens),
+        outputTokens: nonNegativeNum(rawEntry.outputTokens),
+        cacheReadInputTokens: nonNegativeNum(rawEntry.cacheReadInputTokens),
+        cacheCreationInputTokens: nonNegativeNum(
+          rawEntry.cacheCreationInputTokens,
+        ),
+        reasoningTokens: nonNegativeNum(
+          rawEntry.thinkingTokens ?? rawEntry.reasoningTokens,
+        ),
+        costUSD: nonNegativeNum(rawEntry.costUSD),
+      };
+      if (
+        entry.inputTokens +
+          entry.outputTokens +
+          entry.cacheReadInputTokens +
+          entry.cacheCreationInputTokens +
+          entry.reasoningTokens ===
+          0 &&
+        entry.costUSD === 0
+      ) {
+        continue;
+      }
+      modelUsage[modelName] = entry;
+      inputTokens += entry.inputTokens;
+      outputTokens += entry.outputTokens;
+      cacheReadInputTokens += entry.cacheReadInputTokens;
+      cacheCreationInputTokens += entry.cacheCreationInputTokens;
+      reasoningTokens += entry.reasoningTokens;
+      costUSD += entry.costUSD;
+    }
+  }
+
+  if (Object.keys(modelUsage).length === 0) {
+    const rawUsage = event.usage as Record<string, unknown> | undefined;
+    if (rawUsage && typeof rawUsage === 'object') {
+      inputTokens = nonNegativeNum(rawUsage.input_tokens);
+      outputTokens = nonNegativeNum(rawUsage.output_tokens);
+      cacheReadInputTokens = nonNegativeNum(rawUsage.cache_read_input_tokens);
+      cacheCreationInputTokens = nonNegativeNum(
+        rawUsage.cache_creation_input_tokens,
+      );
+      costUSD = nonNegativeNum(event.total_cost_usd);
+      if (
+        inputTokens +
+          outputTokens +
+          cacheReadInputTokens +
+          cacheCreationInputTokens >
+          0 ||
+        costUSD > 0
+      ) {
+        modelUsage[fallbackModel?.trim() || 'unknown'] = {
+          inputTokens,
+          outputTokens,
+          cacheReadInputTokens,
+          cacheCreationInputTokens,
+          reasoningTokens: 0,
+          costUSD,
+        };
+      }
+    }
+  } else if (costUSD === 0) {
+    costUSD = nonNegativeNum(event.total_cost_usd);
+  }
+
+  const totalTokens =
+    inputTokens +
+    outputTokens +
+    cacheReadInputTokens +
+    cacheCreationInputTokens +
+    reasoningTokens;
+  if (totalTokens === 0 && costUSD === 0) {
+    return null;
+  }
+
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadInputTokens,
+    cacheCreationInputTokens,
+    ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+    costUSD,
+    durationMs,
+    numTurns,
+    modelUsage,
+  };
+}
+
+/**
+ * Resolve the model connection & preferred model for a workspace's background
+ * Auto Dream pass using HappyClaw's authoritative binding order
+ * (`resolveModelBinding` without session override):
+ *   1. Workspace Agent's bound connection -> owner main Agent -> system main -> global fallback
+ *   2. Within that connection, prefer `roles.smallFast` (lightweight background
+ *      model) to keep consolidation cost low; when `roles.smallFast` is unset,
+ *      fall back to the bound/connection primary model.
  */
 export async function resolveDreamModelConfig(input: {
   groupFolder: string;
@@ -923,6 +1299,7 @@ export async function resolveDreamModelConfig(input: {
 }): Promise<{
   config: ClaudeProviderConfig;
   model: string | undefined;
+  providerId: string | null;
 } | null> {
   try {
     const [{ resolveModelBinding }, runtimeConfig] = await Promise.all([
@@ -958,6 +1335,7 @@ export async function resolveDreamModelConfig(input: {
       return {
         config: chosenModel ? { ...base, anthropicModel: chosenModel } : base,
         model: chosenModel,
+        providerId: provider.id,
       };
     }
 
@@ -969,6 +1347,7 @@ export async function resolveDreamModelConfig(input: {
         ? { ...fallback, anthropicModel: chosenModel }
         : fallback,
       model: chosenModel,
+      providerId: null,
     };
   } catch (err) {
     logger.warn(
@@ -992,11 +1371,19 @@ export interface DreamModelContext {
   ownerMessagesSinceWatermark: RecentWorkspaceMessageRow[];
   sessionSummaries: RecentWorkspaceSessionSummary[];
   timeoutMs?: number;
+  /** Optional hook fired as soon as the SDK reports token usage (even on errored runs). */
+  onUsage?: (report: {
+    usage: DreamModelUsage;
+    providerId: string | null;
+    model: string | null;
+  }) => void;
 }
 
 export interface DreamModelPassOutput {
   plan: RawDreamPlan;
   model: string | null;
+  providerId?: string | null;
+  usage?: DreamModelUsage | null;
   observedMessages: Map<string, RecentWorkspaceMessageRow>;
   aliasMap?: Map<string, string>;
   inspectedFullItemIds?: Set<string>;
@@ -1503,6 +1890,7 @@ export async function runMemoryDreamModelPass(
     const model = resolved.model || config.anthropicModel || undefined;
     let finalResultText = '';
     let resultSubtype: string | null = null;
+    let capturedUsage: DreamModelUsage | null = null;
 
     const conversation = query({
       prompt: buildDreamPrompt(ctx),
@@ -1534,6 +1922,18 @@ export async function runMemoryDreamModelPass(
     for await (const event of conversation) {
       if (event.type === 'result') {
         resultSubtype = event.subtype ?? null;
+        const usage = extractDreamUsageFromResult(
+          event as unknown as Record<string, unknown>,
+          model ?? null,
+        );
+        if (usage) {
+          capturedUsage = usage;
+          ctx.onUsage?.({
+            usage,
+            providerId: resolved.providerId,
+            model: model ?? null,
+          });
+        }
         if (event.subtype === 'success' && !event.is_error) {
           finalResultText = event.result;
         } else if (event.is_error) {
@@ -1560,6 +1960,8 @@ export async function runMemoryDreamModelPass(
     return {
       plan,
       model: model ?? null,
+      providerId: resolved.providerId,
+      usage: capturedUsage,
       observedMessages,
       aliasMap,
       inspectedFullItemIds,

@@ -62,6 +62,19 @@ export async function runMemoryDreamScheduledPass(options?: {
   };
 
   const jids = listActiveWorkspaceJidsForDream();
+  let billingCheck: {
+    isBillingEnabled: () => boolean;
+    checkBillingAccess: (
+      userId: string,
+      userRole: string,
+    ) => { allowed: boolean };
+  } | null = null;
+  try {
+    billingCheck = await import('./billing.js');
+  } catch {
+    billingCheck = null;
+  }
+
   for (const workspaceJid of jids) {
     if (summary.executed >= cap) break;
     const group = getRegisteredGroup(workspaceJid);
@@ -69,6 +82,19 @@ export async function runMemoryDreamScheduledPass(options?: {
     if (!group || !ownerId) continue;
     const owner = getUserById(ownerId);
     if (!owner || owner.status !== 'active') continue;
+
+    if (
+      billingCheck &&
+      owner.role !== 'admin' &&
+      billingCheck.isBillingEnabled()
+    ) {
+      const access = billingCheck.checkBillingAccess(owner.id, owner.role);
+      if (!access.allowed) {
+        summary.evaluated += 1;
+        summary.skipped += 1;
+        continue;
+      }
+    }
 
     summary.evaluated += 1;
     try {
