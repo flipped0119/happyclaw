@@ -677,7 +677,7 @@ const AttentionSection = memo(function AttentionSection({
           {result.totalCount}
         </Badge>
       </div>
-      <ul className="rounded-lg bg-surface-raised/80 p-0.5 ring-1 ring-surface-border/70">
+      <ul className="rounded-lg bg-surface-raised/80 py-0.5 ring-1 ring-surface-border/70">
         {result.items.map((item) => (
           <AttentionRow
             key={item.group.jid}
@@ -847,7 +847,7 @@ export function AgentAvatar({
       color={identity.color}
       fallbackChar={identity.fallbackChar}
       size="sm"
-      className={touch ? 'size-6 text-sm' : 'size-5 text-xs'}
+      className={touch ? 'size-6 text-sm' : 'size-[18px] text-[11px]'}
     />
   );
 }

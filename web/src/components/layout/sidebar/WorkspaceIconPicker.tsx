@@ -79,7 +79,7 @@ export function WorkspaceGlyph({
         color={identity.color}
         fallbackChar={identity.fallbackChar}
         size="sm"
-        className={touch ? 'size-6 text-sm' : 'size-5 text-xs'}
+        className={touch ? 'size-6 text-sm' : 'size-[18px] text-[11px]'}
       />
     );
   }
@@ -92,7 +92,7 @@ export function WorkspaceGlyph({
       return (
         <Layers
           data-workspace-glyph="multi"
-          className={cn(sizeClass, 'text-primary-text/80')}
+          className={cn(sizeClass, 'text-muted-foreground')}
         />
       );
     case 'code':
