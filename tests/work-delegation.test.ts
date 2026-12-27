@@ -308,6 +308,8 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+  delete process.env.DELEGATED_OPEN_PER_SESSION;
+  delete process.env.DELEGATED_OPEN_PER_WORKSPACE;
   settleOpenItems();
   stopped.length = 0;
   broadcasts.length = 0;
