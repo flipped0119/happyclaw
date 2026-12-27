@@ -72,6 +72,8 @@ interface SessionTreeListProps {
    * every expanded list on each route change.
    */
   navigate: NavigateToPath;
+  /** When the sidebar's "进行中" filter is active, show only running sessions. */
+  runningOnly?: boolean;
 }
 
 /** Sessions nested under an expanded workspace in the desktop sidebar. */
@@ -81,6 +83,7 @@ export const SessionTreeList = memo(function SessionTreeList({
   activeSessionId,
   depth = 0,
   navigate,
+  runningOnly = false,
 }: SessionTreeListProps) {
   const { containerRef, sessions } = useWorkspaceSessions<HTMLDivElement>(
     group.jid,
@@ -91,8 +94,26 @@ export const SessionTreeList = memo(function SessionTreeList({
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE);
   const [query, setQuery] = useState('');
   const [renameTarget, setRenameTarget] = useState<AgentInfo | null>(null);
+  const runnerStates = useGroupsStore((s) => s.runnerStates);
+  const runnerStatesSynced = useGroupsStore((s) => s.runnerStatesSynced);
 
-  const normalizedQuery = query.trim().toLocaleLowerCase();
+  const baseSessions = useMemo(
+    () =>
+      runningOnly
+        ? sessions.filter((session) =>
+            isSessionRunning(
+              runnerStates,
+              runnerStatesSynced,
+              group.jid,
+              session.id,
+              session.status,
+            ),
+          )
+        : sessions,
+    [runningOnly, sessions, runnerStates, runnerStatesSynced, group.jid],
+  );
+
+  const normalizedQuery = runningOnly ? '' : query.trim().toLocaleLowerCase();
   // Lowercased name and preview per session, built once per list while
   // searching instead of for every session on every keystroke.
   const searching = normalizedQuery.length > 0;
@@ -100,22 +121,22 @@ export const SessionTreeList = memo(function SessionTreeList({
     () =>
       searching
         ? new Map(
-            sessions.map((session) => [
+            baseSessions.map((session) => [
               session.id,
               `${session.name}\n${messagePreview(session)}`.toLocaleLowerCase(),
             ]),
           )
         : null,
-    [sessions, searching],
+    [baseSessions, searching],
   );
   const filtered = useMemo(
     () =>
       searchText
-        ? sessions.filter((session) =>
+        ? baseSessions.filter((session) =>
             searchText.get(session.id)?.includes(normalizedQuery),
           )
-        : sessions,
-    [sessions, searchText, normalizedQuery],
+        : baseSessions,
+    [baseSessions, searchText, normalizedQuery],
   );
   // Sessions an automation opened fold into its row, where its newest is.
   const items = useMemo(() => sessionListItems(filtered), [filtered]);
@@ -134,8 +155,6 @@ export const SessionTreeList = memo(function SessionTreeList({
     onRename: setRenameTarget,
   });
 
-  const runnerStates = useGroupsStore((s) => s.runnerStates);
-  const runnerStatesSynced = useGroupsStore((s) => s.runnerStatesSynced);
   const renderSession = (session: AgentInfo) => {
     const menu = menuFor(session);
     const name = sessionDisplayName(session);
@@ -170,6 +189,10 @@ export const SessionTreeList = memo(function SessionTreeList({
     );
   };
 
+  if (runningOnly && items.length === 0) {
+    return <div ref={containerRef} className="hidden" />;
+  }
+
   return (
     <div
       ref={containerRef}
@@ -183,7 +206,7 @@ export const SessionTreeList = memo(function SessionTreeList({
           depth > 0 ? 'left-[1.625rem]' : 'left-3.5',
         )}
       />
-      {sessions.length >= SEARCH_THRESHOLD && (
+      {!runningOnly && sessions.length >= SEARCH_THRESHOLD && (
         <label className="mb-0.5 ml-2 flex h-7 items-center gap-1.5 rounded-md px-2 text-caption text-muted-foreground focus-within:bg-surface-hover">
           <Search className="size-3.5 shrink-0" />
           <span className="sr-only">搜索会话</span>

@@ -1290,32 +1290,40 @@ const WorkspaceRow = memo(function WorkspaceRow({
         {showUnread ? (
           <Badge
             variant="info"
-            className="h-4.5 rounded-full px-1.5 tabular-nums"
+            className="h-4.5 rounded-full px-1.5 tabular-nums pointer-fine:group-hover/sidebar-row:hidden pointer-fine:group-has-[:focus-visible]/sidebar-row:hidden pointer-fine:group-has-[[aria-expanded=true]]/sidebar-row:hidden"
             aria-label={`${unread} 条未读回复`}
           >
             {unread > 99 ? '99+' : unread}
           </Badge>
         ) : isRunning ? (
           <Spinner
-            className="size-3 text-muted-foreground"
+            className="mr-1 size-3 shrink-0 text-muted-foreground pointer-fine:group-hover/sidebar-row:hidden pointer-fine:group-has-[:focus-visible]/sidebar-row:hidden pointer-fine:group-has-[[aria-expanded=true]]/sidebar-row:hidden"
             aria-label="运行中"
           />
         ) : null}
-        {nested && canModify && actions.onCreateSession && (
-          <CreateSessionButton
-            label={`${createSessionLabel(group)}（${displayName}）`}
-            onCreate={() => actions.onCreateSession!(group)}
+        <span
+          className={cn(
+            'flex shrink-0 items-center',
+            !touch &&
+              'pointer-fine:hidden pointer-fine:group-hover/sidebar-row:flex pointer-fine:group-has-[:focus-visible]/sidebar-row:flex pointer-fine:has-[[aria-expanded=true]]:flex',
+          )}
+        >
+          {nested && canModify && actions.onCreateSession && (
+            <CreateSessionButton
+              label={`${createSessionLabel(group)}（${displayName}）`}
+              onCreate={() => actions.onCreateSession!(group)}
+            />
+          )}
+          <WorkspaceRowMenu
+            group={group}
+            isHome={isHome}
+            isArchived={isArchived}
+            displayName={displayName}
+            agentId={agentId}
+            actions={rowMenuActions}
+            touch={touch}
           />
-        )}
-        <WorkspaceRowMenu
-          group={group}
-          isHome={isHome}
-          isArchived={isArchived}
-          displayName={displayName}
-          agentId={agentId}
-          actions={rowMenuActions}
-          touch={touch}
-        />
+        </span>
       </div>
       {nested && (
         <AnimatePresence initial={false}>
