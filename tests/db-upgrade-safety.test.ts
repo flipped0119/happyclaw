@@ -236,6 +236,9 @@ describe('schema version head', () => {
     // by auth-factor-store.ts (schema-v93-auth-factors.test.ts).
     // v94: passkeys, webauthn_credentials, created by auth-factor-store.ts
     // (schema-v94-passkeys.test.ts).
-    expect(db.CURRENT_SCHEMA_VERSION).toBe(94);
+    // v95: Workspace Memory Auto Dream, workspace_memory_dream_state (with
+    // optional model_config_id / model) and workspace_memory_dream_runs,
+    // created by memory-dream-store.ts (schema-v95-memory-dream.test.ts).
+    expect(db.CURRENT_SCHEMA_VERSION).toBe(95);
   });
 });

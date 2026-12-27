@@ -966,6 +966,8 @@ export function initDatabase(
   // even when legacy FK violations forced foreign_keys=OFF.
   createWorkspaceMemorySchema(db);
   bindWorkspaceMemoryDatabase(db);
+  // v94 -> v95: Workspace Memory Auto Dream (workspace_memory_dream_state,
+  // workspace_memory_dream_runs). Additive and idempotent when pre-existing.
   initMemoryDreamStore(db);
 
   // Auth tables
@@ -9969,6 +9971,7 @@ export function resetWorkspaceKnowledgeForRebuild(workspaceJid: string): void {
     }
 
     resetWorkspaceMemoryData(workspaceJid);
+    deleteWorkspaceMemoryDreamData(workspaceJid);
     prepareCached(`DELETE FROM workspace_onboarding_states
        WHERE workspace_jid = ? AND flow_key = ?`).run(
       workspaceJid,

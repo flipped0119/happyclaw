@@ -1,12 +1,7 @@
 /**
  * Background scheduler for Workspace Memory Auto Dream.
- *
- * Follows the same lifecycle pattern as `model-catalog-sync.ts`:
- *  - On startup, immediately settles any interrupted runs/locks left by a prior
- *    crashed process (even if automatic dreaming is disabled).
- *  - After a short startup delay, scans active enabled workspaces periodically.
- *  - Caps actual executed model passes per tick so a busy server never spikes
- *    token spend; skipped workspaces do not consume the per-tick budget.
+ * Settles interrupted runs on startup, then periodically scans enabled active
+ * workspaces up to `maxPassesPerTick` actual model passes per tick.
  */
 import { getRegisteredGroup, getUserById } from './db.js';
 import { logger } from './logger.js';
@@ -28,8 +23,9 @@ function schedulerDisabledByEnv(): boolean {
 
 function maxPassesPerTick(): number {
   const raw = Number(process.env.HAPPYCLAW_MEMORY_DREAM_MAX_PER_TICK);
-  if (Number.isInteger(raw) && raw >= 1 && raw <= 20) return raw;
-  return DEFAULT_MAX_PASSES_PER_TICK;
+  return Number.isInteger(raw) && raw >= 1 && raw <= 20
+    ? raw
+    : DEFAULT_MAX_PASSES_PER_TICK;
 }
 
 export interface MemoryDreamScheduledPassSummary {
@@ -40,11 +36,6 @@ export interface MemoryDreamScheduledPassSummary {
   failed: number;
 }
 
-/**
- * Run one scheduled pass across active workspaces, executing at most
- * `maxPasses` actual model passes (workspaces skipped by gates do not count
- * against the cap).
- */
 export async function runMemoryDreamScheduledPass(options?: {
   now?: Date;
   maxPasses?: number;
@@ -61,39 +52,31 @@ export async function runMemoryDreamScheduledPass(options?: {
     failed: 0,
   };
 
-  const jids = listActiveWorkspaceJidsForDream();
-  let billingCheck: {
+  let billing: {
     isBillingEnabled: () => boolean;
-    checkBillingAccess: (
-      userId: string,
-      userRole: string,
-    ) => { allowed: boolean };
+    checkBillingAccess: (userId: string, role: string) => { allowed: boolean };
   } | null = null;
   try {
-    billingCheck = await import('./billing.js');
+    billing = await import('./billing.js');
   } catch {
-    billingCheck = null;
+    billing = null;
   }
 
-  for (const workspaceJid of jids) {
+  for (const workspaceJid of listActiveWorkspaceJidsForDream()) {
     if (summary.executed >= cap) break;
     const group = getRegisteredGroup(workspaceJid);
-    const ownerId = group?.created_by;
-    if (!group || !ownerId) continue;
-    const owner = getUserById(ownerId);
-    if (!owner || owner.status !== 'active') continue;
+    const owner = group?.created_by ? getUserById(group.created_by) : undefined;
+    if (!group || !owner || owner.status !== 'active') continue;
 
     if (
-      billingCheck &&
+      billing &&
       owner.role !== 'admin' &&
-      billingCheck.isBillingEnabled()
+      billing.isBillingEnabled() &&
+      !billing.checkBillingAccess(owner.id, owner.role).allowed
     ) {
-      const access = billingCheck.checkBillingAccess(owner.id, owner.role);
-      if (!access.allowed) {
-        summary.evaluated += 1;
-        summary.skipped += 1;
-        continue;
-      }
+      summary.evaluated += 1;
+      summary.skipped += 1;
+      continue;
     }
 
     summary.evaluated += 1;
@@ -170,10 +153,7 @@ export function initMemoryDreamScheduler(options?: {
       );
     }
   }
-
-  if (schedulerDisabledByEnv()) return;
-  if (startTimer || tickTimer) return;
-
+  if (schedulerDisabledByEnv() || startTimer || tickTimer) return;
   startTimer = setTimeout(() => {
     startTimer = null;
     void scheduledTick();

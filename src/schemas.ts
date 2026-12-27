@@ -821,6 +821,8 @@ export const WorkspaceMemoryDreamConfigPatchSchema = z
     mode: z.enum(['auto', 'propose']).optional(),
     minHours: z.number().int().min(1).max(720).optional(),
     minSessions: z.number().int().min(1).max(100).optional(),
+    modelConfigId: SessionModelSelectionSchema.shape.modelConfigId.optional(),
+    model: ChoiceModelSchema,
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, {

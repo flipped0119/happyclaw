@@ -76,6 +76,8 @@ interface SessionModelChoiceFieldProps {
   disabled?: boolean;
   /** For the connection control, so a field label can point at it. */
   id?: string;
+  /** Hide the reasoning-effort picker (e.g., background consolidation). */
+  hideEffort?: boolean;
 }
 
 /**
@@ -89,6 +91,7 @@ export function SessionModelChoiceField({
   onChange,
   disabled = false,
   id,
+  hideEffort = false,
 }: SessionModelChoiceFieldProps) {
   // A picker opening wants the connections as they are now.
   const loaded = useWorkspaceModelOptions(workspaceJid, { refresh: true });
@@ -121,7 +124,10 @@ export function SessionModelChoiceField({
       ? value.effort
       : null;
   const showEffort =
-    !!value && settled && (levels.efforts.length > 0 || !!unlistedEffort);
+    !hideEffort &&
+    !!value &&
+    settled &&
+    (levels.efforts.length > 0 || !!unlistedEffort);
 
   const pickConnection = (next: string) =>
     onChange(

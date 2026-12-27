@@ -283,7 +283,7 @@ memoryRoutes.patch('/workspaces/:workspaceJid/dream/config', async (c) => {
   if (!parsed.success) return validationError(c, parsed.error.format());
   try {
     const user = c.get('user') as AuthUser;
-    const config = updateWorkspaceMemoryDreamConfig({
+    const config = await updateWorkspaceMemoryDreamConfig({
       actor: actor(user),
       workspaceJid: c.req.param('workspaceJid'),
       patch: parsed.data,

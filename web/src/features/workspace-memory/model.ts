@@ -179,6 +179,8 @@ export interface MemoryDreamConfig {
   mode: MemoryDreamMode;
   minHours: number;
   minSessions: number;
+  modelConfigId: string | null;
+  model: string | null;
 }
 
 export interface MemoryDreamEvidenceQuote {

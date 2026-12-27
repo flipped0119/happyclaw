@@ -10,6 +10,7 @@ import {
 import { toast } from 'sonner';
 
 import { api } from '@/api/client';
+import { SessionModelChoiceField } from '@/components/chat/SessionModelChoiceField';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -29,6 +30,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
+import type { ModelChoice } from '@/lib/session-model-choice';
 import { confirmDialog } from '@/stores/confirm';
 import { errorMessageOr } from '@/utils/error';
 import {
@@ -53,12 +55,11 @@ interface MemoryDreamDialogProps {
   onMutated: () => Promise<void> | void;
 }
 
+type BadgeVariant = 'default' | 'secondary' | 'outline' | 'destructive';
+
 const OP_LABELS: Record<
   MemoryDreamPlannedOperation['op'],
-  {
-    label: string;
-    variant: 'default' | 'secondary' | 'outline' | 'destructive';
-  }
+  { label: string; variant: BadgeVariant }
 > = {
   create: { label: '新增', variant: 'default' },
   update: { label: '合并/更新', variant: 'secondary' },
@@ -68,10 +69,7 @@ const OP_LABELS: Record<
 
 const STATUS_LABELS: Record<
   MemoryDreamRunRecord['status'],
-  {
-    label: string;
-    variant: 'default' | 'secondary' | 'outline' | 'destructive';
-  }
+  { label: string; variant: BadgeVariant }
 > = {
   running: { label: '整理中', variant: 'secondary' },
   changed: { label: '已应用', variant: 'default' },
@@ -81,7 +79,7 @@ const STATUS_LABELS: Record<
   dry_run: { label: '仅预览', variant: 'secondary' },
 };
 
-const GATE_REASON_LABELS: Record<string, string> = {
+const GATE_LABELS: Record<string, string> = {
   disabled: '自动整理已关闭',
   cooldown: '冷却期内',
   failure_backoff: '上次失败/熔断，退避等待中',
@@ -92,14 +90,15 @@ const GATE_REASON_LABELS: Record<string, string> = {
 
 function formatTime(iso: string | null): string {
   if (!iso) return '从未';
-  const parsed = Date.parse(iso);
-  if (!Number.isFinite(parsed)) return iso;
-  return new Date(parsed).toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts)
+    ? new Date(ts).toLocaleString('zh-CN', {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : iso;
 }
 
 export function MemoryDreamDialog({
@@ -111,26 +110,33 @@ export function MemoryDreamDialog({
 }: MemoryDreamDialogProps) {
   const [status, setStatus] = useState<WorkspaceMemoryDreamStatus | null>(null);
   const [loading, setLoading] = useState(false);
-  const [savingConfig, setSavingConfig] = useState(false);
-  const [runningKind, setRunningKind] = useState<'dry_run' | 'apply' | null>(
-    null,
-  );
-  const [undoingRunId, setUndoingRunId] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [running, setRunning] = useState<'dry_run' | 'apply' | null>(null);
+  const [undoingId, setUndoingId] = useState<string | null>(null);
   const [previewRun, setPreviewRun] = useState<MemoryDreamRunRecord | null>(
     null,
   );
-
-  const [enabled, setEnabled] = useState(true);
+  const [enabled, setEnabled] = useState(false);
   const [mode, setMode] = useState<MemoryDreamMode>('propose');
   const [minHours, setMinHours] = useState('24');
   const [minSessions, setMinSessions] = useState('5');
+  const [modelChoice, setModelChoice] = useState<ModelChoice | null>(null);
   const loadGenRef = useRef(0);
 
-  const syncForm = useCallback((config: MemoryDreamConfig) => {
-    setEnabled(config.enabled);
-    setMode(config.mode);
-    setMinHours(String(config.minHours));
-    setMinSessions(String(config.minSessions));
+  const syncForm = useCallback((cfg: MemoryDreamConfig) => {
+    setEnabled(cfg.enabled);
+    setMode(cfg.mode);
+    setMinHours(String(cfg.minHours));
+    setMinSessions(String(cfg.minSessions));
+    setModelChoice(
+      cfg.modelConfigId
+        ? {
+            modelConfigId: cfg.modelConfigId,
+            model: cfg.model ?? null,
+            effort: null,
+          }
+        : null,
+    );
   }, []);
 
   const loadStatus = useCallback(async () => {
@@ -145,12 +151,11 @@ export function MemoryDreamDialog({
       setStatus(loaded);
       syncForm(loaded.config);
     } catch (error) {
-      if (loadGenRef.current !== gen) return;
-      toast.error(errorMessageOr(error, '加载自动整理状态失败'));
-    } finally {
       if (loadGenRef.current === gen) {
-        setLoading(false);
+        toast.error(errorMessageOr(error, '加载自动整理状态失败'));
       }
+    } finally {
+      if (loadGenRef.current === gen) setLoading(false);
     }
   }, [workspaceJid, syncForm]);
 
@@ -175,17 +180,24 @@ export function MemoryDreamDialog({
       toast.error('最少活跃会话数需为 1–100 之间的整数');
       return;
     }
-    setSavingConfig(true);
+    setSaving(true);
     try {
-      const payload: MemoryDreamConfig = {
-        enabled: override?.enabled ?? enabled,
-        mode: override?.mode ?? mode,
-        minHours: hours,
-        minSessions: sessions,
-      };
       const res = await api.patch<{ config: MemoryDreamConfig }>(
         memoryDreamConfigPath(workspaceJid),
-        payload,
+        {
+          enabled: override?.enabled ?? enabled,
+          mode: override?.mode ?? mode,
+          minHours: hours,
+          minSessions: sessions,
+          modelConfigId:
+            override?.modelConfigId !== undefined
+              ? override.modelConfigId
+              : (modelChoice?.modelConfigId ?? null),
+          model:
+            override?.model !== undefined
+              ? override.model
+              : (modelChoice?.model ?? null),
+        },
       );
       syncForm(res.config);
       toast.success('自动整理配置已更新');
@@ -193,27 +205,20 @@ export function MemoryDreamDialog({
     } catch (error) {
       toast.error(errorMessageOr(error, '保存自动整理配置失败'));
     } finally {
-      setSavingConfig(false);
+      setSaving(false);
     }
   };
 
-  const handleRun = async (options: {
-    dryRun: boolean;
-    allowHighChurn?: boolean;
-  }) => {
-    if (!workspaceJid || runningKind) return;
-    setRunningKind(options.dryRun ? 'dry_run' : 'apply');
+  const handleRun = async (dryRun: boolean, allowHighChurn = false) => {
+    if (!workspaceJid || running) return;
+    setRunning(dryRun ? 'dry_run' : 'apply');
     try {
       const res = await api.post<WorkspaceMemoryDreamRunResponse>(
         memoryDreamRunPath(workspaceJid),
-        {
-          dryRun: options.dryRun,
-          force: true,
-          allowHighChurn: options.allowHighChurn ?? false,
-        },
+        { dryRun, force: true, allowHighChurn },
       );
       if (res.run) {
-        if (options.dryRun) {
+        if (dryRun) {
           setPreviewRun(res.run);
           toast.success(
             res.run.operations.length > 0
@@ -222,9 +227,7 @@ export function MemoryDreamDialog({
           );
         } else if (res.run.status === 'blocked') {
           setPreviewRun(res.run);
-          toast.warning(
-            '本次整理触发了安全熔断（移除比例 >40%），请先预览确认',
-          );
+          toast.warning('触发安全熔断（移除比例 >40%），请先预览确认');
         } else if (res.run.status === 'changed') {
           setPreviewRun(null);
           toast.success('记忆整理已应用，随时可在历史中一键撤回');
@@ -237,27 +240,23 @@ export function MemoryDreamDialog({
       await loadStatus();
     } catch (error) {
       toast.error(
-        errorMessageOr(
-          error,
-          options.dryRun ? '预览整理失败' : '执行记忆整理失败',
-        ),
+        errorMessageOr(error, dryRun ? '预览整理失败' : '执行记忆整理失败'),
       );
     } finally {
-      setRunningKind(null);
+      setRunning(null);
     }
   };
 
   const handleUndo = async (run: MemoryDreamRunRecord) => {
-    if (!workspaceJid || undoingRunId) return;
-    const confirmed = await confirmDialog({
+    if (!workspaceJid || undoingId) return;
+    const ok = await confirmDialog({
       title: '撤回这次记忆整理？',
       message:
-        '将按版本记录逆序恢复本批整理修改、替代或删除的记忆条目。若其中有条目在整理后被你手动编辑过，为防止覆盖手改，撤回会自动中止。',
+        '将逆序恢复本批整理修改、替代或删除的条目。若条目在整理后被手改，撤回将中止以保护手改。',
       confirmText: '确认撤回',
     });
-    if (!confirmed) return;
-
-    setUndoingRunId(run.id);
+    if (!ok) return;
+    setUndoingId(run.id);
     try {
       const res = await api.post<{ restoredCount: number }>(
         memoryDreamUndoPath(workspaceJid, run.id),
@@ -270,21 +269,40 @@ export function MemoryDreamDialog({
       toast.error(errorMessageOr(error, '撤回整理失败'));
       await loadStatus();
     } finally {
-      setUndoingRunId(null);
+      setUndoingId(null);
     }
   };
 
-  const handleApplyWithHighChurn = async () => {
-    const confirmed = await confirmDialog({
-      title: '确认忽略高比例清理熔断并应用？',
-      message:
-        '本次整理将清理或替代超过 40% 的活跃记忆。应用后仍可在 45 天内一键撤回。',
-      confirmText: '确认应用',
-      variant: 'danger',
-    });
-    if (!confirmed) return;
-    await handleRun({ dryRun: false, allowHighChurn: true });
-  };
+  const metricCards = status
+    ? [
+        {
+          label: '活跃记忆预算',
+          value: `${status.metrics.activeMemoryCount} / ${status.metrics.directoryMaxEntries} 条`,
+          sub: `${status.metrics.directoryChars} / ${status.metrics.directoryMaxChars} 字`,
+        },
+        {
+          label: '待整理增量',
+          value: `${status.metrics.pendingSessions} 会话`,
+          sub: `${status.metrics.pendingOwnerMessages} 条主人消息`,
+        },
+        {
+          label: '上次成功整理',
+          value: formatTime(status.state.lastConsolidatedAt),
+          sub: status.state.running ? '正在整理中' : '空闲',
+        },
+        {
+          label: '自动门禁状态',
+          value: status.metrics.gate.allowed
+            ? '满足自动触发'
+            : GATE_LABELS[status.metrics.gate.reason ?? ''] ||
+              status.metrics.gate.reason ||
+              '等待中',
+          sub: status.metrics.gate.nextEligibleAt
+            ? `下次 ${formatTime(status.metrics.gate.nextEligibleAt)}`
+            : null,
+        },
+      ]
+    : [];
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -296,7 +314,7 @@ export function MemoryDreamDialog({
           </DialogTitle>
           <DialogDescription>
             {workspaceName} ·
-            定期后台盘点存量记忆与近期主人对话，合并碎片、消解过时事实并维持目录预算，所有批量改动支持一键撤回。
+            按需或定期盘点存量记忆与近期主人对话，合并碎片并消解过时事实，所有批量改动支持一键撤回。
           </DialogDescription>
         </DialogHeader>
 
@@ -306,61 +324,24 @@ export function MemoryDreamDialog({
             正在读取工作区整理状态…
           </div>
         ) : (
-          <div className="space-y-5">
-            {status && (
+          <div className="space-y-4">
+            {metricCards.length > 0 && (
               <div className="grid grid-cols-2 gap-3 rounded-lg bg-surface-raised p-3 ring-1 ring-surface-border sm:grid-cols-4">
-                <div>
-                  <div className="text-micro text-muted-foreground">
-                    活跃记忆预算
-                  </div>
-                  <div className="mt-0.5 text-label text-foreground tabular-nums">
-                    {status.metrics.activeMemoryCount} /{' '}
-                    {status.metrics.directoryMaxEntries} 条
-                  </div>
-                  <div className="text-micro text-muted-foreground tabular-nums">
-                    {status.metrics.directoryChars} /{' '}
-                    {status.metrics.directoryMaxChars} 字
-                  </div>
-                </div>
-                <div>
-                  <div className="text-micro text-muted-foreground">
-                    待整理增量
-                  </div>
-                  <div className="mt-0.5 text-label text-foreground tabular-nums">
-                    {status.metrics.pendingSessions} 会话
-                  </div>
-                  <div className="text-micro text-muted-foreground tabular-nums">
-                    {status.metrics.pendingOwnerMessages} 条主人消息
-                  </div>
-                </div>
-                <div>
-                  <div className="text-micro text-muted-foreground">
-                    上次成功整理
-                  </div>
-                  <div className="mt-0.5 text-label text-foreground tabular-nums">
-                    {formatTime(status.state.lastConsolidatedAt)}
-                  </div>
-                  <div className="text-micro text-muted-foreground">
-                    {status.state.running ? '正在整理中' : '空闲'}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-micro text-muted-foreground">
-                    自动门禁状态
-                  </div>
-                  <div className="mt-0.5 text-label text-foreground">
-                    {status.metrics.gate.allowed
-                      ? '满足自动触发'
-                      : GATE_REASON_LABELS[status.metrics.gate.reason ?? ''] ||
-                        status.metrics.gate.reason ||
-                        '等待中'}
-                  </div>
-                  {status.metrics.gate.nextEligibleAt && (
-                    <div className="text-micro text-muted-foreground tabular-nums">
-                      下次 {formatTime(status.metrics.gate.nextEligibleAt)}
+                {metricCards.map((c) => (
+                  <div key={c.label}>
+                    <div className="text-micro text-muted-foreground">
+                      {c.label}
                     </div>
-                  )}
-                </div>
+                    <div className="mt-0.5 text-label text-foreground tabular-nums">
+                      {c.value}
+                    </div>
+                    {c.sub && (
+                      <div className="text-micro text-muted-foreground tabular-nums">
+                        {c.sub}
+                      </div>
+                    )}
+                  </div>
+                ))}
               </div>
             )}
 
@@ -371,13 +352,13 @@ export function MemoryDreamDialog({
                     启用后台定时整理
                   </div>
                   <p className="text-caption text-muted-foreground">
-                    空闲期满足时间与活跃会话门禁后自动整理，优先使用连接的轻量模型（roles.smallFast），未配置时回退至主力模型；零增量不消耗
-                    Token，实际消耗记入用量统计。
+                    默认关闭；开启后在空闲期满足门禁时整理，默认优先用连接轻量模型（roles.smallFast），零增量不耗
+                    Token，消耗记入用量统计。
                   </p>
                 </div>
                 <Switch
                   checked={enabled}
-                  disabled={savingConfig}
+                  disabled={saving}
                   onCheckedChange={(checked) => {
                     setEnabled(checked);
                     void handleSaveConfig({ enabled: checked });
@@ -392,18 +373,18 @@ export function MemoryDreamDialog({
                   </Label>
                   <Select
                     value={mode}
-                    onValueChange={(value) => setMode(value as MemoryDreamMode)}
-                    disabled={savingConfig}
+                    onValueChange={(v) => setMode(v as MemoryDreamMode)}
+                    disabled={saving}
                   >
                     <SelectTrigger id="dream-mode">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="auto">
-                        自动应用（带 40% 熔断与撤回）
-                      </SelectItem>
                       <SelectItem value="propose">
-                        仅提议新条目（修改留待审核）
+                        仅提议新条目（默认安全档）
+                      </SelectItem>
+                      <SelectItem value="auto">
+                        自动应用（40% 熔断 + 可撤回）
                       </SelectItem>
                     </SelectContent>
                   </Select>
@@ -419,7 +400,7 @@ export function MemoryDreamDialog({
                     max={720}
                     value={minHours}
                     onChange={(e) => setMinHours(e.target.value)}
-                    disabled={savingConfig}
+                    disabled={saving}
                   />
                 </div>
                 <div className="space-y-1">
@@ -433,9 +414,25 @@ export function MemoryDreamDialog({
                     max={100}
                     value={minSessions}
                     onChange={(e) => setMinSessions(e.target.value)}
-                    disabled={savingConfig}
+                    disabled={saving}
                   />
                 </div>
+              </div>
+
+              <div className="space-y-1.5 border-t border-surface-border pt-3">
+                <Label htmlFor="dream-model" className="text-caption">
+                  整理模型（可选，留空沿用连接 roles.smallFast 或工作区默认）
+                </Label>
+                <SessionModelChoiceField
+                  id="dream-model"
+                  workspaceJid={workspaceJid}
+                  value={modelChoice}
+                  onChange={(next) =>
+                    setModelChoice(next ? { ...next, effort: null } : null)
+                  }
+                  disabled={saving}
+                  hideEffort
+                />
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -443,19 +440,19 @@ export function MemoryDreamDialog({
                   size="sm"
                   variant="outline"
                   onClick={() => void handleSaveConfig()}
-                  disabled={savingConfig}
+                  disabled={saving}
                 >
-                  {savingConfig && <Loader2 className="animate-spin" />}
-                  保存阈值设置
+                  {saving && <Loader2 className="animate-spin" />}
+                  保存配置
                 </Button>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => void handleRun({ dryRun: true })}
-                    disabled={runningKind !== null}
+                    onClick={() => void handleRun(true)}
+                    disabled={running !== null}
                   >
-                    {runningKind === 'dry_run' ? (
+                    {running === 'dry_run' ? (
                       <Loader2 className="animate-spin" />
                     ) : (
                       <Eye />
@@ -464,10 +461,10 @@ export function MemoryDreamDialog({
                   </Button>
                   <Button
                     size="sm"
-                    onClick={() => void handleRun({ dryRun: false })}
-                    disabled={runningKind !== null}
+                    onClick={() => void handleRun(false)}
+                    disabled={running !== null}
                   >
-                    {runningKind === 'apply' ? (
+                    {running === 'apply' ? (
                       <Loader2 className="animate-spin" />
                     ) : (
                       <Play />
@@ -494,60 +491,65 @@ export function MemoryDreamDialog({
                       </span>
                     )}
                   </div>
-                  {previewRun.operations.length > 0 && (
-                    <div className="flex items-center gap-2">
-                      {previewRun.stats?.circuitBroken ? (
-                        <Button
-                          size="sm"
-                          variant="destructive"
-                          onClick={() => void handleApplyWithHighChurn()}
-                          disabled={runningKind !== null}
-                        >
-                          <AlertTriangle />
-                          忽略熔断并应用
-                        </Button>
-                      ) : (
-                        <Button
-                          size="sm"
-                          onClick={() => void handleRun({ dryRun: false })}
-                          disabled={runningKind !== null}
-                        >
-                          <Play />
-                          应用此方案
-                        </Button>
-                      )}
-                    </div>
-                  )}
+                  {previewRun.operations.length > 0 &&
+                    (previewRun.stats?.circuitBroken ? (
+                      <Button
+                        size="sm"
+                        variant="destructive"
+                        onClick={async () => {
+                          if (
+                            await confirmDialog({
+                              title: '确认忽略高比例清理熔断并应用？',
+                              message:
+                                '本次整理将清理或替代超过 40% 的活跃记忆。应用后仍可在 45 天内一键撤回。',
+                              confirmText: '确认应用',
+                              variant: 'danger',
+                            })
+                          ) {
+                            await handleRun(false, true);
+                          }
+                        }}
+                        disabled={running !== null}
+                      >
+                        <AlertTriangle />
+                        忽略熔断并应用
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        onClick={() => void handleRun(false)}
+                        disabled={running !== null}
+                      >
+                        <Play />
+                        应用此方案
+                      </Button>
+                    ))}
                 </div>
-
                 {previewRun.summary && (
                   <p className="text-caption text-muted-foreground">
                     {previewRun.summary}
                   </p>
                 )}
-
                 {previewRun.operations.length === 0 ? (
                   <p className="text-caption text-muted-foreground">
                     未发现需要合并、替代或清理的记忆条目。
                   </p>
                 ) : (
                   <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
-                    {previewRun.operations.map((op, index) => {
+                    {previewRun.operations.map((op, i) => {
                       const meta = OP_LABELS[op.op];
-                      const kindLabel = op.kind
-                        ? KIND_META[op.kind]?.label
-                        : op.beforeKind
-                          ? KIND_META[op.beforeKind]?.label
-                          : null;
+                      const kind = op.kind ?? op.beforeKind;
                       return (
                         <div
-                          key={`${op.op}-${op.itemId ?? index}`}
+                          key={`${op.op}-${op.itemId ?? i}`}
                           className="space-y-1.5 rounded-md bg-background p-2.5 ring-1 ring-surface-border"
                         >
                           <div className="flex flex-wrap items-center gap-1.5">
                             <Badge variant={meta.variant}>{meta.label}</Badge>
-                            {kindLabel && (
-                              <Badge variant="outline">{kindLabel}</Badge>
+                            {kind && (
+                              <Badge variant="outline">
+                                {KIND_META[kind]?.label}
+                              </Badge>
                             )}
                             <span className="text-label text-foreground">
                               {op.title ??
@@ -573,10 +575,9 @@ export function MemoryDreamDialog({
                               {op.content.length > 220 ? '…' : ''}
                             </div>
                           )}
-                          {op.evidence && op.evidence.length > 0 && (
+                          {op.evidence?.[0] && (
                             <div className="text-micro text-muted-foreground">
-                              原文依据：「{op.evidence[0]?.quote.slice(0, 120)}
-                              」
+                              原文依据：「{op.evidence[0].quote.slice(0, 120)}」
                             </div>
                           )}
                         </div>
@@ -595,57 +596,56 @@ export function MemoryDreamDialog({
                 </p>
               ) : (
                 <div className="divide-y divide-surface-border overflow-hidden rounded-lg ring-1 ring-surface-border">
-                  {status.runs.slice(0, 8).map((run) => {
-                    const badge = STATUS_LABELS[run.status];
-                    return (
-                      <div
-                        key={run.id}
-                        className="flex flex-wrap items-start justify-between gap-2 px-3 py-2.5"
-                      >
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <Badge variant={badge.variant}>{badge.label}</Badge>
+                  {status.runs.slice(0, 8).map((run) => (
+                    <div
+                      key={run.id}
+                      className="flex flex-wrap items-start justify-between gap-2 px-3 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant={STATUS_LABELS[run.status].variant}>
+                            {STATUS_LABELS[run.status].label}
+                          </Badge>
+                          <span className="text-micro text-muted-foreground tabular-nums">
+                            {formatTime(run.startedAt)}
+                          </span>
+                          {run.stats && (
                             <span className="text-micro text-muted-foreground tabular-nums">
-                              {formatTime(run.startedAt)}
+                              +{run.stats.created + run.stats.proposed} / 改
+                              {run.stats.updated} / 替{run.stats.superseded} /
+                              删{run.stats.forgotten}
                             </span>
-                            {run.stats && (
-                              <span className="text-micro text-muted-foreground tabular-nums">
-                                +{run.stats.created + run.stats.proposed} / 改
-                                {run.stats.updated} / 替{run.stats.superseded} /
-                                删{run.stats.forgotten}
-                              </span>
-                            )}
-                            {run.undoState === 'undone' && (
-                              <Badge variant="outline">已撤回</Badge>
-                            )}
-                            {run.undoState === 'conflict' && (
-                              <Badge variant="outline">后续已手改</Badge>
-                            )}
-                          </div>
-                          {run.summary && (
-                            <p className="text-caption text-muted-foreground">
-                              {run.summary}
-                            </p>
+                          )}
+                          {run.undoState === 'undone' && (
+                            <Badge variant="outline">已撤回</Badge>
+                          )}
+                          {run.undoState === 'conflict' && (
+                            <Badge variant="outline">后续已手改</Badge>
                           )}
                         </div>
-                        {run.undoState === 'available' && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => void handleUndo(run)}
-                            disabled={undoingRunId !== null}
-                          >
-                            {undoingRunId === run.id ? (
-                              <Loader2 className="animate-spin" />
-                            ) : (
-                              <RotateCcw />
-                            )}
-                            撤回
-                          </Button>
+                        {run.summary && (
+                          <p className="text-caption text-muted-foreground">
+                            {run.summary}
+                          </p>
                         )}
                       </div>
-                    );
-                  })}
+                      {run.undoState === 'available' && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void handleUndo(run)}
+                          disabled={undoingId !== null}
+                        >
+                          {undoingId === run.id ? (
+                            <Loader2 className="animate-spin" />
+                          ) : (
+                            <RotateCcw />
+                          )}
+                          撤回
+                        </Button>
+                      )}
+                    </div>
+                  ))}
                 </div>
               )}
             </section>
