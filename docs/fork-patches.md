@@ -16,6 +16,8 @@
 | `#1053` | —          | 升级 Claude Agent SDK `0.3.358` / CLI `2.1.358`                       | 根与 `container/agent-runner/` 依赖及 lockfile、preset 快照                  | 待上游合并 |
 | `#1055` | `#1054`    | `work_item` 派发并发上限支持环境变量覆盖并豁免 `blocked` 状态         | `src/work-item-service.ts`、`src/work-item-store.ts`、`shared/work-items.ts` | 待上游合并 |
 | `#1058` | `#1057`    | 修复多行进度状态顶部裁切、固定高度行文本裁剪与 Flex 图标缺 `shrink-0` | `web/src/components/chat/StreamingDisplay.tsx` 等 13 个前端组件              | 待上游合并 |
+| `#1060` | `#1059`    | 运行状态页补全可读工作区/会话名称，统一顶部负载指标与表格排版         | `src/db.ts`、`src/routes/monitor.ts`、`web/src/pages/MonitorPage.tsx`        | 待上游合并 |
+| `#1062` | `#1061`    | 补齐 `agent_status` 的 `sourceKind` 广播并折叠侧栏 `work_item` 会话   | `src/web.ts`、`web/src/stores/chat.ts`、`web/src/components/layout/sidebar/` | 待上游合并 |
 
 ## 2. 已提上游 Issue / RFC 待对齐拆 PR
 
