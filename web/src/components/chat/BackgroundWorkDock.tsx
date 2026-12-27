@@ -52,6 +52,7 @@ import {
   WorkerFollowupForm,
   WorkItemPreviewDialog,
 } from './WorkItemPreviewDialog';
+import { MarkdownRenderer } from './MarkdownRenderer';
 import { useIsGuest } from '../../stores/auth';
 import {
   EMPTY_BACKGROUND_TASKS,
@@ -166,9 +167,13 @@ function UnifiedDockRow({
           expandable ? (
             <div className="space-y-1.5">
               {detailText && (
-                <p className="whitespace-pre-wrap break-words leading-5 text-foreground/90">
-                  {detailText}
-                </p>
+                <div className="min-w-0 text-caption leading-5 text-foreground/90 [--md-table-bg:var(--surface-raised)]">
+                  <MarkdownRenderer
+                    content={detailText}
+                    groupJid={workItem.workspaceJid}
+                    variant="chat"
+                  />
+                </div>
               )}
               {expanded && canFollowup && (
                 <WorkerFollowupForm

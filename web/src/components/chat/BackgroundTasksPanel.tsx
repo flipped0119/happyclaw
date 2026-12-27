@@ -85,6 +85,7 @@ import { useWorkItemsStore } from '../../stores/work-items';
 import type { WorkMode } from '../../work-items';
 import { confirmWorkItemAction } from '../team/work-item-actions';
 import { SubAgentBody, subAgentHasBody } from './SubAgentCard';
+import { MarkdownRenderer } from './MarkdownRenderer';
 import { WorkflowRunCard } from './WorkflowRunCard';
 
 const OUTPUT_POLL_MS = 2000;
@@ -947,11 +948,15 @@ function PanelItemRow({
         detail={
           <div className="space-y-2">
             {detailText && (
-              <p className="whitespace-pre-wrap break-words leading-5 text-foreground/90">
-                {detailText}
-              </p>
+              <div className="min-w-0 text-caption leading-5 text-foreground/90 [--md-table-bg:var(--surface-raised)]">
+                <MarkdownRenderer
+                  content={detailText}
+                  groupJid={workItem.workspaceJid}
+                  variant="chat"
+                />
+              </div>
             )}
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1">
               <Button
                 variant="ghost"
                 size="xs"

@@ -82,55 +82,106 @@ export function WorkerFollowupForm({
           引导 / 跟进
         </Button>
       )}
-      {open && (
-        <div className="flex min-w-0 basis-full flex-wrap gap-1.5">
-          <Input
-            autoFocus={!defaultOpen}
-            data-worker-followup=""
-            aria-label="引导或跟进内容"
-            className={cn(
-              'text-foreground',
-              compact && 'h-7 md:text-caption phone:h-11 phone:text-base',
-            )}
-            data-testid="work-item-followup-input"
-            placeholder="输入引导或跟进内容…"
-            value={followupText}
-            disabled={busy}
-            onChange={(e) => setFollowupText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)
-                return;
-              if (e.key === 'Escape') {
-                e.stopPropagation();
-                close();
-              } else if (e.key === 'Enter') {
-                e.preventDefault();
-                void submit(true);
-              }
-            }}
-          />
-          <Button
-            size="xs"
-            data-testid="work-item-followup-steer"
-            disabled={busy || !trimmed}
-            onClick={() => void submit(true)}
-          >
-            插话引导
-          </Button>
-          <Button
-            variant="outline"
-            size="xs"
-            data-testid="work-item-followup-queue"
-            disabled={busy || !trimmed}
-            onClick={() => void submit(false)}
-          >
-            排队跟进
-          </Button>
-          <Button variant="ghost" size="xs" disabled={busy} onClick={close}>
-            取消
-          </Button>
-        </div>
-      )}
+      {open &&
+        (hideToggleWhenOpen ? (
+          <div className="flex min-w-0 items-center gap-1.5 rounded-lg border border-surface-border bg-background/70 px-2 py-1.5 transition-colors focus-within:border-ring/50 focus-within:ring-2 focus-within:ring-ring/20 phone:flex-wrap">
+            <Input
+              autoFocus={!defaultOpen}
+              data-worker-followup=""
+              aria-label="引导或跟进内容"
+              className="h-7 min-w-0 flex-1 border-0 bg-transparent px-1.5 text-body text-foreground shadow-none focus-visible:ring-0 phone:h-11 phone:text-base"
+              data-testid="work-item-followup-input"
+              placeholder="向运行中的任务插话引导或排队跟进（Enter 发送）…"
+              value={followupText}
+              disabled={busy}
+              onChange={(e) => setFollowupText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)
+                  return;
+                if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  if (controlledOpen !== undefined) {
+                    close();
+                  } else {
+                    setFollowupText('');
+                  }
+                } else if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void submit(true);
+                }
+              }}
+            />
+            <div className="flex shrink-0 items-center gap-1">
+              <Button
+                variant="outline"
+                size="xs"
+                data-testid="work-item-followup-queue"
+                disabled={busy || !trimmed}
+                onClick={() => void submit(false)}
+              >
+                排队跟进
+              </Button>
+              <Button
+                size="xs"
+                data-testid="work-item-followup-steer"
+                disabled={busy || !trimmed}
+                onClick={() => void submit(true)}
+              >
+                插话引导
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex min-w-0 basis-full flex-wrap items-center gap-1.5 pt-1">
+            <Input
+              autoFocus={!defaultOpen}
+              data-worker-followup=""
+              aria-label="引导或跟进内容"
+              className={cn(
+                'min-w-0 flex-1 text-foreground',
+                compact && 'h-7 md:text-caption phone:h-11 phone:text-base',
+              )}
+              data-testid="work-item-followup-input"
+              placeholder="输入引导或跟进内容…"
+              value={followupText}
+              disabled={busy}
+              onChange={(e) => setFollowupText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)
+                  return;
+                if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  close();
+                } else if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void submit(true);
+                }
+              }}
+            />
+            <div className="flex shrink-0 items-center gap-1">
+              <Button
+                size="xs"
+                data-testid="work-item-followup-steer"
+                disabled={busy || !trimmed}
+                onClick={() => void submit(true)}
+              >
+                插话引导
+              </Button>
+              <Button
+                variant="outline"
+                size="xs"
+                data-testid="work-item-followup-queue"
+                disabled={busy || !trimmed}
+                onClick={() => void submit(false)}
+              >
+                排队跟进
+              </Button>
+              <Button variant="ghost" size="xs" disabled={busy} onClick={close}>
+                取消
+              </Button>
+            </div>
+          </div>
+        ))}
     </>
   );
 }
@@ -189,6 +240,7 @@ export function WorkItemPreviewDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
+        overlayClassName="backdrop-blur-none bg-black/30"
         className="flex max-h-[85dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
         data-testid="work-item-preview-dialog"
         onEscapeKeyDown={(event) => {
@@ -320,9 +372,11 @@ export function WorkItemPreviewDialog({
             )}
           </section>
         </div>
-        <DialogFooter className="mx-0 mb-0 shrink-0 rounded-b-xl border-t border-surface-border bg-surface-raised px-5 py-3">
+        <DialogFooter className="mx-0 mb-0 shrink-0 flex-row items-center justify-between gap-2 rounded-b-xl border-t border-surface-border bg-surface-raised px-5 py-3">
           <Button
             variant="ghost"
+            size="sm"
+            className="text-muted-foreground hover:text-foreground"
             disabled={!navigate}
             onClick={() => {
               navigate?.(workItemHref(activeItem.id));
@@ -332,36 +386,40 @@ export function WorkItemPreviewDialog({
             <ExternalLink />
             打开完整页
           </Button>
-          <Button
-            variant="outline"
-            disabled={!navigate}
-            onClick={() => {
-              if (!navigate) return;
-              openWorkspaceSession(
-                navigate,
-                {
-                  jid: activeItem.workspaceJid,
-                  folder: activeItem.workspaceFolder,
-                },
-                activeItem.agentId,
-              );
-              onOpenChange(false);
-            }}
-          >
-            <MessageSquare />
-            {`查看 ${workOriginWords(activeItem).session}`}
-          </Button>
-          {activeItem.status === 'open' && (
+          <div className="flex items-center gap-2">
+            {activeItem.status === 'open' && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-error hover:bg-error-bg hover:text-error"
+                disabled={busy}
+                onClick={() => void confirmWorkItemAction(activeItem, 'stop')}
+              >
+                <Square />
+                停止
+              </Button>
+            )}
             <Button
-              variant="ghost"
-              className="text-error hover:bg-error-bg hover:text-error"
-              disabled={busy}
-              onClick={() => void confirmWorkItemAction(activeItem, 'stop')}
+              variant="outline"
+              size="sm"
+              disabled={!navigate}
+              onClick={() => {
+                if (!navigate) return;
+                openWorkspaceSession(
+                  navigate,
+                  {
+                    jid: activeItem.workspaceJid,
+                    folder: activeItem.workspaceFolder,
+                  },
+                  activeItem.agentId,
+                );
+                onOpenChange(false);
+              }}
             >
-              <Square />
-              停止
+              <MessageSquare />
+              {`查看 ${workOriginWords(activeItem).session}`}
             </Button>
-          )}
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

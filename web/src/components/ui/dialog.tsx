@@ -90,6 +90,7 @@ const isTextEntry = (element: Element | null) =>
  */
 function DialogContent({
   className,
+  overlayClassName,
   children,
   showCloseButton = true,
   autoFocusOnPhone = false,
@@ -97,6 +98,7 @@ function DialogContent({
   ref,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
+  overlayClassName?: string;
   showCloseButton?: boolean;
   /** Let the first field take focus on touch devices too. */
   autoFocusOnPhone?: boolean;
@@ -121,7 +123,7 @@ function DialogContent({
   const setRef = useComposedRefs(ref, blurAutoFocusedField);
   return (
     <DialogPortal>
-      <DialogOverlay />
+      <DialogOverlay className={overlayClassName} />
       <DialogPrimitive.Content
         ref={setRef}
         data-slot="dialog-content"
