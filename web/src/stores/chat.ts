@@ -1447,6 +1447,7 @@ interface ChatState {
     worktree?: SessionWorktreeInfo,
     /** Sent for a /sw task: the session runtime JID that started it. */
     spawnedFromJid?: string,
+    sourceKind?: AgentInfo['source_kind'],
   ) => void;
   restoreActiveState: () => Promise<void>;
   handleStreamSnapshot: (
@@ -4874,6 +4875,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     titleGenerating?,
     worktree?,
     spawnedFromJid?,
+    sourceKind?,
   ) => {
     // '__removed__' signal: agent has been cleaned up, remove from list
     if (resultSummary === '__removed__') {
@@ -4893,6 +4895,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         prompt,
         status,
         kind: resolvedKind,
+        source_kind:
+          sourceKind !== undefined ? sourceKind : previous?.source_kind,
         created_at: previous?.created_at || new Date().toISOString(),
         completed_at:
           status === 'completed' || status === 'error'
@@ -4976,6 +4980,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
             )
             .map((a) => {
               const prev = previous.get(a.id);
+              if (
+                a.source_kind === undefined &&
+                prev?.source_kind !== undefined
+              ) {
+                a = { ...a, source_kind: prev.source_kind };
+              }
               const latest = prev?.latest_message;
               const asked = before.get(a.id);
               const listed = a.latest_message;

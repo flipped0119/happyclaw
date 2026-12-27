@@ -217,6 +217,7 @@ export function AppLayout() {
             data.titleGenerating,
             data.worktree,
             data.spawnedFromJid,
+            data.sourceKind,
           );
       }
     });
