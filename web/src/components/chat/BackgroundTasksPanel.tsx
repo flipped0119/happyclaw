@@ -46,7 +46,6 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from '@/components/ui/empty';
-import { Input } from '@/components/ui/input';
 import { IconButton } from '@/components/common/IconButton';
 import { PixelLoader } from '@/components/ui/bui/PixelLoader';
 import {
@@ -67,7 +66,10 @@ import {
 } from '../../lib/background-work';
 import { openWorkspaceSession } from '../../lib/chat-navigation';
 import { formatRunElapsed } from '../../lib/run-phase';
-import { workItemHref } from '../../lib/team-mode';
+import {
+  WorkItemPreviewDialog,
+  WorkerFollowupForm,
+} from './WorkItemPreviewDialog';
 import {
   EMPTY_BACKGROUND_TASKS,
   fetchBackgroundTaskOutputTail,
@@ -889,93 +891,18 @@ function BackgroundTaskDetail({
   );
 }
 
-function WorkerFollowup({ id, busy }: { id: string; busy: boolean }) {
-  const followupItem = useWorkItemsStore((s) => s.followupItem);
-  const [open, setOpen] = useState(false);
-  const [followupText, setFollowupText] = useState('');
-  const trimmed = followupText.trim();
-
-  const close = () => {
-    setFollowupText('');
-    setOpen(false);
-  };
-  const submit = async (steer: boolean) => {
-    if (busy || !trimmed) return;
-    const ok = await followupItem(id, trimmed, steer);
-    if (ok) close();
-  };
-
-  return (
-    <>
-      <Button
-        variant="ghost"
-        size="xs"
-        data-testid="work-item-followup-toggle"
-        aria-expanded={open}
-        disabled={busy}
-        onClick={() => (open ? close() : setOpen(true))}
-      >
-        引导 / 跟进
-      </Button>
-      {open && (
-        <div className="flex min-w-0 basis-full flex-wrap gap-1.5">
-          <Input
-            autoFocus
-            aria-label="引导或跟进内容"
-            className="h-7 text-foreground md:text-caption"
-            data-testid="work-item-followup-input"
-            placeholder="输入引导或跟进内容…"
-            value={followupText}
-            disabled={busy}
-            onChange={(e) => setFollowupText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)
-                return;
-              if (e.key === 'Escape') {
-                e.stopPropagation();
-                close();
-              } else if (e.key === 'Enter') {
-                e.preventDefault();
-                void submit(true);
-              }
-            }}
-          />
-          <Button
-            size="xs"
-            data-testid="work-item-followup-steer"
-            disabled={busy || !trimmed}
-            onClick={() => void submit(true)}
-          >
-            插话引导
-          </Button>
-          <Button
-            variant="outline"
-            size="xs"
-            data-testid="work-item-followup-queue"
-            disabled={busy || !trimmed}
-            onClick={() => void submit(false)}
-          >
-            排队跟进
-          </Button>
-          <Button variant="ghost" size="xs" disabled={busy} onClick={close}>
-            取消
-          </Button>
-        </div>
-      )}
-    </>
-  );
-}
-
 function PanelItemRow({
   entry,
   expanded,
   onToggleExpand,
   onSelectSdkTask,
+  onOpenPreview,
   navigate,
 }: {
   entry: UnifiedBackgroundItem;
   expanded: boolean;
   onToggleExpand: () => void;
+  onOpenPreview: (id: string) => void;
   onSelectSdkTask: (taskId: string) => void;
   navigate: NavigateFunction | null;
 }) {
@@ -996,10 +923,6 @@ function PanelItemRow({
         { jid: workItem.workspaceJid, folder: workItem.workspaceFolder },
         workItem.agentId,
       );
-    };
-    const openDetail = () => {
-      if (!navigate) return;
-      navigate(workItemHref(workItem.id));
     };
     const stopWorker = () => void confirmWorkItemAction(workItem, 'stop');
     const detailText = workItem.attention ?? workItem.lastSummary;
@@ -1029,10 +952,19 @@ function PanelItemRow({
               </p>
             )}
             <div className="flex flex-wrap items-center gap-1.5">
-              <Button variant="ghost" size="xs" onClick={openDetail}>
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => onOpenPreview(workItem.id)}
+              >
                 详情
               </Button>
-              <Button variant="ghost" size="xs" onClick={openWorker}>
+              <Button
+                variant="ghost"
+                size="xs"
+                disabled={!navigate}
+                onClick={openWorker}
+              >
                 查看会话
               </Button>
               {stoppable && (
@@ -1047,7 +979,7 @@ function PanelItemRow({
                 </Button>
               )}
               {expanded && stoppable && (
-                <WorkerFollowup id={workItem.id} busy={busy} />
+                <WorkerFollowupForm compact id={workItem.id} busy={busy} />
               )}
             </div>
           </div>
@@ -1134,6 +1066,7 @@ function BackgroundTasksPanelInner({
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(
     focusTaskId ?? null,
   );
+  const [previewItemId, setPreviewItemId] = useState<string | null>(null);
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [endedManualOpen, setEndedManualOpen] = useState<boolean | null>(null);
   const prevAgentIdRef = useRef(agentId);
@@ -1153,6 +1086,7 @@ function BackgroundTasksPanelInner({
     prevAgentIdRef.current = agentId;
     setSelectedTaskId(focusTaskId ?? null);
     setExpandedRows({});
+    setPreviewItemId(null);
     setEndedManualOpen(null);
   }, [agentId, focusTaskId]);
 
@@ -1246,6 +1180,7 @@ function BackgroundTasksPanelInner({
             expanded={!!expandedRows[entry.key]}
             onToggleExpand={() => toggleRow(entry.key)}
             onSelectSdkTask={setSelectedTaskId}
+            onOpenPreview={setPreviewItemId}
             navigate={navigate}
           />
         ))}
@@ -1258,6 +1193,16 @@ function BackgroundTasksPanelInner({
       data-testid="background-tasks-panel"
       className="h-full space-y-4 overflow-y-auto px-3 py-3 hc-scroll-pane"
     >
+      {previewItemId && (
+        <WorkItemPreviewDialog
+          item={workItemsRecord[previewItemId] ?? null}
+          open
+          onOpenChange={(open) => {
+            if (!open) setPreviewItemId(null);
+          }}
+          navigate={navigate}
+        />
+      )}
       {attention.length > 0 &&
         renderSection('等你处理', attention, 'text-warning')}
       {running.length > 0 && renderSection('运行中', running)}
@@ -1289,6 +1234,7 @@ function BackgroundTasksPanelInner({
                   expanded={!!expandedRows[entry.key]}
                   onToggleExpand={() => toggleRow(entry.key)}
                   onSelectSdkTask={setSelectedTaskId}
+                  onOpenPreview={setPreviewItemId}
                   navigate={navigate}
                 />
               ))}

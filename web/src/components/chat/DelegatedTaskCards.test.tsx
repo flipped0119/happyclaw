@@ -2,7 +2,8 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
+import { WORK_EVENT_LABELS, WORK_REPORT_LABELS } from '../../lib/team-mode';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
@@ -72,17 +73,23 @@ const ended = (
 
 let root: Root | null = null;
 
+function CurrentPath() {
+  return <output>{useLocation().pathname}</output>;
+}
+
 async function render(items: WorkItemView[], personWroteAt = 0) {
   useWorkItemsStore.setState({
     items: Object.fromEntries(items.map((entry) => [entry.id, entry])),
     requested: { [WS]: 'recent' },
     busy: {},
+    details: {},
   });
   const container = document.body.appendChild(document.createElement('div'));
   root = createRoot(container);
   await act(async () => {
     root!.render(
       <MemoryRouter>
+        <CurrentPath />
         <DelegatedTaskCards
           groupJid={WS}
           sessionId="main"
@@ -115,6 +122,137 @@ afterEach(async () => {
 });
 
 describe('delegated task dock (Beautiful UI TaskRows + <=2 expanded / >=3 collapsed)', () => {
+  test('previews fresh detail newest first and navigates only on explicit request', async () => {
+    const summary = '完整摘要'.repeat(80);
+    const task = item(1, { lastSummary: summary });
+    api.get.mockResolvedValue({
+      item: task,
+      events: [
+        {
+          id: 1,
+          kind: 'input',
+          triggerMessageId: task.sourceMessageId,
+          createdAt: task.createdAt,
+          text: '原始要求',
+        },
+        {
+          id: 3,
+          kind: 'report',
+          state: 'progress',
+          createdAt: task.updatedAt,
+          text: '最新进展',
+        },
+        {
+          id: 2,
+          kind: 'input',
+          triggerMessageId: 'followup',
+          createdAt: task.createdAt,
+          text: '追加说明',
+        },
+      ],
+    });
+    await render([item(1)]);
+    expect(
+      document.querySelector('[data-testid="work-item-preview-dialog"]'),
+    ).toBeNull();
+    expect(api.get).not.toHaveBeenCalledWith('/api/work-items/wi-1');
+    await act(async () => button('详情')!.click());
+    const dialog = document.querySelector(
+      '[data-testid="work-item-preview-dialog"]',
+    )!;
+    expect(api.get).toHaveBeenCalledExactlyOnceWith('/api/work-items/wi-1');
+    expect(dialog.classList.contains('sm:max-w-lg')).toBe(true);
+    expect(dialog.textContent).toContain(summary);
+    expect(dialog.textContent).toContain('时间线');
+    const entries = [...dialog.querySelectorAll('li')];
+    expect(
+      entries.map((entry) => entry.querySelector('p')?.textContent),
+    ).toEqual(['最新进展', '追加说明', '原始要求']);
+    expect(entries[0].textContent).toContain(WORK_EVENT_LABELS.report);
+    expect(entries[0].textContent).toContain(WORK_REPORT_LABELS.progress);
+    expect(entries[1].textContent).toContain(WORK_EVENT_LABELS.input);
+    expect(entries[2].textContent).toContain(WORK_EVENT_LABELS.input);
+    expect(dialog.textContent).not.toContain('仅显示最近');
+    expect(document.querySelector('output')!.textContent).toBe('/');
+    await act(async () => button('打开完整页', dialog)!.click());
+    expect(document.querySelector('output')!.textContent).toBe('/work/wi-1');
+    expect(dialog.isConnected).toBe(false);
+  });
+
+  test('limits the timeline to the latest eight events and points to the full page', async () => {
+    const task = item(1);
+    const events = [5, 1, 9, 3, 6, 10, 2, 4, 8, 7].map((minute) => ({
+      id: 11 - minute,
+      kind: 'report',
+      state: 'progress',
+      createdAt: new Date(
+        Date.parse(task.createdAt) + minute * 60000,
+      ).toISOString(),
+      text: minute === 10 ? '' : `进度 ${minute}`,
+    }));
+    api.get.mockResolvedValue({ item: task, events });
+    await render([task]);
+    await act(async () => button('详情')!.click());
+    const dialog = document.querySelector(
+      '[data-testid="work-item-preview-dialog"]',
+    )!;
+    const entries = [...dialog.querySelectorAll('li')];
+    expect(entries).toHaveLength(8);
+    expect(entries[0].querySelector('p')).toBeNull();
+    expect(entries[0].textContent).toContain(WORK_EVENT_LABELS.report);
+    expect(entries[0].textContent).toContain(WORK_REPORT_LABELS.progress);
+    expect(
+      entries.slice(1).map((entry) => entry.querySelector('p')?.textContent),
+    ).toEqual([9, 8, 7, 6, 5, 4, 3].map((n) => `进度 ${n}`));
+    expect(dialog.querySelectorAll('time.tabular-nums')).toHaveLength(8);
+    expect(dialog.textContent).toContain(
+      '仅显示最近 8 条（共 10 条），更多请打开完整页查看。',
+    );
+  });
+
+  test.each([true, false])(
+    'opens a summary-free row from header or disclosure and sends steer=%s',
+    async (steer) => {
+      const task = item(1);
+      api.post.mockResolvedValue({ item: task });
+      api.get.mockResolvedValue({ item: task, events: [] });
+      await render([task]);
+      const toggle = () =>
+        rows()[0].querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+      const field = () =>
+        document.querySelector<HTMLInputElement>(
+          '[data-testid="work-item-followup-input"]',
+        );
+      await act(async () => button('引导')!.click());
+      expect(toggle().getAttribute('aria-expanded')).toBe('true');
+      expect(button('任务详情')).toBeUndefined();
+      expect(button('查看 Worker 会话')).toBeUndefined();
+      const type = async () =>
+        act(async () => {
+          Object.getOwnPropertyDescriptor(
+            HTMLInputElement.prototype,
+            'value',
+          )!.set!.call(field(), '  检查日志  ');
+          field()!.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+      await type();
+      if (!steer) {
+        await act(async () => toggle().click());
+        await act(async () => toggle().click());
+        expect(field()).toBeNull();
+        await act(async () => button('引导 / 跟进')!.click());
+        expect(field()!.value).toBe('');
+        await type();
+      }
+      await act(async () => button(steer ? '插话引导' : '排队跟进')!.click());
+      expect(api.post).toHaveBeenCalledExactlyOnceWith(
+        '/api/work-items/wi-1/followup',
+        { message: '检查日志', steer },
+      );
+      expect(field()).toBeNull();
+    },
+  );
+
   test('1-2 items expand by default and show fail-visible status order', async () => {
     await render([
       item(1, { lastSummary: '已读完接口定义，正在补示例。' }),

@@ -286,7 +286,7 @@ describe('background tasks status bar, unified dock, panel & Beautiful UI plan c
           .click(),
       );
 
-    async function renderWorker(item = makeWorkItem(1)) {
+    async function renderWorker(item = makeWorkItem(1), routed = false) {
       useWorkItemsStore.setState({
         items: { [item.id]: item },
         requested: { 'web:g1': 'recent' },
@@ -297,14 +297,15 @@ describe('background tasks status bar, unified dock, panel & Beautiful UI plan c
       root = createRoot(
         document.body.appendChild(document.createElement('div')),
       );
+      const panel = (
+        <BackgroundTasksPanel
+          groupJid="web:g1"
+          agentId="sess-1"
+          workMode="multi"
+        />
+      );
       await act(async () =>
-        root!.render(
-          <BackgroundTasksPanel
-            groupJid="web:g1"
-            agentId="sess-1"
-            workMode="multi"
-          />,
-        ),
+        root!.render(routed ? <MemoryRouter>{panel}</MemoryRouter> : panel),
       );
       expect(control('toggle')).toBeNull();
       await toggleRow();
@@ -312,6 +313,10 @@ describe('background tasks status bar, unified dock, panel & Beautiful UI plan c
 
     async function typeFollowup() {
       await act(async () => control('toggle')!.click());
+      await fillFollowup();
+    }
+
+    async function fillFollowup() {
       expect(control('steer')!.disabled).toBe(true);
       expect(control('queue')!.disabled).toBe(true);
       await act(async () => {
@@ -327,10 +332,104 @@ describe('background tasks status bar, unified dock, panel & Beautiful UI plan c
     async function press(key: string, isComposing = false) {
       await act(async () => {
         input()!.dispatchEvent(
-          new KeyboardEvent('keydown', { key, bubbles: true, isComposing }),
+          new KeyboardEvent('keydown', {
+            key,
+            bubbles: true,
+            cancelable: true,
+            isComposing,
+          }),
         );
       });
     }
+
+    const preview = () =>
+      document.querySelector('[data-testid="work-item-preview-dialog"]');
+    const clickDetail = () =>
+      act(async () =>
+        [...document.querySelectorAll('button')]
+          .find((b) => b.textContent === '详情')!
+          .click(),
+      );
+    const dialogButton = (text: string) =>
+      [...preview()!.querySelectorAll('button')].find(
+        (b) => b.textContent?.trim() === text,
+      )!;
+
+    test.each([true, false])(
+      'opens panel preview without a router and sends steer=%s directly',
+      async (steer) => {
+        await renderWorker();
+        await clickDetail();
+        expect(api.get).toHaveBeenCalledWith('/api/work-items/wi-1');
+        expect(preview()!.textContent).toContain('暂无事件。');
+        expect(dialogButton('打开完整页').disabled).toBe(true);
+        expect(dialogButton('查看 Worker 会话').disabled).toBe(true);
+        await fillFollowup();
+        await act(async () => control(steer ? 'steer' : 'queue')!.click());
+        expect(api.post).toHaveBeenCalledExactlyOnceWith(
+          '/api/work-items/wi-1/followup',
+          { message: '继续检查', steer },
+        );
+        expect(input()).toBeNull();
+        await act(async () => dialogButton('引导 / 跟进').click());
+        expect(input()!.value).toBe('');
+        await press('Escape');
+        expect(input()).toBeNull();
+        expect(preview()).not.toBeNull();
+      },
+    );
+
+    test('mounts and loads the panel preview only when requested', async () => {
+      const item = makeWorkItem(1);
+      await renderWorker(item);
+      expect(preview()).toBeNull();
+      expect(api.get).not.toHaveBeenCalledWith('/api/work-items/wi-1');
+      let resolveDetail!: () => void;
+      api.get.mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveDetail = () =>
+            resolve({ item, events: [], subscriptions: [] });
+        }),
+      );
+      await clickDetail();
+      expect(preview()!.classList.contains('sm:max-w-lg')).toBe(true);
+      expect(preview()!.querySelector('[data-slot="spinner"]')).not.toBeNull();
+      expect(preview()!.textContent).toContain('正在加载…');
+      await act(async () => resolveDetail());
+      expect(preview()!.textContent).toContain('暂无事件。');
+      expect(preview()!.querySelector('[data-slot="spinner"]')).toBeNull();
+    });
+
+    test('opens the routed panel preview with both navigation actions enabled', async () => {
+      await renderWorker(makeWorkItem(1), true);
+      await clickDetail();
+      expect(preview()!.textContent).toContain('#1 派发任务 1');
+      expect(dialogButton('打开完整页').disabled).toBe(false);
+      expect(dialogButton('查看 Worker 会话').disabled).toBe(false);
+    });
+
+    test('retries failed previews and reacts to a worker ending', async () => {
+      await renderWorker();
+      api.get.mockRejectedValueOnce(new Error('offline'));
+      await clickDetail();
+      expect(preview()!.textContent).toContain('加载任务详情失败');
+      await act(async () => dialogButton('重试').click());
+      expect(preview()!.textContent).toContain('暂无事件。');
+      await act(async () =>
+        useWorkItemsStore.setState({
+          items: {
+            'wi-1': makeWorkItem(1, {
+              status: 'ended',
+              outcome: 'stopped',
+              stage: 'ended',
+            }),
+          },
+        }),
+      );
+      expect(preview()!.textContent).toContain('已停止');
+      expect(input()).toBeNull();
+      expect(dialogButton('停止')).toBeUndefined();
+    });
 
     test.each(['Enter', 'steer', 'queue'])(
       'sends a trimmed message via %s and closes on success',

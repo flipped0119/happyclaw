@@ -1,5 +1,9 @@
 import { memo, useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import {
+  useInRouterContext,
+  useNavigate,
+  type NavigateFunction,
+} from 'react-router-dom';
 import {
   Bot,
   ChevronDown,
@@ -44,7 +48,10 @@ import {
   type UnifiedBackgroundItem,
 } from '../../lib/background-work';
 import { formatRunElapsed } from '../../lib/run-phase';
-import { workItemHref } from '../../lib/team-mode';
+import {
+  WorkerFollowupForm,
+  WorkItemPreviewDialog,
+} from './WorkItemPreviewDialog';
 import { useIsGuest } from '../../stores/auth';
 import {
   EMPTY_BACKGROUND_TASKS,
@@ -93,14 +100,18 @@ function UnifiedDockRow({
   entry,
   expanded,
   onToggleExpand,
+  onOpenPreview,
+  navigate,
 }: {
   groupJid: string;
   sessionId: string;
   entry: UnifiedBackgroundItem;
   expanded: boolean;
   onToggleExpand: () => void;
+  onOpenPreview: (id: string) => void;
+  navigate: NavigateFunction | null;
 }) {
-  const navigate = useNavigate();
+  const [followupOpen, setFollowupOpen] = useState(false);
   const isPhone = useIsPhone();
   const workItem = entry.workItem;
   const sdkTask = entry.sdkTask;
@@ -110,17 +121,20 @@ function UnifiedDockRow({
 
   if (workItem) {
     const stoppable = workItem.status === 'open';
+    const canFollowup = stoppable && workItem.origin === 'delegated';
     const openWorker = () =>
+      navigate &&
       openWorkspaceSession(
         navigate,
         { jid: workItem.workspaceJid, folder: workItem.workspaceFolder },
         workItem.agentId,
       );
-    const openDetail = () => navigate(workItemHref(workItem.id));
+    const openDetail = () => onOpenPreview(workItem.id);
     const stopWorker = () => void confirmWorkItemAction(workItem, 'stop');
     const tone = pillToneForStatus(entry.status);
     const detailText = workItem.attention ?? workItem.lastSummary;
 
+    const expandable = !!detailText || canFollowup;
     return (
       <TaskRowItem
         data-bg-dock-item={entry.key}
@@ -139,22 +153,33 @@ function UnifiedDockRow({
           </>
         }
         expanded={expanded}
-        onToggle={detailText ? onToggleExpand : undefined}
-        onSelect={!detailText ? openWorker : undefined}
+        onToggle={
+          expandable
+            ? () => {
+                setFollowupOpen(false);
+                onToggleExpand();
+              }
+            : undefined
+        }
+        onSelect={!expandable && navigate ? openWorker : undefined}
         detail={
-          detailText ? (
+          expandable ? (
             <div className="space-y-1.5">
-              <p className="whitespace-pre-wrap break-words leading-5 text-foreground/90">
-                {detailText}
-              </p>
-              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                <Button variant="ghost" size="xs" onClick={openDetail}>
-                  任务详情
-                </Button>
-                <Button variant="ghost" size="xs" onClick={openWorker}>
-                  查看 Worker 会话
-                </Button>
-              </div>
+              {detailText && (
+                <p className="whitespace-pre-wrap break-words leading-5 text-foreground/90">
+                  {detailText}
+                </p>
+              )}
+              {expanded && canFollowup && (
+                <WorkerFollowupForm
+                  id={workItem.id}
+                  busy={busy}
+                  compact
+                  open={followupOpen}
+                  onOpenChange={setFollowupOpen}
+                  hideToggleWhenOpen
+                />
+              )}
             </div>
           ) : undefined
         }
@@ -165,14 +190,15 @@ function UnifiedDockRow({
               groups={[
                 [
                   {
-                    label: '查看 Worker 会话',
-                    icon: MessageSquare,
-                    onSelect: openWorker,
-                  },
-                  {
-                    label: '查看任务详情',
+                    label: '详情预览',
                     icon: FileText,
                     onSelect: openDetail,
+                  },
+                  {
+                    label: '查看 Worker 会话',
+                    icon: MessageSquare,
+                    disabled: !navigate,
+                    onSelect: openWorker,
                   },
                 ],
                 stoppable
@@ -201,7 +227,25 @@ function UnifiedDockRow({
               <Button variant="ghost" size="xs" onClick={openDetail}>
                 详情
               </Button>
-              <Button variant="ghost" size="xs" onClick={openWorker}>
+              {canFollowup && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  disabled={busy}
+                  onClick={() => {
+                    if (!expanded) onToggleExpand();
+                    setFollowupOpen(true);
+                  }}
+                >
+                  引导
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="xs"
+                disabled={!navigate}
+                onClick={openWorker}
+              >
                 查看
               </Button>
               {stoppable && (
@@ -266,6 +310,18 @@ function UnifiedDockRow({
   );
 }
 
+interface BackgroundWorkDockProps {
+  groupJid: string;
+  sessionId: string;
+  workMode?: WorkMode;
+  personWroteAt: number;
+}
+
+function RoutedDock(props: BackgroundWorkDockProps) {
+  const navigate = useNavigate();
+  return <BackgroundWorkDockInner {...props} navigate={navigate} />;
+}
+
 /**
  * Composer-docked background work shelf (combining Alma's capsule bar, Hermes's
  * collapsible composer status stack, Persona's unified overview, and Beautiful
@@ -278,17 +334,23 @@ function UnifiedDockRow({
  *   single crisp bar with fail-visible attention/failure badges and a bounded
  *   scrollable drawer when expanded.
  */
-export const BackgroundWorkDock = memo(function BackgroundWorkDock({
+export const BackgroundWorkDock = memo(function BackgroundWorkDock(
+  props: BackgroundWorkDockProps,
+) {
+  return useInRouterContext() ? (
+    <RoutedDock {...props} />
+  ) : (
+    <BackgroundWorkDockInner {...props} navigate={null} />
+  );
+});
+
+function BackgroundWorkDockInner({
   groupJid,
   sessionId,
   workMode,
   personWroteAt,
-}: {
-  groupJid: string;
-  sessionId: string;
-  workMode?: WorkMode;
-  personWroteAt: number;
-}) {
+  navigate,
+}: BackgroundWorkDockProps & { navigate: NavigateFunction | null }) {
   const isGuest = useIsGuest();
   const includeDelegated = workMode === 'multi' && !isGuest;
   const ensureWorkspace = useWorkItemsStore((s) => s.ensureWorkspace);
@@ -331,12 +393,14 @@ export const BackgroundWorkDock = memo(function BackgroundWorkDock({
   const [expandState, setExpandState] = useState<DockExpandState>(() =>
     createDockExpandState(items.length),
   );
+  const [previewItemId, setPreviewItemId] = useState<string | null>(null);
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
 
   // Reset per-session manual disclosure state if rendered without a changing key.
   useEffect(() => {
     setExpandState(createDockExpandState(items.length));
     setExpandedRows({});
+    setPreviewItemId(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reset only on session switch
   }, [sessionId]);
 
@@ -466,6 +530,8 @@ export const BackgroundWorkDock = memo(function BackgroundWorkDock({
                   groupJid={groupJid}
                   sessionId={sessionId}
                   entry={entry}
+                  navigate={navigate}
+                  onOpenPreview={setPreviewItemId}
                   expanded={!!expandedRows[entry.key]}
                   onToggleExpand={() => toggleRow(entry.key)}
                 />
@@ -474,6 +540,16 @@ export const BackgroundWorkDock = memo(function BackgroundWorkDock({
           </div>
         )}
       </div>
+      {previewItemId && (
+        <WorkItemPreviewDialog
+          item={workItemsRecord[previewItemId] ?? null}
+          open
+          onOpenChange={(open) => {
+            if (!open) setPreviewItemId(null);
+          }}
+          navigate={navigate}
+        />
+      )}
     </section>
   );
-});
+}
