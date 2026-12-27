@@ -226,7 +226,7 @@ export function UnifiedSidebar() {
         activeSessionId={sessionId}
         depth={depth}
         navigate={navigateTo}
-        runningOnly={filterMode === 'running'}
+        runningOnly={filterMode === 'active'}
       />
     ),
     [navigateTo, filterMode],
