@@ -4,8 +4,10 @@ import {
   backgroundDockBucket,
   createDockExpandState,
   defaultDockExpanded,
+  formatQuietDuration,
   isDockExpanded,
   reconcileDockExpandState,
+  sanitizeTerminalOutput,
   selectDockBackgroundItems,
   selectPanelBackgroundSections,
   summarizeBackgroundItems,
@@ -210,5 +212,63 @@ describe('unified background work selection & fail-visible sorting', () => {
     expect(sections.attention.map((i) => i.key)).toEqual(['work:wi-1']);
     expect(sections.running.map((i) => i.key)).toEqual(['sdk:b1', 'work:wi-2']);
     expect(sections.ended.map((i) => i.key)).toEqual(['work:wi-3', 'sdk:b2']);
+  });
+});
+
+describe('sanitizeTerminalOutput and formatQuietDuration', () => {
+  test('strips ANSI CSI colors, cursor/erase codes, and OSC sequences', () => {
+    const raw =
+      '\u001b]0;build-task\u0007' +
+      '\u001b[1;32m✓ PASS\u001b[0m src/app.test.ts\u001b[K\n' +
+      '\u001b]8;;https://example.com\u001b\\report\u001b]8;;\u001b\\ \u001b[38;5;208mwarn\u001b[0m\n';
+    expect(sanitizeTerminalOutput(raw)).toEqual({
+      text: '✓ PASS src/app.test.ts\nreport warn\n',
+      lineCount: 2,
+    });
+  });
+
+  test('normalizes CRLF and collapses bare CR progress-bar overwrites to the final segment', () => {
+    const raw =
+      'Step 1/3\r\n' +
+      'Downloading 10%\rDownloading 50%\rDownloading 100%\r\n' +
+      '\u001b[36mBuilding 25%\u001b[0m\r\u001b[36mBuilding 80%\u001b[0m\r';
+    expect(sanitizeTerminalOutput(raw)).toEqual({
+      text: 'Step 1/3\nDownloading 100%\nBuilding 80%',
+      lineCount: 3,
+    });
+  });
+
+  test('computes accurate lineCount for empty, ANSI-only, single-line, and trailing-newline outputs', () => {
+    expect(sanitizeTerminalOutput('')).toEqual({ text: '', lineCount: 0 });
+    expect(sanitizeTerminalOutput('\u001b[32m\u001b[0m')).toEqual({
+      text: '',
+      lineCount: 0,
+    });
+    expect(sanitizeTerminalOutput('\r\r')).toEqual({ text: '', lineCount: 0 });
+    expect(sanitizeTerminalOutput('single line')).toEqual({
+      text: 'single line',
+      lineCount: 1,
+    });
+    expect(sanitizeTerminalOutput('single line\n')).toEqual({
+      text: 'single line\n',
+      lineCount: 1,
+    });
+    expect(sanitizeTerminalOutput('a\nb\nc\n')).toEqual({
+      text: 'a\nb\nc\n',
+      lineCount: 3,
+    });
+    expect(sanitizeTerminalOutput('a\nb\n\n')).toEqual({
+      text: 'a\nb\n\n',
+      lineCount: 3,
+    });
+  });
+
+  test('formatQuietDuration stays silent below 60s and formats minutes, hours, and days', () => {
+    expect(formatQuietDuration(0)).toBeNull();
+    expect(formatQuietDuration(59_999)).toBeNull();
+    expect(formatQuietDuration(60_000)).toBe('已静默 1m');
+    expect(formatQuietDuration(5 * 60_000 + 40_000)).toBe('已静默 5m');
+    expect(formatQuietDuration(2 * 3600_000)).toBe('已静默 2h');
+    expect(formatQuietDuration(48 * 3600_000)).toBe('已静默 2d');
   });
 });

@@ -1,21 +1,34 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type UIEvent as ReactUIEvent,
+} from 'react';
 import {
   useInRouterContext,
   useNavigate,
   type NavigateFunction,
 } from 'react-router-dom';
 import {
+  ArrowDown,
   ArrowLeft,
   Bot,
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   GitBranch,
   Layers,
   Radio,
   RefreshCw,
   Terminal,
+  WrapText,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
@@ -33,6 +46,7 @@ import {
   EmptyTitle,
 } from '@/components/ui/empty';
 import { IconButton } from '@/components/common/IconButton';
+import { PixelLoader } from '@/components/ui/bui/PixelLoader';
 import {
   TaskPill,
   TaskRowItem,
@@ -43,6 +57,8 @@ import { cn } from '@/lib/utils';
 import { useTick } from '../../hooks/useTick';
 import {
   BACKGROUND_DOCK_AUTO_EXPAND_MAX,
+  formatQuietDuration,
+  sanitizeTerminalOutput,
   sdkKindLabel,
   selectPanelBackgroundSections,
   type UnifiedBackgroundItem,
@@ -68,6 +84,62 @@ import { SubAgentBody, subAgentHasBody } from './SubAgentCard';
 import { WorkflowRunCard } from './WorkflowRunCard';
 
 const OUTPUT_POLL_MS = 2000;
+const FOLLOW_BOTTOM_THRESHOLD_PX = 32;
+const COPY_FEEDBACK_MS = 1500;
+
+const OVERLAY_SELECTOR =
+  '[role="dialog"], [role="alertdialog"], [role="menu"], [aria-modal="true"], dialog[open], [data-slot="popover-content"], [data-slot="dropdown-menu-content"], [data-slot="select-content"]';
+const HOST_OVERLAY_SELECTOR =
+  '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open]';
+
+function isOpenOverlay(el: Element): boolean {
+  if (el.getAttribute('data-state') === 'closed') return false;
+  return !el.closest('[data-closing], [inert], [hidden], .hidden');
+}
+
+/**
+ * Returns true when an open dialog/popover/menu sits above `subject`.
+ * If `subject` itself lives inside a narrow-screen Sheet (`role="dialog"`),
+ * that hosting Sheet is ignored while any distinct overlay inside or later in
+ * document order blocks Escape handling.
+ */
+function hasOverlayAbove(subject: Element | null): boolean {
+  const doc = subject?.ownerDocument ?? document;
+  const overlays = Array.from(doc.querySelectorAll(OVERLAY_SELECTOR)).filter(
+    isOpenOverlay,
+  );
+  if (overlays.length === 0) return false;
+  const host = subject?.closest(HOST_OVERLAY_SELECTOR) ?? null;
+  if (!host) return true;
+  if (!host.isConnected) return true;
+  return overlays.some(
+    (el) =>
+      !el.contains(subject!) &&
+      (host.contains(el) ||
+        Boolean(
+          host.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING,
+        )),
+  );
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function formatStartedAt(startedAt: number, nowMs: number): string | null {
+  if (!Number.isFinite(startedAt) || startedAt <= 0) return null;
+  const d = new Date(startedAt);
+  const now = new Date(nowMs);
+  const time = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return time;
+  }
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
 
 function isSubagentTaskType(taskType: string): boolean {
   return (
@@ -139,8 +211,12 @@ function pillToneForStatus(
   }
 }
 
-function formatDurationSeconds(startedAt: number, endedAt?: number): string {
-  const end = endedAt ?? Date.now();
+function formatDurationSeconds(
+  startedAt: number,
+  endedAt?: number,
+  nowMs?: number,
+): string {
+  const end = endedAt ?? nowMs ?? Date.now();
   const sec = Math.max(0, Math.floor((end - startedAt) / 1000));
   return formatRunElapsed(sec);
 }
@@ -157,69 +233,127 @@ function BackgroundTaskDetail({
   onBack: () => void;
 }) {
   const running = task.status === 'running';
-  useTick(running);
+  const now = useTick(running);
   const subagent = isSubagentTaskType(task.taskType);
   const shellLike = isShellOrMonitorTaskType(task.taskType);
   const liveStreamTask = useChatStore(
     (s) => s.agentStreaming[agentId]?.taskStates[task.id],
   );
+  const isWorkflowView =
+    task.taskType === 'local_workflow' && Boolean(liveStreamTask?.workflowRun);
+  const isOutputDetailLayout = !isWorkflowView && !subagent;
   const canPollShellOutput = Boolean(task.hasOutputFile || task.hasLiveOutput);
+
   const [commandExpanded, setCommandExpanded] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copiedCommand, setCopiedCommand] = useState(false);
+  const [copiedOutput, setCopiedOutput] = useState(false);
+  const [wrapLines, setWrapLines] = useState(true);
+  const [isFollowingBottom, setIsFollowingBottom] = useState(true);
   const [output, setOutput] = useState<BackgroundTaskOutputTail | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [manualLoading, setManualLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastOutputChangedAt, setLastOutputChangedAt] = useState<number>(
+    () => task.startedAt,
+  );
+
+  const detailRef = useRef<HTMLDivElement | null>(null);
   const outputRef = useRef<HTMLPreElement | null>(null);
   const followBottomRef = useRef(true);
   const reqIdRef = useRef(0);
+  const hasLoadedOnceRef = useRef(false);
+  const activeSpinnerRef = useRef(false);
+  const lastObservedTextRef = useRef<string | null>(null);
+  const copyCmdTimerRef = useRef<number | null>(null);
+  const copyOutTimerRef = useRef<number | null>(null);
 
-  const loadOutput = useCallback(async () => {
-    if (!subagent && !canPollShellOutput) return;
-    const reqId = ++reqIdRef.current;
-    setLoading(true);
-    try {
-      const res = await fetchBackgroundTaskOutputTail(
-        groupJid,
-        agentId,
-        task.id,
-      );
-      if (reqId !== reqIdRef.current) return;
-      setOutput(res);
-      setError(null);
-    } catch {
-      if (reqId !== reqIdRef.current) return;
-      if (!subagent) setError('无法读取后台任务输出');
-    } finally {
-      if (reqId === reqIdRef.current) setLoading(false);
-    }
-  }, [groupJid, agentId, task.id, subagent, canPollShellOutput]);
+  const setFollowingBottom = useCallback((next: boolean) => {
+    followBottomRef.current = next;
+    setIsFollowingBottom(next);
+  }, []);
 
-  // For shell/monitor tasks: poll live while running, and re-run once on
-  // transition to ended to fetch the final tail.
+  useEffect(() => {
+    detailRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (copyCmdTimerRef.current !== null) {
+        window.clearTimeout(copyCmdTimerRef.current);
+      }
+      if (copyOutTimerRef.current !== null) {
+        window.clearTimeout(copyOutTimerRef.current);
+      }
+    };
+  }, []);
+
+  const loadOutput = useCallback(
+    async (opts?: { showSpinner?: boolean }) => {
+      if (!subagent && !canPollShellOutput) return;
+      const showSpinner = Boolean(opts?.showSpinner);
+      const reqId = ++reqIdRef.current;
+      if (showSpinner) {
+        activeSpinnerRef.current = true;
+        setManualLoading(true);
+      }
+      try {
+        const res = await fetchBackgroundTaskOutputTail(
+          groupJid,
+          agentId,
+          task.id,
+        );
+        if (reqId !== reqIdRef.current) return;
+        hasLoadedOnceRef.current = true;
+        const cleanedText = sanitizeTerminalOutput(res.text ?? '').text;
+        if (lastObservedTextRef.current === null) {
+          lastObservedTextRef.current = cleanedText;
+        } else if (cleanedText !== lastObservedTextRef.current) {
+          lastObservedTextRef.current = cleanedText;
+          setLastOutputChangedAt(Date.now());
+        }
+        setOutput(res);
+        setError(null);
+      } catch {
+        if (reqId !== reqIdRef.current) return;
+        if (!subagent) setError('无法读取后台任务输出');
+      } finally {
+        if (reqId === reqIdRef.current && activeSpinnerRef.current) {
+          activeSpinnerRef.current = false;
+          setManualLoading(false);
+        }
+      }
+    },
+    [groupJid, agentId, task.id, subagent, canPollShellOutput],
+  );
+
+  // For shell/monitor tasks: poll live silently while running, and re-run once
+  // on transition to ended to fetch the final tail.
   // For subagent tasks: live deltas stream over WebSocket into `liveStreamTask`;
   // fetch the server-retained trace once on open and once when ended so page
   // reloads and post-turn inspection always retain the full subagent activity.
   useEffect(() => {
     if (!subagent && !canPollShellOutput) return;
     let active = true;
-    const tick = async () => {
+    const runFetch = async (showSpinner: boolean) => {
       if (!active) return;
-      await loadOutput();
+      await loadOutput({ showSpinner });
     };
-    void tick();
+    void runFetch(!hasLoadedOnceRef.current);
     if (!running || subagent) {
       return () => {
         active = false;
       };
     }
     const timer = window.setInterval(() => {
-      if (!document.hidden) void tick();
+      if (!document.hidden) void runFetch(false);
     }, OUTPUT_POLL_MS);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
   }, [subagent, canPollShellOutput, running, loadOutput]);
+
+  const sanitized = useMemo(
+    () => sanitizeTerminalOutput(output?.text ?? ''),
+    [output?.text],
+  );
+  const hasCleanOutput = sanitized.text.length > 0;
 
   const mergedSubagentTask = useMemo<StreamingTaskRuntimeState | null>(() => {
     if (!subagent) return null;
@@ -267,27 +401,79 @@ function BackgroundTaskDetail({
     };
   }, [subagent, liveStreamTask, output?.subagentTrace, task]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = outputRef.current;
     if (!el || !followBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [output?.text]);
+  }, [sanitized.text]);
+
+  const handleOutputScroll = (e: ReactUIEvent<HTMLPreElement>) => {
+    const el = e.currentTarget;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom < FOLLOW_BOTTOM_THRESHOLD_PX;
+    if (followBottomRef.current !== nearBottom) {
+      setFollowingBottom(nearBottom);
+    }
+  };
+
+  const handleScrollToBottom = () => {
+    const el = outputRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+    setFollowingBottom(true);
+  };
 
   const handleCopyCommand = async () => {
     if (!task.command) return;
     try {
       await navigator.clipboard.writeText(task.command);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
+      setCopiedCommand(true);
+      if (copyCmdTimerRef.current !== null) {
+        window.clearTimeout(copyCmdTimerRef.current);
+      }
+      copyCmdTimerRef.current = window.setTimeout(
+        () => setCopiedCommand(false),
+        COPY_FEEDBACK_MS,
+      );
     } catch {
       toast.error('复制失败');
     }
   };
 
+  const handleCopyOutput = async () => {
+    if (!hasCleanOutput) return;
+    try {
+      await navigator.clipboard.writeText(sanitized.text);
+      setCopiedOutput(true);
+      if (copyOutTimerRef.current !== null) {
+        window.clearTimeout(copyOutTimerRef.current);
+      }
+      copyOutTimerRef.current = window.setTimeout(
+        () => setCopiedOutput(false),
+        COPY_FEEDBACK_MS,
+      );
+    } catch {
+      toast.error('复制失败');
+    }
+  };
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Escape') return;
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+      return;
+    }
+    if (event.defaultPrevented || hasOverlayAbove(event.currentTarget)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onBack();
+  };
+
   const KindIcon = taskKindIcon(task.taskType);
   const kindLabel = sdkKindLabel(task.taskType);
   const st = statusMeta(task.status);
-  const duration = formatDurationSeconds(task.startedAt, task.endedAt);
+  const duration = formatDurationSeconds(task.startedAt, task.endedAt, now);
+  const startedLabel = formatStartedAt(task.startedAt, now);
   const subagentType = liveStreamTask?.subagentType || task.subagentType;
   const lastToolName = liveStreamTask?.lastToolName || task.lastToolName;
   const summaryText = liveStreamTask?.latestSummary || task.summary;
@@ -295,10 +481,83 @@ function BackgroundTaskDetail({
   const hasSubagentBody =
     mergedSubagentTask !== null && subAgentHasBody(mergedSubagentTask);
 
+  const tailLimitLabel =
+    output?.liveSource === 'sdk_control' ? '8 KB' : '64 KB';
+  const outputStatLabel =
+    sanitized.lineCount > 0
+      ? output?.truncated
+        ? `最后 ${sanitized.lineCount} 行 · ${tailLimitLabel}`
+        : `${sanitized.lineCount} 行`
+      : null;
+  const quietLabel = running
+    ? formatQuietDuration(Math.max(0, now - lastOutputChangedAt))
+    : null;
+
+  const commandBlock = task.command ? (
+    <Collapsible
+      open={commandExpanded}
+      onOpenChange={setCommandExpanded}
+      className={
+        isOutputDetailLayout
+          ? 'border-t border-surface-border bg-surface-raised/50'
+          : 'overflow-hidden rounded-xl bg-surface-raised ring-1 ring-surface-border'
+      }
+    >
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5">
+        <CollapsibleTrigger asChild>
+          <button
+            type="button"
+            className="inline-flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left text-caption font-medium text-muted-foreground hover:text-foreground"
+          >
+            {commandExpanded ? (
+              <ChevronDown className="size-3.5 shrink-0" />
+            ) : (
+              <ChevronRight className="size-3.5 shrink-0" />
+            )}
+            <span>执行命令</span>
+          </button>
+        </CollapsibleTrigger>
+        <Button
+          variant="ghost"
+          size="xs"
+          onClick={() => void handleCopyCommand()}
+        >
+          {copiedCommand ? (
+            <Check className="size-3" />
+          ) : (
+            <Copy className="size-3" />
+          )}
+          {copiedCommand ? '已复制' : '复制'}
+        </Button>
+      </div>
+      {!commandExpanded && (
+        <div
+          data-testid="background-command-preview"
+          className="border-t border-surface-border px-3 py-2"
+        >
+          <code className="line-clamp-2 font-mono text-micro text-muted-foreground whitespace-pre-wrap break-all">
+            {task.command}
+          </code>
+        </div>
+      )}
+      <CollapsibleContent>
+        <pre
+          data-testid="background-command-full"
+          className="max-h-44 overflow-y-auto overflow-x-auto border-t border-surface-border px-3 py-2 font-mono text-micro text-foreground whitespace-pre-wrap break-all"
+        >
+          {task.command}
+        </pre>
+      </CollapsibleContent>
+    </Collapsible>
+  ) : null;
+
   return (
     <div
+      ref={detailRef}
+      tabIndex={-1}
+      onKeyDown={handleKeyDown}
       data-testid="background-task-detail"
-      className="flex h-full min-h-0 flex-col bg-background"
+      className="flex h-full min-h-0 flex-col bg-background outline-none"
     >
       <div className="flex shrink-0 items-center gap-1.5 border-b border-surface-border px-3 py-2">
         <IconButton
@@ -315,209 +574,314 @@ function BackgroundTaskDetail({
         </Badge>
       </div>
 
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3">
-        <div className="flex flex-wrap items-center gap-2 text-caption text-muted-foreground">
-          <span className="inline-flex items-center gap-1">
-            <KindIcon className="size-3.5 shrink-0" aria-hidden="true" />
-            {kindLabel}
-          </span>
-          {subagentType && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="truncate">{subagentType}</span>
-            </>
-          )}
-          <span aria-hidden="true">·</span>
-          <span className="tabular-nums">{duration}</span>
-          {lastToolName && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="truncate">{lastToolName}</span>
-            </>
-          )}
-          {usage && usage.toolUses > 0 && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="tabular-nums">{usage.toolUses} 次工具</span>
-            </>
-          )}
-          {usage && usage.totalTokens > 0 && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="tabular-nums">
-                {formatCompactTokens(usage.totalTokens)}
-              </span>
-            </>
-          )}
-        </div>
-
-        {task.command && (
-          <Collapsible
-            open={commandExpanded}
-            onOpenChange={setCommandExpanded}
-            className="overflow-hidden rounded-xl bg-surface-raised ring-1 ring-surface-border"
+      {isOutputDetailLayout ? (
+        <>
+          <div
+            data-testid="background-task-meta"
+            className="shrink-0 border-b border-surface-border"
           >
-            <div className="flex items-center justify-between gap-2 px-3 py-1.5">
-              <CollapsibleTrigger asChild>
-                <button
-                  type="button"
-                  className="inline-flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left text-caption font-medium text-muted-foreground hover:text-foreground"
-                >
-                  {commandExpanded ? (
-                    <ChevronDown className="size-3.5 shrink-0" />
-                  ) : (
-                    <ChevronRight className="size-3.5 shrink-0" />
-                  )}
-                  <span>执行命令</span>
-                </button>
-              </CollapsibleTrigger>
-              <Button
-                variant="ghost"
-                size="xs"
-                onClick={() => void handleCopyCommand()}
-              >
-                {copied ? (
-                  <Check className="size-3" />
-                ) : (
-                  <Copy className="size-3" />
+            <div className="space-y-1.5 px-3 py-2">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-muted-foreground">
+                <span className="inline-flex items-center gap-1">
+                  <KindIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                  {kindLabel}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-nums">{duration}</span>
+                {startedLabel && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums">启动于 {startedLabel}</span>
+                  </>
                 )}
-                {copied ? '已复制' : '复制'}
-              </Button>
-            </div>
-            {!commandExpanded && (
-              <pre className="line-clamp-2 overflow-hidden border-t border-surface-border px-3 py-2 font-mono text-micro text-muted-foreground whitespace-pre-wrap break-all">
-                {task.command}
-              </pre>
-            )}
-            <CollapsibleContent>
-              <pre className="overflow-x-auto border-t border-surface-border px-3 py-2 font-mono text-micro text-foreground whitespace-pre-wrap break-all">
-                {task.command}
-              </pre>
-            </CollapsibleContent>
-          </Collapsible>
-        )}
-
-        {summaryText && (
-          <div className="rounded-xl bg-surface-raised px-3 py-2 text-caption text-foreground ring-1 ring-surface-border whitespace-pre-wrap break-words">
-            {summaryText}
-          </div>
-        )}
-
-        {task.taskType === 'local_workflow' && liveStreamTask?.workflowRun ? (
-          <WorkflowRunCard run={liveStreamTask.workflowRun} />
-        ) : subagent ? (
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-caption font-medium text-muted-foreground">
-                {running ? '实时活动' : '执行记录'}
-              </span>
-              <Button
-                variant="ghost"
-                size="xs"
-                disabled={loading}
-                onClick={() => void loadOutput()}
-              >
-                <RefreshCw
-                  className={cn('size-3', loading && 'animate-spin')}
-                />
-                刷新
-              </Button>
-            </div>
-
-            {hasSubagentBody && mergedSubagentTask ? (
-              <div
-                data-testid="background-subagent-stream"
-                className="space-y-2 rounded-xl bg-surface-raised p-3 text-caption ring-1 ring-surface-border [--md-table-bg:var(--surface-raised)]"
-              >
-                <SubAgentBody task={mergedSubagentTask} groupJid={groupJid} />
+                {lastToolName && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="truncate">{lastToolName}</span>
+                  </>
+                )}
+                {usage && usage.toolUses > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums">
+                      {usage.toolUses} 次工具
+                    </span>
+                  </>
+                )}
+                {usage && usage.totalTokens > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums">
+                      {formatCompactTokens(usage.totalTokens)}
+                    </span>
+                  </>
+                )}
               </div>
-            ) : (
-              <Empty className="rounded-xl border border-surface-border bg-surface-raised py-6">
-                <EmptyHeader>
-                  <EmptyDescription>
-                    {running
-                      ? '子代理正在运行，等待工具调用或输出…'
-                      : loading
-                        ? '正在读取执行记录…'
-                        : '暂无子代理执行详情'}
-                  </EmptyDescription>
-                </EmptyHeader>
-              </Empty>
+              {summaryText && (
+                <p className="text-caption text-foreground whitespace-pre-wrap break-words">
+                  {summaryText}
+                </p>
+              )}
+            </div>
+            {commandBlock}
+          </div>
+
+          <div
+            data-testid="background-task-output-section"
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-surface-border px-3 py-1.5">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 text-caption">
+                <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
+                  {running && canPollShellOutput && (
+                    <PixelLoader
+                      variant="orbit"
+                      className="text-primary-text"
+                    />
+                  )}
+                  <span>实时输出</span>
+                </span>
+                {outputStatLabel && (
+                  <span
+                    data-testid="background-output-stats"
+                    className="tabular-nums text-micro text-muted-foreground"
+                  >
+                    {outputStatLabel}
+                  </span>
+                )}
+                {quietLabel && (
+                  <span
+                    data-testid="background-output-quiet"
+                    title="任务仍在运行，输出暂时没有变化"
+                    className="inline-flex items-center gap-1 text-micro text-muted-foreground"
+                  >
+                    <Clock className="size-3 shrink-0" aria-hidden="true" />
+                    <span className="tabular-nums">{quietLabel}</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-0.5">
+                <IconButton
+                  label={wrapLines ? '关闭自动换行' : '开启自动换行'}
+                  icon={<WrapText />}
+                  size="icon-xs"
+                  aria-pressed={wrapLines}
+                  data-testid="background-output-wrap-toggle"
+                  className={cn(
+                    wrapLines
+                      ? 'bg-surface-selected text-foreground'
+                      : 'text-muted-foreground',
+                  )}
+                  onClick={() => setWrapLines((v) => !v)}
+                />
+                <IconButton
+                  label={copiedOutput ? '已复制输出' : '复制输出'}
+                  icon={copiedOutput ? <Check /> : <Copy />}
+                  size="icon-xs"
+                  disabled={!hasCleanOutput}
+                  data-testid="background-output-copy"
+                  className={cn(
+                    copiedOutput ? 'text-success' : 'text-muted-foreground',
+                  )}
+                  onClick={() => void handleCopyOutput()}
+                />
+                {canPollShellOutput && (
+                  <IconButton
+                    label="刷新输出"
+                    icon={
+                      <RefreshCw
+                        className={cn(manualLoading && 'animate-spin')}
+                      />
+                    }
+                    size="icon-xs"
+                    disabled={manualLoading}
+                    data-testid="background-output-refresh"
+                    className="text-muted-foreground"
+                    onClick={() => void loadOutput({ showSpinner: true })}
+                  />
+                )}
+              </div>
+            </div>
+
+            {output?.truncated && (
+              <p className="shrink-0 border-b border-surface-border/60 bg-surface-raised/40 px-3 py-1 text-micro text-muted-foreground">
+                仅显示最后 {tailLimitLabel} 输出
+              </p>
+            )}
+
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              {(!canPollShellOutput && running && shellLike) ||
+              output?.waiting ? (
+                <Empty className="flex-1 py-6">
+                  <EmptyHeader>
+                    <EmptyDescription>正在等待命令输出…</EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              ) : !canPollShellOutput ? (
+                <Empty className="flex-1 py-6">
+                  <EmptyHeader>
+                    <EmptyDescription>该任务没有可预览的输出</EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              ) : error ? (
+                <div
+                  role="alert"
+                  className="flex flex-1 flex-col items-center justify-center gap-2 px-3 py-6 text-center text-caption text-error"
+                >
+                  <span>{error}</span>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={manualLoading}
+                    onClick={() => void loadOutput({ showSpinner: true })}
+                  >
+                    重试
+                  </Button>
+                </div>
+              ) : output?.binary ? (
+                <Empty className="flex-1 py-6">
+                  <EmptyHeader>
+                    <EmptyDescription>
+                      输出包含二进制内容，无法直接预览
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              ) : output?.missing ? (
+                <Empty className="flex-1 py-6">
+                  <EmptyHeader>
+                    <EmptyDescription>
+                      输出文件尚未生成或已清理
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              ) : (
+                <>
+                  <pre
+                    ref={outputRef}
+                    data-testid="background-task-output"
+                    onScroll={handleOutputScroll}
+                    className={cn(
+                      'min-h-0 flex-1 overflow-auto bg-surface-raised/30 px-3 py-2.5 font-mono text-micro leading-5 text-foreground hc-scroll-pane',
+                      wrapLines
+                        ? 'whitespace-pre-wrap break-words'
+                        : 'whitespace-pre',
+                    )}
+                  >
+                    {hasCleanOutput
+                      ? sanitized.text
+                      : manualLoading
+                        ? '正在读取输出…'
+                        : '暂无输出'}
+                  </pre>
+                  {!isFollowingBottom && hasCleanOutput && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      data-testid="background-output-follow-bottom"
+                      onClick={handleScrollToBottom}
+                      className="absolute right-3 bottom-3 z-10 rounded-full border-surface-border bg-surface-raised/95 px-2.5 text-caption text-foreground shadow-floating backdrop-blur-xs hover:bg-surface-hover"
+                    >
+                      <ArrowDown className="size-3" aria-hidden="true" />
+                      回到底部
+                    </Button>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </>
+      ) : (
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3 hc-scroll-pane">
+          <div className="flex flex-wrap items-center gap-2 text-caption text-muted-foreground">
+            <span className="inline-flex items-center gap-1">
+              <KindIcon className="size-3.5 shrink-0" aria-hidden="true" />
+              {kindLabel}
+            </span>
+            {subagentType && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="truncate">{subagentType}</span>
+              </>
+            )}
+            <span aria-hidden="true">·</span>
+            <span className="tabular-nums">{duration}</span>
+            {lastToolName && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="truncate">{lastToolName}</span>
+              </>
+            )}
+            {usage && usage.toolUses > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-nums">{usage.toolUses} 次工具</span>
+              </>
+            )}
+            {usage && usage.totalTokens > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-nums">
+                  {formatCompactTokens(usage.totalTokens)}
+                </span>
+              </>
             )}
           </div>
-        ) : (
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-caption font-medium text-muted-foreground">
-                实时输出
-                {output?.truncated
-                  ? output.liveSource === 'sdk_control'
-                    ? '（仅显示最后 8 KB）'
-                    : '（仅显示最后 64 KB）'
-                  : ''}
-              </span>
-              {canPollShellOutput && (
+
+          {commandBlock}
+
+          {summaryText && (
+            <div className="rounded-xl bg-surface-raised px-3 py-2 text-caption text-foreground ring-1 ring-surface-border whitespace-pre-wrap break-words">
+              {summaryText}
+            </div>
+          )}
+
+          {isWorkflowView && liveStreamTask?.workflowRun ? (
+            <WorkflowRunCard run={liveStreamTask.workflowRun} />
+          ) : (
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-caption font-medium text-muted-foreground">
+                  {running ? '实时活动' : '执行记录'}
+                </span>
                 <Button
                   variant="ghost"
                   size="xs"
-                  disabled={loading}
-                  onClick={() => void loadOutput()}
+                  disabled={manualLoading}
+                  onClick={() => void loadOutput({ showSpinner: true })}
                 >
                   <RefreshCw
-                    className={cn('size-3', loading && 'animate-spin')}
+                    className={cn('size-3', manualLoading && 'animate-spin')}
                   />
                   刷新
                 </Button>
+              </div>
+
+              {hasSubagentBody && mergedSubagentTask ? (
+                <div
+                  data-testid="background-subagent-stream"
+                  className="space-y-2 rounded-xl bg-surface-raised p-3 text-caption ring-1 ring-surface-border [--md-table-bg:var(--surface-raised)]"
+                >
+                  <SubAgentBody task={mergedSubagentTask} groupJid={groupJid} />
+                </div>
+              ) : (
+                <Empty className="rounded-xl border border-surface-border bg-surface-raised py-6">
+                  <EmptyHeader>
+                    <EmptyDescription>
+                      {running
+                        ? '子代理正在运行，等待工具调用或输出…'
+                        : manualLoading
+                          ? '正在读取执行记录…'
+                          : '暂无子代理执行详情'}
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
               )}
             </div>
-
-            {(!canPollShellOutput && running && shellLike) ||
-            output?.waiting ? (
-              <Empty className="rounded-xl border border-surface-border bg-surface-raised py-6">
-                <EmptyHeader>
-                  <EmptyDescription>正在等待命令输出…</EmptyDescription>
-                </EmptyHeader>
-              </Empty>
-            ) : !canPollShellOutput ? (
-              <Empty className="rounded-xl border border-surface-border bg-surface-raised py-6">
-                <EmptyHeader>
-                  <EmptyDescription>该任务没有可预览的输出</EmptyDescription>
-                </EmptyHeader>
-              </Empty>
-            ) : error ? (
-              <div className="rounded-xl bg-surface-raised px-3 py-4 text-center text-caption text-error ring-1 ring-surface-border">
-                {error}
-              </div>
-            ) : output?.binary ? (
-              <Empty className="rounded-xl border border-surface-border bg-surface-raised py-6">
-                <EmptyHeader>
-                  <EmptyDescription>
-                    输出包含二进制内容，无法直接预览
-                  </EmptyDescription>
-                </EmptyHeader>
-              </Empty>
-            ) : output?.missing ? (
-              <Empty className="rounded-xl border border-surface-border bg-surface-raised py-6">
-                <EmptyHeader>
-                  <EmptyDescription>输出文件尚未生成或已清理</EmptyDescription>
-                </EmptyHeader>
-              </Empty>
-            ) : (
-              <pre
-                ref={outputRef}
-                onScroll={(e) => {
-                  const el = e.currentTarget;
-                  followBottomRef.current =
-                    el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-                }}
-                className="max-h-96 min-h-32 overflow-auto rounded-xl bg-surface-raised p-3 font-mono text-micro leading-5 text-foreground ring-1 ring-surface-border whitespace-pre-wrap break-words"
-              >
-                {output?.text || (loading ? '正在读取输出…' : '暂无输出')}
-              </pre>
-            )}
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

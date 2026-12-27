@@ -65,6 +65,7 @@ function makeWorkItem(
 }
 
 afterEach(async () => {
+  vi.useRealTimers();
   if (root) await act(async () => root?.unmount());
   root = null;
   document.body.innerHTML = '';
@@ -806,5 +807,489 @@ describe('background tasks status bar, unified dock, panel & Beautiful UI plan c
     )!;
     expect(waitDetail.textContent).toContain('正在等待命令输出…');
     expect(waitDetail.textContent).not.toContain('该任务未提供独立输出文件');
+  });
+
+  test('BackgroundTasksPanel detail fixes command fold padding, uses full-height output layout, sanitizes ANSI/CR, and supports copy & wrap toggle', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    api.get.mockResolvedValue({
+      text: '\u001b[32mStep 1\u001b[0m\r\nDownloading 10%\rDownloading 100%\r\nDone\n',
+      truncated: false,
+      totalBytes: 64,
+    });
+
+    const longCmd =
+      'pnpm --filter web build && \\\nnode scripts/verify.mjs --strict && \\\necho "line3 should never be clipped halfway"';
+
+    useBackgroundTasksStore.setState({
+      tasksBySession: {
+        'sess-polish': [
+          {
+            id: 'sh-1',
+            taskType: 'local_bash',
+            title: '构建并验证前端',
+            command: longCmd,
+            status: 'completed',
+            startedAt: Date.now() - 45_000,
+            updatedAt: Date.now() - 5_000,
+            endedAt: Date.now() - 5_000,
+            hasOutputFile: true,
+          },
+        ],
+      },
+    });
+
+    const host = document.body.appendChild(document.createElement('div'));
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <BackgroundTasksPanel
+            groupJid="web:g1"
+            agentId="sess-polish"
+            focusTaskId="sh-1"
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    // 1. Collapsed command preview puts padding on outer div and pure line-clamp-2 on inner <code>
+    const previewWrap = document.querySelector(
+      '[data-testid="background-command-preview"]',
+    ) as HTMLElement;
+    expect(previewWrap).not.toBeNull();
+    expect(previewWrap.className).toContain('px-3');
+    expect(previewWrap.className).toContain('py-2');
+    expect(previewWrap.className).toContain('border-t');
+    const previewCode = previewWrap.querySelector('code') as HTMLElement;
+    expect(previewCode).not.toBeNull();
+    expect(previewCode.className).toContain('line-clamp-2');
+    expect(previewCode.className).not.toMatch(/\b(py|pt|pb)-/);
+
+    // Expanding command reveals bounded-height <pre> with max-h-44 overflow-y-auto
+    const cmdToggle = Array.from(document.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('执行命令'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      cmdToggle.click();
+    });
+    const fullCmdPre = document.querySelector(
+      '[data-testid="background-command-full"]',
+    ) as HTMLElement;
+    expect(fullCmdPre).not.toBeNull();
+    expect(fullCmdPre.className).toContain('max-h-44');
+    expect(fullCmdPre.className).toContain('overflow-y-auto');
+
+    // 2. Full-height single-scroll layout (no fixed max-h-96 / min-h-32 nested card)
+    const outputSection = document.querySelector(
+      '[data-testid="background-task-output-section"]',
+    ) as HTMLElement;
+    expect(outputSection.className).toContain('flex-1');
+    expect(outputSection.className).toContain('min-h-0');
+    const outputPre = document.querySelector(
+      '[data-testid="background-task-output"]',
+    ) as HTMLPreElement;
+    expect(outputPre.className).toContain('flex-1');
+    expect(outputPre.className).toContain('min-h-0');
+    expect(outputPre.className).not.toContain('max-h-96');
+    expect(outputPre.className).not.toContain('min-h-32');
+
+    // 3. Sanitized ANSI + CR output & exact line count stat
+    expect(outputPre.textContent).toBe('Step 1\nDownloading 100%\nDone\n');
+    expect(
+      document.querySelector('[data-testid="background-output-stats"]')
+        ?.textContent,
+    ).toBe('3 行');
+
+    // 4. Copy output writes sanitized text and shows feedback
+    const copyBtn = document.querySelector(
+      '[data-testid="background-output-copy"]',
+    ) as HTMLButtonElement;
+    expect(copyBtn.disabled).toBe(false);
+    await act(async () => {
+      copyBtn.click();
+    });
+    expect(writeText).toHaveBeenCalledWith('Step 1\nDownloading 100%\nDone\n');
+    expect(copyBtn.getAttribute('aria-label')).toBe('已复制输出');
+
+    // 5. Wrap toggle switches between whitespace-pre-wrap break-words and whitespace-pre
+    const wrapBtn = document.querySelector(
+      '[data-testid="background-output-wrap-toggle"]',
+    ) as HTMLButtonElement;
+    expect(wrapBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(outputPre.className).toContain('whitespace-pre-wrap');
+    expect(outputPre.className).toContain('break-words');
+    await act(async () => {
+      wrapBtn.click();
+    });
+    expect(wrapBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(outputPre.className).toContain('whitespace-pre');
+    expect(outputPre.className).not.toContain('whitespace-pre-wrap');
+  });
+
+  test('BackgroundTasksPanel detail disables copy on empty output and shows floating follow-bottom pill when scrolled up', async () => {
+    api.get.mockResolvedValue({
+      text: '',
+      truncated: false,
+      totalBytes: 0,
+    });
+
+    useBackgroundTasksStore.setState({
+      tasksBySession: {
+        'sess-scroll': [
+          {
+            id: 'sh-empty',
+            taskType: 'local_bash',
+            title: '空输出命令',
+            status: 'completed',
+            startedAt: Date.now() - 5_000,
+            updatedAt: Date.now() - 1_000,
+            endedAt: Date.now() - 1_000,
+            hasOutputFile: true,
+          },
+          {
+            id: 'sh-long',
+            taskType: 'local_bash',
+            title: '长日志任务',
+            status: 'running',
+            startedAt: Date.now() - 5_000,
+            updatedAt: Date.now(),
+            hasOutputFile: true,
+          },
+        ],
+      },
+    });
+
+    const host = document.body.appendChild(document.createElement('div'));
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <BackgroundTasksPanel
+            groupJid="web:g1"
+            agentId="sess-scroll"
+            focusTaskId="sh-empty"
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    const emptyCopyBtn = document.querySelector(
+      '[data-testid="background-output-copy"]',
+    ) as HTMLButtonElement;
+    expect(emptyCopyBtn.disabled).toBe(true);
+    expect(
+      document.querySelector('[data-testid="background-output-stats"]'),
+    ).toBeNull();
+
+    // Switch to task with long output and simulate scrolling up >= 32px from bottom
+    api.get.mockResolvedValue({
+      text: Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join('\n'),
+      truncated: true,
+      totalBytes: 65_536,
+      liveSource: 'file',
+    });
+
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <BackgroundTasksPanel
+            groupJid="web:g1"
+            agentId="sess-scroll"
+            focusTaskId="sh-long"
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    expect(
+      document.querySelector('[data-testid="background-output-stats"]')
+        ?.textContent,
+    ).toBe('最后 40 行 · 64 KB');
+    expect(
+      document.querySelector('[data-testid="background-output-follow-bottom"]'),
+    ).toBeNull();
+
+    const pre = document.querySelector(
+      '[data-testid="background-task-output"]',
+    ) as HTMLPreElement;
+    Object.defineProperty(pre, 'scrollHeight', {
+      value: 1000,
+      configurable: true,
+    });
+    Object.defineProperty(pre, 'clientHeight', {
+      value: 300,
+      configurable: true,
+    });
+    pre.scrollTop = 400; // 1000 - 400 - 300 = 300px >= 32px
+
+    await act(async () => {
+      pre.dispatchEvent(new Event('scroll', { bubbles: false }));
+    });
+
+    const followBtn = document.querySelector(
+      '[data-testid="background-output-follow-bottom"]',
+    ) as HTMLButtonElement;
+    expect(followBtn).not.toBeNull();
+    expect(followBtn.textContent).toContain('回到底部');
+
+    await act(async () => {
+      followBtn.click();
+    });
+    expect(pre.scrollTop).toBe(1000);
+    expect(
+      document.querySelector('[data-testid="background-output-follow-bottom"]'),
+    ).toBeNull();
+  });
+
+  test('BackgroundTasksPanel shows quiet hint after >=60s unchanged output, clears it on new text, and does not spin refresh during silent polling', async () => {
+    vi.useFakeTimers();
+    const baseNow = new Date('2026-12-27T10:00:00.000Z').getTime();
+    vi.setSystemTime(baseNow);
+
+    let resolveNextFetch: ((value: unknown) => void) | null = null;
+    api.get.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveNextFetch = resolve;
+        }),
+    );
+
+    useBackgroundTasksStore.setState({
+      tasksBySession: {
+        'sess-quiet': [
+          {
+            id: 'sh-quiet',
+            taskType: 'local_bash',
+            title: '长耗时编译',
+            status: 'running',
+            startedAt: baseNow - 5 * 60_000,
+            updatedAt: baseNow,
+            hasOutputFile: true,
+          },
+        ],
+      },
+    });
+
+    const host = document.body.appendChild(document.createElement('div'));
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <BackgroundTasksPanel
+            groupJid="web:g1"
+            agentId="sess-quiet"
+            focusTaskId="sh-quiet"
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    // Initial load spins the refresh icon
+    const refreshBtn = () =>
+      document.querySelector(
+        '[data-testid="background-output-refresh"]',
+      ) as HTMLButtonElement;
+    expect(refreshBtn().disabled).toBe(true);
+    expect(refreshBtn().querySelector('.animate-spin')).not.toBeNull();
+
+    // Resolve initial load -> spinner stops, quiet hint shows 已静默 5m
+    await act(async () => {
+      resolveNextFetch!({
+        text: 'compiling module A...\n',
+        truncated: false,
+        totalBytes: 22,
+      });
+    });
+    expect(refreshBtn().disabled).toBe(false);
+    expect(refreshBtn().querySelector('.animate-spin')).toBeNull();
+    expect(
+      document.querySelector('[data-testid="background-output-quiet"]')
+        ?.textContent,
+    ).toBe('已静默 5m');
+
+    // Trigger silent 2s background poll -> refresh icon must NOT spin or disable
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(api.get).toHaveBeenCalledTimes(2);
+    expect(refreshBtn().disabled).toBe(false);
+    expect(refreshBtn().querySelector('.animate-spin')).toBeNull();
+
+    // New output arrives from silent poll -> resets lastOutputChangedAt and clears quiet hint
+    await act(async () => {
+      resolveNextFetch!({
+        text: 'compiling module A...\ncompiling module B...\n',
+        truncated: false,
+        totalBytes: 44,
+      });
+    });
+    expect(
+      document.querySelector('[data-testid="background-output-quiet"]'),
+    ).toBeNull();
+
+    // Manual refresh click DOES spin until resolved
+    await act(async () => {
+      refreshBtn().click();
+    });
+    expect(refreshBtn().disabled).toBe(true);
+    expect(refreshBtn().querySelector('.animate-spin')).not.toBeNull();
+
+    await act(async () => {
+      resolveNextFetch!({
+        text: 'compiling module A...\ncompiling module B...\n',
+        truncated: false,
+        totalBytes: 44,
+      });
+    });
+    expect(refreshBtn().disabled).toBe(false);
+    expect(refreshBtn().querySelector('.animate-spin')).toBeNull();
+  });
+
+  test('BackgroundTasksPanel returns to list on Escape while ignoring composing, defaultPrevented, and open overlays above', async () => {
+    api.get.mockResolvedValue({
+      text: 'ok\n',
+      truncated: false,
+      totalBytes: 3,
+    });
+
+    useBackgroundTasksStore.setState({
+      tasksBySession: {
+        'sess-esc': [
+          {
+            id: 'sh-esc',
+            taskType: 'local_bash',
+            title: '测试 Escape 返回',
+            status: 'completed',
+            startedAt: Date.now() - 2_000,
+            updatedAt: Date.now(),
+            endedAt: Date.now(),
+            hasOutputFile: true,
+          },
+        ],
+      },
+    });
+
+    const host = document.body.appendChild(document.createElement('div'));
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <BackgroundTasksPanel
+            groupJid="web:g1"
+            agentId="sess-esc"
+            focusTaskId="sh-esc"
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    const detail = () =>
+      document.querySelector(
+        '[data-testid="background-task-detail"]',
+      ) as HTMLElement | null;
+    expect(detail()).not.toBeNull();
+
+    // 1. IME composing Escape is ignored
+    await act(async () => {
+      const ev = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(ev, 'isComposing', { value: true });
+      detail()!.dispatchEvent(ev);
+    });
+    expect(detail()).not.toBeNull();
+
+    // 2. defaultPrevented Escape is ignored
+    await act(async () => {
+      const ev = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+      ev.preventDefault();
+      detail()!.dispatchEvent(ev);
+    });
+    expect(detail()).not.toBeNull();
+
+    // 3. Open dialog/popover above blocks Escape
+    const dialog = document.body.appendChild(document.createElement('div'));
+    dialog.setAttribute('role', 'dialog');
+    await act(async () => {
+      detail()!.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(detail()).not.toBeNull();
+    dialog.remove();
+
+    const popover = document.body.appendChild(document.createElement('div'));
+    popover.setAttribute('data-slot', 'popover-content');
+    popover.setAttribute('data-state', 'open');
+    await act(async () => {
+      detail()!.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(detail()).not.toBeNull();
+    popover.remove();
+
+    // 4. Plain Escape returns to the background tasks list
+    await act(async () => {
+      detail()!.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(detail()).toBeNull();
+    expect(
+      document.querySelector('[data-testid="background-tasks-panel"]'),
+    ).not.toBeNull();
+
+    // 5. Inside a hosting narrow-screen Sheet (role="dialog"), Escape still
+    // returns to list and calls preventDefault() so the hosting Sheet stays open.
+    const sheet = document.body.appendChild(document.createElement('div'));
+    sheet.setAttribute('role', 'dialog');
+    await act(async () => root!.unmount());
+    root = createRoot(sheet);
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <BackgroundTasksPanel
+            groupJid="web:g1"
+            agentId="sess-esc"
+            focusTaskId="sh-esc"
+          />
+        </MemoryRouter>,
+      );
+    });
+    expect(detail()).not.toBeNull();
+    const sheetEscEvent = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    await act(async () => {
+      detail()!.dispatchEvent(sheetEscEvent);
+    });
+    expect(detail()).toBeNull();
+    expect(sheetEscEvent.defaultPrevented).toBe(true);
   });
 });

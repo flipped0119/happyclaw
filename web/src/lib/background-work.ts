@@ -307,6 +307,68 @@ export function selectPanelBackgroundSections({
   return { attention, running, ended, all };
 }
 
+export interface SanitizedTerminalOutput {
+  text: string;
+  lineCount: number;
+}
+
+// Strips common ANSI escape sequences:
+// - OSC: ESC ] ... (BEL | ESC \) — window titles, hyperlinks, shell integration
+// - DCS / SOS / PM / APC: ESC (P | X | ^ | _) ... ESC \
+// - CSI: ESC [ params intermediates final — colors, cursor moves, erase-in-line
+// - Charset designation: ESC ( | ) | * | + <char>
+// - Two-byte ESC sequences: ESC [@-Z\^_=>]
+const ANSI_ESCAPE_RE =
+  /\u001b\][\s\S]*?(?:\u0007|\u001b\\)|\u001b[PX^_][\s\S]*?\u001b\\|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[()*+][0-9A-Za-z]|\u001b[@-Z\\^_=>]/g;
+
+/**
+ * Strips ANSI CSI/OSC escape codes, normalizes CRLF to LF, collapses bare `\r`
+ * progress-bar overwrites within each line to their final segment, and computes
+ * an accurate line count (empty string is 0; a single trailing `\n` does not
+ * add an extra blank line).
+ */
+export function sanitizeTerminalOutput(raw: string): SanitizedTerminalOutput {
+  if (!raw) return { text: '', lineCount: 0 };
+  const stripped = raw.replace(ANSI_ESCAPE_RE, '').replace(/\r\n/g, '\n');
+  if (!stripped) return { text: '', lineCount: 0 };
+
+  const text = stripped.includes('\r')
+    ? stripped
+        .split('\n')
+        .map((line) => {
+          if (!line.includes('\r')) return line;
+          const withoutTrailingCr = line.replace(/\r+$/, '');
+          if (!withoutTrailingCr) return '';
+          const lastCr = withoutTrailingCr.lastIndexOf('\r');
+          return lastCr === -1
+            ? withoutTrailingCr
+            : withoutTrailingCr.slice(lastCr + 1);
+        })
+        .join('\n')
+    : stripped;
+
+  if (!text) return { text: '', lineCount: 0 };
+  const body = text.endsWith('\n') ? text.slice(0, -1) : text;
+  return { text, lineCount: body.split('\n').length };
+}
+
+export const QUIET_OUTPUT_THRESHOLD_MS = 60_000;
+
+/**
+ * Formats how long a running task's output has stayed unchanged once it reaches
+ * the 60s threshold (e.g. `已静默 5m`, `已静默 2h`, `已静默 1d`).
+ */
+export function formatQuietDuration(quietMs: number): string | null {
+  if (!Number.isFinite(quietMs) || quietMs < QUIET_OUTPUT_THRESHOLD_MS) {
+    return null;
+  }
+  const minutes = Math.floor(quietMs / 60_000);
+  if (minutes < 60) return `已静默 ${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `已静默 ${hours}h`;
+  return `已静默 ${Math.floor(hours / 24)}d`;
+}
+
 export function summarizeBackgroundItems(
   items: readonly UnifiedBackgroundItem[],
 ): UnifiedBackgroundSummary {
