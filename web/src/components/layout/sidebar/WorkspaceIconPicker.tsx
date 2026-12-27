@@ -21,8 +21,53 @@ import {
   resolveWorkspaceIconKind,
   type WorkspaceAutoIconKind,
 } from '../../../lib/sidebar-workspace-logic';
+import {
+  readSidebarWorkspacePrefs,
+  setWorkspaceCustomIcon,
+  useWorkspaceCustomIcon,
+} from '../../../lib/sidebar-workspace-prefs';
+import { useStableCallback } from '../../../hooks/useStableCallback';
+import { useAuthStore } from '../../../stores/auth';
+import { useChatStore } from '../../../stores/chat';
 import type { AgentDisplayIdentity } from '../../../utils/agent-identity';
 import type { GroupEntry } from '../../../utils/group-utils';
+
+/**
+ * Resolve a workspace's effective custom emoji: server `group.icon_emoji` is
+ * the source of truth; when unset on the server, fall back to any legacy
+ * browser-local preference so existing users keep their icons until changed.
+ */
+export function useWorkspaceEffectiveIcon(
+  group: Pick<GroupEntry, 'jid' | 'icon_emoji'>,
+): string | null {
+  const storeIcon = useChatStore((s) => s.groups[group.jid]?.icon_emoji);
+  const localEmoji = useWorkspaceCustomIcon(group.jid);
+  const serverIcon = storeIcon !== undefined ? storeIcon : group.icon_emoji;
+  return serverIcon?.trim() || localEmoji;
+}
+
+/**
+ * Persist or clear a workspace's custom icon via `PATCH /api/groups/:jid` and
+ * clear any legacy localStorage record for the same JID (restoring it if the
+ * server write fails).
+ */
+export function useUpdateWorkspaceIcon(jid: string) {
+  const userId = useAuthStore((s) => s.user?.id);
+  return useStableCallback((emoji: string | null) => {
+    const normalized = emoji?.trim() || null;
+    const prevLocal =
+      readSidebarWorkspacePrefs(userId).customIcons[jid] ?? null;
+    setWorkspaceCustomIcon(userId, jid, null);
+    void useChatStore
+      .getState()
+      .updateGroupIcon(jid, normalized)
+      .then((ok) => {
+        if (!ok && prevLocal !== null) {
+          setWorkspaceCustomIcon(userId, jid, prevLocal);
+        }
+      });
+  });
+}
 
 /**
  * Fixed leading icon column (`glyphColumn`): keeps agent avatars, custom
@@ -38,7 +83,7 @@ export function glyphColumnClass(touch: boolean): string {
 
 /**
  * Renders the visual glyph for a workspace:
- * 1. Explicit custom emoji (if set by the user in sidebar prefs)
+ * 1. Explicit custom emoji (from server `group.icon_emoji`, falling back to legacy local prefs)
  * 2. Agent avatar (for home / single-workspace agent rows)
  * 3. Automatic type icon (multi-task, local code cwd, topic group, or folder)
  */

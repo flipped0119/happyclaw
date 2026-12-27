@@ -7,12 +7,16 @@ import type { GroupEntry } from '../../../utils/group-utils';
 import type { AgentWorkspaceSection } from '../../../utils/agent-product';
 
 const { emulatePointer } = await import('../../ui/overlay-test-utils');
+const { api } = await import('../../../api/client');
 const { WorkspaceTree } = await import('./WorkspaceTree');
 const { useAuthStore } = await import('../../../stores/auth');
 const { useChatStore } = await import('../../../stores/chat');
 const { useGroupsStore } = await import('../../../stores/groups');
-const { readSidebarWorkspacePrefs, setWorkspaceArchived } =
-  await import('../../../lib/sidebar-workspace-prefs');
+const {
+  readSidebarWorkspacePrefs,
+  setWorkspaceArchived,
+  setWorkspaceCustomIcon,
+} = await import('../../../lib/sidebar-workspace-prefs');
 const { buildCommandGroups } = await import('../../../lib/command-items');
 
 (
@@ -64,8 +68,9 @@ beforeEach(() => {
     user: { id: 'u1', username: 'owner', role: 'admin' },
     appearance: null,
   } as never);
-  useChatStore.setState({ unreadReplies: {} } as never);
+  useChatStore.setState({ groups: {}, unreadReplies: {} } as never);
   useGroupsStore.setState({
+    groups: {},
     runnerStates: {},
     runnerStatesSynced: true,
   } as never);
@@ -363,13 +368,13 @@ describe('WorkspaceTree sidebar polish', () => {
     ).toBeNull();
   });
 
-  test('auto-selects workspace glyph by type and customizes via EmojiPicker popover', async () => {
+  test('auto-selects workspace glyph by type and customizes via EmojiPicker popover (persisted via PATCH)', async () => {
     const multiGroup = makeGroup(1, { name: 'Multi', work_mode: 'multi' });
     const codeGroup = makeGroup(2, {
       name: 'Code',
       custom_cwd: '/Users/dev/app',
     });
-    const plainGroup = makeGroup(3, { name: 'Plain' });
+    const plainGroup = makeGroup(3, { name: 'Plain', icon_emoji: null });
     const custom: AgentWorkspaceSection[] = [
       {
         id: 'agent-dev',
@@ -378,6 +383,20 @@ describe('WorkspaceTree sidebar polish', () => {
         items: [multiGroup, codeGroup, plainGroup],
       },
     ];
+    useChatStore.setState({
+      groups: {
+        'web:repo-1': multiGroup,
+        'web:repo-2': codeGroup,
+        'web:repo-3': plainGroup,
+      },
+    } as never);
+    const patchSpy = vi
+      .spyOn(api, 'patch')
+      .mockImplementation(async (_url, body) => ({
+        success: true,
+        icon_emoji:
+          (body as { icon_emoji?: string | null })?.icon_emoji ?? null,
+      }));
 
     await renderTree({ custom });
 
@@ -420,15 +439,22 @@ describe('WorkspaceTree sidebar polish', () => {
     )!;
     expect(emojiInput).not.toBeNull();
 
-    // Pick a preset emoji button from EmojiPicker grid.
+    // Pick a preset emoji button from EmojiPicker grid -> persists to server and clears legacy localStorage.
     const catButton = [
       ...document.querySelectorAll<HTMLButtonElement>('button'),
     ].find((btn) => btn.textContent?.trim() === '🐱')!;
     await act(async () => catButton.click());
+    await act(async () => {
+      await Promise.resolve();
+    });
 
-    expect(readSidebarWorkspacePrefs('u1').customIcons['web:repo-3']).toBe(
-      '🐱',
-    );
+    expect(patchSpy).toHaveBeenCalledWith('/api/groups/web%3Arepo-3', {
+      icon_emoji: '🐱',
+    });
+    expect(useChatStore.getState().groups['web:repo-3']?.icon_emoji).toBe('🐱');
+    expect(
+      readSidebarWorkspacePrefs('u1').customIcons['web:repo-3'],
+    ).toBeUndefined();
     expect(
       container!.querySelector(
         '[data-hc-workspace-row="web:repo-3"] [data-workspace-glyph="emoji"]',
@@ -457,7 +483,14 @@ describe('WorkspaceTree sidebar polish', () => {
     ].find((btn) => btn.textContent?.trim() === '恢复默认')!;
     expect(resetButton).not.toBeNull();
     await act(async () => resetButton.click());
+    await act(async () => {
+      await Promise.resolve();
+    });
 
+    expect(patchSpy).toHaveBeenLastCalledWith('/api/groups/web%3Arepo-3', {
+      icon_emoji: null,
+    });
+    expect(useChatStore.getState().groups['web:repo-3']?.icon_emoji).toBeNull();
     expect(
       readSidebarWorkspacePrefs('u1').customIcons['web:repo-3'],
     ).toBeUndefined();
@@ -466,6 +499,142 @@ describe('WorkspaceTree sidebar polish', () => {
         '[data-hc-workspace-row="web:repo-3"] [data-workspace-glyph="folder"]',
       ),
     ).not.toBeNull();
+  });
+
+  test('prefers server group.icon_emoji over legacy localStorage and clears both on reset', async () => {
+    const serverIconGroup = makeGroup(1, {
+      name: 'Server Icon',
+      icon_emoji: '🚀',
+    });
+    const legacyFallbackGroup = makeGroup(2, {
+      name: 'Legacy Local',
+      icon_emoji: null,
+    });
+    const custom: AgentWorkspaceSection[] = [
+      {
+        id: 'agent-dev',
+        name: '代码研发',
+        isDefault: false,
+        items: [serverIconGroup, legacyFallbackGroup],
+      },
+    ];
+    // Pre-seed stale legacy localStorage icons for both workspaces.
+    setWorkspaceCustomIcon('u1', 'web:repo-1', '🔥');
+    setWorkspaceCustomIcon('u1', 'web:repo-2', '🌟');
+    useChatStore.setState({
+      groups: {
+        'web:repo-1': serverIconGroup,
+        'web:repo-2': legacyFallbackGroup,
+      },
+      unreadReplies: { 'web:repo-1': 2 },
+    } as never);
+    const patchSpy = vi
+      .spyOn(api, 'patch')
+      .mockResolvedValue({ success: true, icon_emoji: null });
+
+    await renderTree({ custom });
+
+    // Server icon_emoji ('🚀') overrides legacy localStorage ('🔥') in both main row and AttentionRow.
+    expect(
+      container!.querySelector(
+        '[data-hc-workspace-row="web:repo-1"] [data-workspace-glyph="emoji"]',
+      )?.textContent,
+    ).toBe('🚀');
+    expect(
+      container!.querySelector(
+        '[data-hc-attention-item="web:repo-1"] [data-workspace-glyph="emoji"]',
+      )?.textContent,
+    ).toBe('🚀');
+
+    // Unset server icon falls back to legacy localStorage ('🌟').
+    expect(
+      container!.querySelector(
+        '[data-hc-workspace-row="web:repo-2"] [data-workspace-glyph="emoji"]',
+      )?.textContent,
+    ).toBe('🌟');
+
+    // Resetting Legacy Local clears BOTH server (null) and localStorage so it does not fall back to '🌟'.
+    const menuTrigger = container!.querySelector<HTMLButtonElement>(
+      'button[aria-label="Legacy Local的更多操作"]',
+    )!;
+    await act(async () => {
+      menuTrigger.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+      );
+    });
+    const setIconItem = [
+      ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+    ].find((el) => el.textContent?.trim() === '设置图标')!;
+    await act(async () => setIconItem.click());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const resetButton = [
+      ...document.querySelectorAll<HTMLButtonElement>('button'),
+    ].find((btn) => btn.textContent?.trim() === '恢复默认')!;
+    expect(resetButton).not.toBeNull();
+    await act(async () => resetButton.click());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(patchSpy).toHaveBeenCalledWith('/api/groups/web%3Arepo-2', {
+      icon_emoji: null,
+    });
+    expect(useChatStore.getState().groups['web:repo-2']?.icon_emoji).toBeNull();
+    expect(
+      readSidebarWorkspacePrefs('u1').customIcons['web:repo-2'],
+    ).toBeUndefined();
+    expect(
+      container!.querySelector(
+        '[data-hc-workspace-row="web:repo-2"] [data-workspace-glyph="folder"]',
+      ),
+    ).not.toBeNull();
+
+    // Failed PATCH rolls back optimistic store update and restores legacy localStorage icon.
+    setWorkspaceCustomIcon('u1', 'web:repo-2', '🔥');
+    let rejectPatch!: (err: Error) => void;
+    patchSpy.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectPatch = reject;
+        }),
+    );
+    const mountedTrigger = container!.querySelector<HTMLButtonElement>(
+      'button[aria-label="Legacy Local的更多操作"]',
+    )!;
+    await act(async () => {
+      mountedTrigger.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+      );
+    });
+    const setIconAgain = [
+      ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+    ].find((el) => el.textContent?.trim() === '设置图标')!;
+    await act(async () => setIconAgain.click());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const catButton = [
+      ...document.querySelectorAll<HTMLButtonElement>('button'),
+    ].find((btn) => btn.textContent?.trim() === '🐱')!;
+    await act(async () => catButton.click());
+    // Optimistically updated before PATCH settles.
+    expect(useChatStore.getState().groups['web:repo-2']?.icon_emoji).toBe('🐱');
+    expect(
+      readSidebarWorkspacePrefs('u1').customIcons['web:repo-2'],
+    ).toBeUndefined();
+
+    // Reject PATCH -> rolls back store to null and restores legacy localStorage ('🔥').
+    await act(async () => {
+      rejectPatch(new Error('network down'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useChatStore.getState().groups['web:repo-2']?.icon_emoji).toBeNull();
+    expect(readSidebarWorkspacePrefs('u1').customIcons['web:repo-2']).toBe(
+      '🔥',
+    );
   });
 
   test('active-only filter hides idle workspaces and offers 重置筛选 when empty', async () => {

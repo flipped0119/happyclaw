@@ -871,6 +871,7 @@ export const HappyClawOwnerProfileMutationSchema = z.discriminatedUnion(
 
 export const GroupPatchSchema = z.object({
   name: z.string().min(1).max(MAX_GROUP_NAME_LEN).optional(),
+  icon_emoji: z.string().trim().max(16).nullable().optional(),
   is_pinned: z.boolean().optional(),
   activation_mode: z
     .enum(['auto', 'always', 'when_mentioned', 'owner_mentioned', 'disabled'])

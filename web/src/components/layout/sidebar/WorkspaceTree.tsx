@@ -68,11 +68,9 @@ import {
   type WorkspaceFilterState,
 } from '../../../lib/sidebar-workspace-logic';
 import {
-  setWorkspaceCustomIcon,
   toggleAgentShowAll,
   useAgentShowAll,
   useSidebarWorkspacePrefs,
-  useWorkspaceCustomIcon,
 } from '../../../lib/sidebar-workspace-prefs';
 import { useStableCallback } from '../../../hooks/useStableCallback';
 import { sidebarRowClass } from './SidebarItem';
@@ -80,6 +78,8 @@ import {
   WorkspaceGlyph,
   WorkspaceIconPopover,
   glyphColumnClass,
+  useUpdateWorkspaceIcon,
+  useWorkspaceEffectiveIcon,
 } from './WorkspaceIconPicker';
 import { NewSessionDialog } from '../../chat/NewSessionDialog';
 import type { NewSessionOptions } from '../../../hooks/useSessionActions';
@@ -705,7 +705,7 @@ const AttentionRow = memo(function AttentionRow({
   touch: boolean;
   onSelect: (group: GroupEntry) => void;
 }) {
-  const customEmoji = useWorkspaceCustomIcon(item.group.jid);
+  const customEmoji = useWorkspaceEffectiveIcon(item.group);
   // Single-signal principle: unread takes precedence over running.
   const showUnread = item.unread > 0;
   const showRunning = !showUnread && item.isRunning;
@@ -1192,7 +1192,8 @@ const WorkspaceRow = memo(function WorkspaceRow({
     isWorkspaceRunning(s.runnerStates, group.jid),
   );
   const unread = useChatStore((s) => s.unreadReplies[group.jid] ?? 0);
-  const customEmoji = useWorkspaceCustomIcon(group.jid);
+  const customEmoji = useWorkspaceEffectiveIcon(group);
+  const handleIconChange = useUpdateWorkspaceIcon(group.jid);
   const [iconPickerOpen, setIconPickerOpen] = useState(false);
 
   const touch = variant === 'mobile';
@@ -1214,7 +1215,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
   const openIconPicker = useStableCallback((jid: string) => {
     if (actions.onEditIcon) {
       actions.onEditIcon(jid);
-    } else if (allowIconPicker) {
+    } else if (allowIconPicker && canModify) {
       setIconPickerOpen(true);
     }
   });
@@ -1223,9 +1224,11 @@ const WorkspaceRow = memo(function WorkspaceRow({
     () => ({
       ...actions,
       onEditIcon:
-        actions.onEditIcon || allowIconPicker ? openIconPicker : undefined,
+        actions.onEditIcon || (allowIconPicker && canModify)
+          ? openIconPicker
+          : undefined,
     }),
-    [actions, allowIconPicker, openIconPicker],
+    [actions, allowIconPicker, canModify, openIconPicker],
   );
 
   // Single-signal principle: unread badge wins when inactive, otherwise spinner.
@@ -1266,9 +1269,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
           onOpenChange={setIconPickerOpen}
           workspaceName={displayName}
           value={customEmoji}
-          onChange={(emoji) =>
-            setWorkspaceCustomIcon(currentUser?.id, group.jid, emoji)
-          }
+          onChange={handleIconChange}
           side={touch ? 'bottom' : 'right'}
         >
           {leadingSlot}

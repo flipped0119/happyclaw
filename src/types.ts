@@ -251,6 +251,8 @@ export interface RegisteredGroup {
   added_at: string;
   /** Provider-hosted avatar URL for an external IM chat. */
   avatar_url?: string;
+  /** Optional user-selected sidebar emoji icon for a workspace. */
+  icon_emoji?: string | null;
   containerConfig?: ContainerConfig;
   /** Invalid persisted JSON is retained as a runtime safety block, never ignored. */
   containerConfigError?: string;

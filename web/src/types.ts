@@ -14,6 +14,8 @@ export interface GroupInfo {
   name: string;
   folder: string;
   added_at: string;
+  /** Optional custom sidebar emoji icon persisted in SQLite. */
+  icon_emoji?: string | null;
   interaction_mode: InteractionMode;
   process_visibility?: ProcessVisibility;
   /** Web workspaces: single-task (default) or multi-task (多任务). */

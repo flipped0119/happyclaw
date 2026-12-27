@@ -390,6 +390,7 @@ interface GroupPayloadItem {
   name: string;
   folder: string;
   added_at: string;
+  icon_emoji: string | null;
   kind: 'home' | 'feishu' | 'web';
   editable: boolean;
   deletable: boolean;
@@ -582,6 +583,7 @@ function buildGroupsPayload(
       name: group.name,
       folder: group.folder,
       added_at: group.added_at,
+      icon_emoji: group.icon_emoji ?? null,
       kind: isHome ? 'home' : isWeb ? 'web' : 'feishu',
       editable: isWeb && !isGuest,
       deletable: isWeb && !isHome && !isGuest,
@@ -1516,6 +1518,7 @@ groupRoutes.post('/', authMiddleware, async (c) => {
     name: group.name,
     folder: group.folder,
     added_at: group.added_at,
+    icon_emoji: null,
     kind: 'web',
     editable: true,
     deletable: true,
@@ -1726,6 +1729,7 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
 
   const {
     name: rawName,
+    icon_emoji: rawIconEmoji,
     is_pinned,
     activation_mode,
     execution_mode,
@@ -1734,10 +1738,16 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
     work_mode,
   } = validation.data;
   const name = rawName ? normalizeGroupName(rawName) : undefined;
+  const hasIconEmoji = rawIconEmoji !== undefined;
+  const icon_emoji =
+    typeof rawIconEmoji === 'string'
+      ? rawIconEmoji.trim() || null
+      : (rawIconEmoji ?? null);
 
   // 至少需要提供一个字段
   if (
     !name &&
+    !hasIconEmoji &&
     is_pinned === undefined &&
     activation_mode === undefined &&
     execution_mode === undefined &&
@@ -1782,6 +1792,7 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
   const isPinOnly =
     is_pinned !== undefined &&
     !name &&
+    !hasIconEmoji &&
     activation_mode === undefined &&
     execution_mode === undefined &&
     interaction_mode === undefined &&
@@ -1885,6 +1896,7 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
   // boundary so a warm runner can observe only the old or the new contract.
   if (
     name ||
+    hasIconEmoji ||
     activation_mode !== undefined ||
     execution_mode !== undefined ||
     interaction_mode !== undefined
@@ -1913,6 +1925,7 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
       }
       if (
         name ||
+        hasIconEmoji ||
         activation_mode !== undefined ||
         execution_mode !== undefined
       ) {
@@ -1923,6 +1936,7 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
         const updated: RegisteredGroup = {
           ...fresh,
           ...(name ? { name } : {}),
+          ...(hasIconEmoji ? { icon_emoji } : {}),
           ...(execution_mode !== undefined
             ? { executionMode: execution_mode as ExecutionMode }
             : {}),
@@ -2068,9 +2082,11 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
     }
   }
 
+  const latestGroup = getRegisteredGroup(jid);
   return c.json({
     success: true,
     pinned_at,
+    icon_emoji: latestGroup?.icon_emoji ?? null,
     ...getWorkspaceModes(existing.folder),
   });
 });

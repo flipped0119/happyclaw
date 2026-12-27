@@ -25,11 +25,7 @@ import { TeamSessionTag } from '../../team/TeamSessionTag';
 import { isTeamSession } from '../../../lib/team-mode';
 import { useChatStore } from '../../../stores/chat';
 import { useAuthStore, useIsGuest } from '../../../stores/auth';
-import {
-  setWorkspaceCustomIcon,
-  useSidebarWorkspacePrefs,
-  useWorkspaceCustomIcon,
-} from '../../../lib/sidebar-workspace-prefs';
+import { useSidebarWorkspacePrefs } from '../../../lib/sidebar-workspace-prefs';
 import {
   isSessionRunning,
   isWorkspaceRunning,
@@ -76,7 +72,12 @@ import {
   workspaceDisplayName,
   type WorkspaceMenuActions,
 } from './WorkspaceTree';
-import { WorkspaceGlyph, WorkspaceIconPopover } from './WorkspaceIconPicker';
+import {
+  WorkspaceGlyph,
+  WorkspaceIconPopover,
+  useUpdateWorkspaceIcon,
+  useWorkspaceEffectiveIcon,
+} from './WorkspaceIconPicker';
 import {
   RenameSessionDialog,
   useSessionRowActions,
@@ -338,21 +339,22 @@ const WorkspaceBlock = memo(function WorkspaceBlock({
 }) {
   const { group, label, agentName, identity, agentId, isHome } = entry;
   const contentId = useId();
-  const userId = useAuthStore((s) => s.user?.id);
-  const customEmoji = useWorkspaceCustomIcon(group.jid);
+  const customEmoji = useWorkspaceEffectiveIcon(group);
+  const handleIconChange = useUpdateWorkspaceIcon(group.jid);
   const [iconPickerOpen, setIconPickerOpen] = useState(false);
   const isRunning = useGroupsStore((s) =>
     isWorkspaceRunning(s.runnerStates, group.jid),
   );
   // Unread replies are counted per workspace, not per session.
   const unread = useChatStore((s) => s.unreadReplies[group.jid] ?? 0);
+  const canEditIcon = allowIconPicker && !!group.can_modify;
   const openIconPicker = useStableCallback(() => setIconPickerOpen(true));
   const blockMenuActions = useMemo<WorkspaceMenuActions>(
     () => ({
       ...menuActions,
-      onEditIcon: allowIconPicker ? openIconPicker : undefined,
+      onEditIcon: canEditIcon ? openIconPicker : undefined,
     }),
-    [menuActions, allowIconPicker, openIconPicker],
+    [menuActions, canEditIcon, openIconPicker],
   );
 
   return (
@@ -363,7 +365,7 @@ const WorkspaceBlock = memo(function WorkspaceBlock({
           onOpenChange={setIconPickerOpen}
           workspaceName={label}
           value={customEmoji}
-          onChange={(emoji) => setWorkspaceCustomIcon(userId, group.jid, emoji)}
+          onChange={handleIconChange}
           side="bottom"
           anchorClassName="flex h-full min-w-0 flex-1"
         >

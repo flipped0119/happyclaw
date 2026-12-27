@@ -239,6 +239,8 @@ describe('schema version head', () => {
     // v95: Workspace Memory Auto Dream, workspace_memory_dream_state (with
     // optional model_config_id / model) and workspace_memory_dream_runs,
     // created by memory-dream-store.ts (schema-v95-memory-dream.test.ts).
-    expect(db.CURRENT_SCHEMA_VERSION).toBe(95);
+    // v96: registered_groups.icon_emoji, custom workspace sidebar emoji icon
+    // persisted across clients (schema-v96-workspace-icon.test.ts).
+    expect(db.CURRENT_SCHEMA_VERSION).toBe(96);
   });
 });

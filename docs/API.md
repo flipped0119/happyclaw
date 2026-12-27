@@ -216,11 +216,13 @@ active 的 admin 可以为自己创建只读访客（`role=guest`），并授权
 
 ## 工作区、消息和运行控制
 
-- `GET|POST /api/groups`；`custom_cwd` 可以与同一用户的其他宿主机工作区相同。`GET` 另带
+- `GET|POST /api/groups`；`custom_cwd` 可以与同一用户的其他宿主机工作区相同。`GET` 返回的每个
+  工作区对象包含自定义侧栏图标 `icon_emoji`（`string | null`，对有查看权限的访客一并返回），另带
   `workspace_root`：没有自定义目录的新宿主机工作区建在它下面的同名子目录；只返回给 admin，
   其他角色为 `null`。工作区根目录和备用目录都不可用时也为 `null`，新工作区放在
   `data/groups/{folder}`
-- `PATCH|DELETE /api/groups/:jid`
+- `PATCH|DELETE /api/groups/:jid`；`PATCH` 另支持 `icon_emoji`（长度上限 16 的字符串、`""` 或 `null`；
+  空串归一化为 `null` 清除图标，仅工作区 owner 可改，不重启 Runner，响应体回显最新 `icon_emoji`）
 - `PATCH /api/groups/:jid/agent-profile`
 - `POST /api/groups/:jid/stop`
 - `POST /api/groups/:jid/interrupt`

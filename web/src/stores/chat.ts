@@ -240,6 +240,9 @@ function toContextUsage(
 // Bumped by every push or reset per key, so a GET that started before one
 // does not overwrite it with an older answer.
 const contextUsageRevisions = new Map<string, number>();
+// Bumped per workspace on icon writes so a stale response/rollback never
+// clobbers a newer pick.
+const groupIconRevisions = new Map<string, number>();
 
 // Streaming event types (canonical source: shared/stream-event.ts)
 import type { StreamEventType, StreamEvent } from '../stream-event.types';
@@ -1395,6 +1398,8 @@ interface ChatState {
     options?: CreateWorkspaceOptions,
   ) => Promise<{ jid: string; folder: string }>;
   renameFlow: (jid: string, name: string) => Promise<void>;
+  /** Persist or clear a workspace's custom sidebar emoji icon (optimistic). */
+  updateGroupIcon: (jid: string, iconEmoji: string | null) => Promise<boolean>;
   updateInteractionMode: (
     jid: string,
     interactionMode: InteractionMode,
@@ -3933,6 +3938,53 @@ export const useChatStore = create<ChatState>((set, get) => ({
       });
     } catch (err) {
       set({ error: extractErrorMessage(err) });
+    }
+  },
+
+  updateGroupIcon: async (jid: string, iconEmoji: string | null) => {
+    const normalized = iconEmoji?.trim() || null;
+    const prev =
+      get().groups[jid]?.icon_emoji ??
+      useGroupsStore.getState().groups[jid]?.icon_emoji ??
+      null;
+    const rev = (groupIconRevisions.get(jid) ?? 0) + 1;
+    groupIconRevisions.set(jid, rev);
+
+    const applyIcon = (value: string | null) => {
+      const fields = { icon_emoji: value };
+      set((state) => ({
+        groups: withGroupFields(state.groups, jid, fields),
+      }));
+      useGroupsStore.setState((state) => ({
+        groups: withGroupFields(state.groups, jid, fields),
+      }));
+    };
+
+    applyIcon(normalized);
+    try {
+      const saved = await api.patch<{
+        success: boolean;
+        icon_emoji?: string | null;
+      }>(`/api/groups/${encodeURIComponent(jid)}`, {
+        icon_emoji: normalized,
+      });
+      if (groupIconRevisions.get(jid) === rev) {
+        const persisted =
+          saved && 'icon_emoji' in saved
+            ? saved.icon_emoji?.trim() || null
+            : normalized;
+        applyIcon(persisted);
+        set({ error: null });
+      }
+      return true;
+    } catch (err) {
+      const message = extractErrorMessage(err) || '请稍后重试';
+      if (groupIconRevisions.get(jid) === rev) {
+        applyIcon(prev);
+        set({ error: message });
+      }
+      showToast('更新工作区图标失败', message);
+      return false;
     }
   },
 
