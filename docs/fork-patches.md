@@ -8,16 +8,15 @@
 
 以下改动已提交上游 PR；上游合入后，下次同步 `origin/main` 时可直接由上游提交覆盖并从此表移除。
 
-| 上游 PR | 关联 Issue | 主题                                                                  | 主要涉及范围                                                                 | 当前状态   |
-| ------- | ---------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ---------- |
-| `#1048` | —          | 支持 `HAPPYCLAW_DATA_DIR` 自定义数据目录                              | `src/config.ts`、启动与数据路径解析                                          | 待上游合并 |
-| `#1049` | —          | 修复发送后 IME / 连续输入偶发未清空输入框                             | Web Composer 发送与实时编辑态读取                                            | 待上游合并 |
-| `#1050` | —          | HTTP Server `keepAliveTimeout` 调至 65s 适配连接复用                  | `src/web.ts` HTTP 服务配置                                                   | 待上游合并 |
-| `#1053` | —          | 升级 Claude Agent SDK `0.3.358` / CLI `2.1.358`                       | 根与 `container/agent-runner/` 依赖及 lockfile、preset 快照                  | 待上游合并 |
-| `#1055` | `#1054`    | `work_item` 派发并发上限支持环境变量覆盖并豁免 `blocked` 状态         | `src/work-item-service.ts`、`src/work-item-store.ts`、`shared/work-items.ts` | 待上游合并 |
-| `#1058` | `#1057`    | 修复多行进度状态顶部裁切、固定高度行文本裁剪与 Flex 图标缺 `shrink-0` | `web/src/components/chat/StreamingDisplay.tsx` 等 13 个前端组件              | 待上游合并 |
-| `#1060` | `#1059`    | 运行状态页补全可读工作区/会话名称，统一顶部负载指标与表格排版         | `src/db.ts`、`src/routes/monitor.ts`、`web/src/pages/MonitorPage.tsx`        | 待上游合并 |
-| `#1062` | `#1061`    | 补齐 `agent_status` 的 `sourceKind` 广播并折叠侧栏 `work_item` 会话   | `src/web.ts`、`web/src/stores/chat.ts`、`web/src/components/layout/sidebar/` | 待上游合并 |
+| 上游 PR | 关联 Issue | 主题                                                                | 主要涉及范围                                                                 | 当前状态   |
+| ------- | ---------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ---------- |
+| `#1048` | —          | 支持 `HAPPYCLAW_DATA_DIR` 自定义数据目录                            | `src/config.ts`、启动与数据路径解析                                          | 待上游合并 |
+| `#1049` | —          | 修复发送后 IME / 连续输入偶发未清空输入框                           | Web Composer 发送与实时编辑态读取                                            | 待上游合并 |
+| `#1050` | —          | HTTP Server `keepAliveTimeout` 调至 65s 适配连接复用                | `src/web.ts` HTTP 服务配置                                                   | 待上游合并 |
+| `#1053` | —          | 升级 Claude Agent SDK `0.3.358` / CLI `2.1.358`                     | 根与 `container/agent-runner/` 依赖及 lockfile、preset 快照                  | 待上游合并 |
+| `#1055` | `#1054`    | `work_item` 派发并发上限支持环境变量覆盖并豁免 `blocked` 状态       | `src/work-item-service.ts`、`src/work-item-store.ts`、`shared/work-items.ts` | 待上游合并 |
+| `#1060` | `#1059`    | 运行状态页补全可读工作区/会话名称，统一顶部负载指标与表格排版       | `src/db.ts`、`src/routes/monitor.ts`、`web/src/pages/MonitorPage.tsx`        | 待上游合并 |
+| `#1062` | `#1061`    | 补齐 `agent_status` 的 `sourceKind` 广播并折叠侧栏 `work_item` 会话 | `src/web.ts`、`web/src/stores/chat.ts`、`web/src/components/layout/sidebar/` | 待上游合并 |
 
 ## 2. 已提上游 Issue / RFC 待对齐拆 PR
 
