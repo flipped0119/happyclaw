@@ -8,11 +8,14 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  ChevronDown,
+  ChevronUp,
   Copy,
   Check,
   Ellipsis,
   ImageDown,
   ImageOff,
+  Layers,
   OctagonAlert,
   TriangleAlert,
 } from 'lucide-react';
@@ -363,6 +366,76 @@ function TokenUsagePopover({ view }: { view: TokenUsageView }) {
   );
 }
 
+const WORK_REPORT_FOLD_CHARS = 600;
+const WORK_REPORT_FOLD_LINES = 10;
+
+/**
+ * Renders a delegated Worker callback (`source_kind === 'work_item_input'`)
+ * with full Markdown formatting and optional folding for long reports, clearly
+ * distinguished from human-typed bubbles.
+ */
+function WorkItemReportContent({
+  content,
+  groupJid,
+}: {
+  content: string;
+  groupJid: string;
+}) {
+  const isLong = useMemo(
+    () =>
+      content.length > WORK_REPORT_FOLD_CHARS ||
+      content.split('\n').length > WORK_REPORT_FOLD_LINES,
+    [content],
+  );
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div className="min-w-0 space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1.5 text-micro font-medium text-muted-foreground">
+          <Layers className="size-3.5 shrink-0" aria-hidden="true" />
+          后台任务回报
+        </span>
+        {isLong && (
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded px-1.5 py-0.5 text-micro text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
+          >
+            {expanded ? (
+              <>
+                <ChevronUp className="size-3 shrink-0" aria-hidden="true" />
+                收起
+              </>
+            ) : (
+              <>
+                <ChevronDown className="size-3 shrink-0" aria-hidden="true" />
+                展开完整回报
+              </>
+            )}
+          </button>
+        )}
+      </div>
+      <div className="relative">
+        <div
+          className={cn(
+            'min-w-0 overflow-hidden text-body [--md-table-bg:var(--surface-raised)] [&>div>*:first-child]:!mt-0',
+            isLong && !expanded && 'max-h-56',
+          )}
+        >
+          <FinalMarkdown content={content} groupJid={groupJid} variant="chat" />
+        </div>
+        {isLong && !expanded && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-surface-raised to-transparent"
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
 export const MessageBubble = memo(
   function MessageBubble({
     message,
@@ -480,6 +553,7 @@ export const MessageBubble = memo(
       !settledSteps &&
       !(traceEvents && traceEvents.length > 0);
     const isUser = !message.is_from_me;
+    const isWorkItemInput = isUser && message.source_kind === 'work_item_input';
     const presentedContent = getPresentedMessageContent(message);
     // An automation's input names its automation above the bubble.
     const automationOrigin =
@@ -901,9 +975,9 @@ export const MessageBubble = memo(
               className="min-w-0 overflow-hidden [&>div>*:first-child]:!mt-0"
               {...pressToOpenMenu}
             >
-              {isAI ? (
+              {isAI || isWorkItemInput ? (
                 <FinalMarkdown
-                  content={bodyContent}
+                  content={isAI ? bodyContent : presentedContent}
                   groupJid={workspaceJid}
                   variant="chat"
                 />
@@ -947,6 +1021,52 @@ export const MessageBubble = memo(
           {menuButton}
         </MessageContextMenu>
       );
+      if (isWorkItemInput) {
+        return (
+          <div
+            className="group mb-5 flex justify-start"
+            data-hc-work-item-input={message.id}
+          >
+            <div className="flex max-w-[92%] min-w-0 flex-col items-start phone:max-w-full">
+              <div className="relative w-full">
+                {renderImages(
+                  cn('justify-start', hasOnlyAttachments && 'mb-0'),
+                )}
+                {renderFiles(cn('items-start', hasOnlyAttachments && 'mb-0'))}
+                {!hasOnlyAttachments && (
+                  <div
+                    className="rounded-xl border border-surface-border bg-surface-raised px-4 py-3 text-foreground"
+                    {...pressToOpenMenu}
+                  >
+                    <WorkItemReportContent
+                      content={presentedContent}
+                      groupJid={workspaceJid}
+                    />
+                  </div>
+                )}
+                {!isPhone && (
+                  <div className="absolute top-2 -right-8 transition-opacity pointer-coarse:-right-11 lg:opacity-0 lg:group-hover:opacity-100 lg:focus-within:opacity-100 lg:has-[[aria-expanded=true]]:opacity-100">
+                    {userMenu}
+                  </div>
+                )}
+              </div>
+              <div className="mt-1 ml-1 flex items-center phone:mt-0 phone:ml-0">
+                {showTime && (
+                  <span
+                    className="text-micro text-faint-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100"
+                    title={time}
+                  >
+                    {shortTime}
+                  </span>
+                )}
+                {isPhone && userMenu}
+              </div>
+            </div>
+            {overlays}
+          </div>
+        );
+      }
+
       // User message: right-aligned
       return (
         <div className="group mb-5 flex justify-end">
