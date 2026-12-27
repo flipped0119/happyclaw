@@ -392,7 +392,7 @@ describe('background tasks status bar, unified dock, panel & Beautiful UI plan c
         }),
       );
       await clickDetail();
-      expect(preview()!.classList.contains('sm:max-w-lg')).toBe(true);
+      expect(preview()!.classList.contains('sm:max-w-2xl')).toBe(true);
       expect(preview()!.querySelector('[data-slot="spinner"]')).not.toBeNull();
       expect(preview()!.textContent).toContain('正在加载…');
       await act(async () => resolveDetail());

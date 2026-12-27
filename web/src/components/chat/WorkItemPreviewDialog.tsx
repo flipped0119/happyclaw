@@ -29,6 +29,7 @@ import { cn } from '@/lib/utils';
 import { useWorkItemsStore } from '@/stores/work-items';
 import type { WorkItemView, WorkReportState } from '@/work-items';
 import { confirmWorkItemAction } from '../team/work-item-actions';
+import { MarkdownRenderer } from './MarkdownRenderer';
 
 export function WorkerFollowupForm({
   id,
@@ -183,11 +184,12 @@ export function WorkItemPreviewDialog({
 
   if (!activeItem) return null;
   const summary = activeItem.attention ?? activeItem.lastSummary;
+  const normalizedSummary = summary?.trim() ?? '';
   const source = workItemSource(activeItem);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="sm:max-w-lg"
+        className="flex max-h-[85dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
         data-testid="work-item-preview-dialog"
         onEscapeKeyDown={(event) => {
           // Radix listens in capture before the input can stop propagation.
@@ -198,9 +200,9 @@ export function WorkItemPreviewDialog({
             event.preventDefault();
         }}
       >
-        <DialogHeader className="min-w-0 pr-6">
-          <DialogTitle className="flex flex-wrap items-center gap-2">
-            <span className="break-all">{workItemTitle(activeItem)}</span>
+        <DialogHeader className="min-w-0 shrink-0 border-b border-surface-border px-5 pt-4 pr-11 pb-3">
+          <DialogTitle className="flex flex-wrap items-center gap-2 leading-snug">
+            <span className="break-words">{workItemTitle(activeItem)}</span>
             <Badge variant={workStageVariant(activeItem)}>
               {workStageLabel(activeItem)}
             </Badge>
@@ -208,34 +210,34 @@ export function WorkItemPreviewDialog({
           <DialogDescription className="break-words text-caption tabular-nums">
             {activeItem.workspaceName}
             {source && ` · ${source}`}
-            <br />
-            创建 {formatWorkTime(activeItem.createdAt)} · 更新{' '}
+            {' · '}创建 {formatWorkTime(activeItem.createdAt)} · 更新{' '}
             {formatWorkTime(activeItem.updatedAt)}
             {activeItem.endedAt &&
               ` · 结束 ${formatWorkTime(activeItem.endedAt)}`}
           </DialogDescription>
         </DialogHeader>
-        <div className="max-h-[60vh] min-w-0 space-y-3 overflow-y-auto px-1 pb-1 hc-scroll-pane">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-4 hc-scroll-pane [contain:layout_style]">
           {summary && (
-            <div className="border-t border-surface-border pt-3">
-              <p
-                className={cn(
-                  'whitespace-pre-wrap break-words text-body',
-                  activeItem.stage === 'failed' ||
-                    activeItem.outcome === 'failed'
-                    ? 'border-l-2 border-error pl-3 text-error'
-                    : activeItem.attention || activeItem.stage === 'blocked'
-                      ? 'border-l-2 border-warning pl-3 text-warning'
-                      : 'text-foreground',
-                )}
-              >
-                {summary}
-              </p>
+            <div
+              className={cn(
+                'min-w-0 text-body [--md-table-bg:var(--surface-raised)]',
+                activeItem.stage === 'failed' || activeItem.outcome === 'failed'
+                  ? 'border-l-2 border-error pl-3 text-error'
+                  : activeItem.attention || activeItem.stage === 'blocked'
+                    ? 'border-l-2 border-warning pl-3 text-warning'
+                    : 'text-foreground',
+              )}
+            >
+              <MarkdownRenderer
+                content={summary}
+                groupJid={activeItem.workspaceJid}
+                variant="chat"
+              />
             </div>
           )}
           {activeItem.status === 'open' &&
             activeItem.origin === 'delegated' && (
-              <div className="border-t border-surface-border pt-3">
+              <div className="border-t border-surface-border pt-4">
                 <WorkerFollowupForm
                   key={activeItem.id}
                   id={activeItem.id}
@@ -245,8 +247,8 @@ export function WorkItemPreviewDialog({
                 />
               </div>
             )}
-          <section className="space-y-2 border-t border-surface-border pt-3 text-caption">
-            <h3 className="font-medium text-label">时间线</h3>
+          <section className="space-y-2.5 border-t border-surface-border pt-4 text-caption">
+            <h3 className="font-medium text-label text-foreground">时间线</h3>
             {failed && (
               <div role="alert" className="flex items-center gap-2 text-error">
                 加载任务详情失败
@@ -261,7 +263,7 @@ export function WorkItemPreviewDialog({
             )}
             {!detail && !failed && (
               <p className="flex items-center gap-1.5 text-muted-foreground">
-                <Spinner className="size-3.5 text-muted-foreground" />
+                <Spinner className="size-3.5 shrink-0 text-muted-foreground" />
                 正在加载…
               </p>
             )}
@@ -269,30 +271,45 @@ export function WorkItemPreviewDialog({
               <p className="text-muted-foreground">暂无事件。</p>
             )}
             {!!events?.length && (
-              <ol className="space-y-3 border-l border-surface-border pl-3">
-                {events.map((event) => (
-                  <li key={event.id} className="space-y-0.5">
-                    <div className="flex flex-wrap items-baseline gap-x-1.5 text-label text-foreground">
-                      {WORK_EVENT_LABELS[event.kind] ?? event.kind}
-                      {event.kind === 'report' && event.state && (
-                        <span className="text-caption text-muted-foreground">
-                          {WORK_REPORT_LABELS[event.state as WorkReportState]}
-                        </span>
-                      )}
-                      <time
-                        className="text-caption text-faint-foreground tabular-nums"
-                        dateTime={event.createdAt}
-                      >
-                        {formatWorkTime(event.createdAt)}
-                      </time>
-                    </div>
-                    {event.text && (
-                      <p className="whitespace-pre-wrap break-words text-caption text-muted-foreground">
-                        {event.text}
-                      </p>
-                    )}
-                  </li>
-                ))}
+              <ol className="space-y-3 border-l border-surface-border pl-3.5">
+                {events.map((event) => {
+                  const trimmedEventText = event.text?.trim() ?? '';
+                  const sameAsSummary =
+                    normalizedSummary.length > 0 &&
+                    trimmedEventText === normalizedSummary;
+                  return (
+                    <li key={event.id} className="space-y-1">
+                      <div className="flex flex-wrap items-baseline gap-x-1.5 text-label text-foreground">
+                        {WORK_EVENT_LABELS[event.kind] ?? event.kind}
+                        {event.kind === 'report' && event.state && (
+                          <span className="text-caption text-muted-foreground">
+                            {WORK_REPORT_LABELS[event.state as WorkReportState]}
+                          </span>
+                        )}
+                        <time
+                          className="text-caption text-faint-foreground tabular-nums"
+                          dateTime={event.createdAt}
+                        >
+                          {formatWorkTime(event.createdAt)}
+                        </time>
+                      </div>
+                      {trimmedEventText &&
+                        (sameAsSummary ? (
+                          <p className="text-caption text-faint-foreground">
+                            内容同上方结果摘要
+                          </p>
+                        ) : (
+                          <div className="min-w-0 text-caption text-muted-foreground [--md-table-bg:var(--surface-raised)]">
+                            <MarkdownRenderer
+                              content={trimmedEventText}
+                              groupJid={activeItem.workspaceJid}
+                              variant="chat"
+                            />
+                          </div>
+                        ))}
+                    </li>
+                  );
+                })}
               </ol>
             )}
             {detail && detail.events.length > PREVIEW_EVENT_LIMIT && (
@@ -303,7 +320,7 @@ export function WorkItemPreviewDialog({
             )}
           </section>
         </div>
-        <DialogFooter>
+        <DialogFooter className="mx-0 mb-0 shrink-0 rounded-b-xl border-t border-surface-border bg-surface-raised px-5 py-3">
           <Button
             variant="ghost"
             disabled={!navigate}

@@ -161,7 +161,7 @@ describe('delegated task dock (Beautiful UI TaskRows + <=2 expanded / >=3 collap
       '[data-testid="work-item-preview-dialog"]',
     )!;
     expect(api.get).toHaveBeenCalledExactlyOnceWith('/api/work-items/wi-1');
-    expect(dialog.classList.contains('sm:max-w-lg')).toBe(true);
+    expect(dialog.classList.contains('sm:max-w-2xl')).toBe(true);
     expect(dialog.textContent).toContain(summary);
     expect(dialog.textContent).toContain('时间线');
     const entries = [...dialog.querySelectorAll('li')];
