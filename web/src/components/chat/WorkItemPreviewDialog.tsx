@@ -100,11 +100,7 @@ export function WorkerFollowupForm({
                   return;
                 if (e.key === 'Escape') {
                   e.stopPropagation();
-                  if (controlledOpen !== undefined) {
-                    close();
-                  } else {
-                    setFollowupText('');
-                  }
+                  close();
                 } else if (e.key === 'Enter') {
                   e.preventDefault();
                   void submit(true);
