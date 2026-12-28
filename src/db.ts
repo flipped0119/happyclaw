@@ -137,11 +137,6 @@ import {
 } from './web-push-store.js';
 import { initApnsPushStore } from './apns-push-store.js';
 import {
-  initApnsLiveActivityStore,
-  moveApnsSessionDataToSession,
-  runSchemaV98Migration,
-} from './apns-live-activity-store.js';
-import {
   DEFAULT_WORK_MODE,
   parseWorkMode,
   type WorkMode,
@@ -2645,20 +2640,15 @@ export function initDatabase(
   // v94 -> v95: full-text notice opt-in, its per-run snapshot and the
   // acknowledged reply awaiting settlement. Existing runs keep summaries.
   initAutomationStore(db);
-  const needsV98AtomicMigration =
-    rawSchemaVersionBeforeInit === null ||
-    Number(rawSchemaVersionBeforeInit) < 98;
   // v86 -> v87: team mode (团队模式). work-item-store.ts owns its tables
   // (team_mounts, work_items, work_item_subscriptions, work_item_events,
   // work_decisions); they are new and additive, nothing is backfilled.
   // v88 -> v89: work_items.origin / origin_agent_id / origin_input_id
   // (multi-task mode); every existing item is a team item.
-  initWorkItemStore(db, { skipV98VersionColumn: needsV98AtomicMigration });
+  initWorkItemStore(db);
   // v90 -> v91: Web Push subscriptions (web_push_subscriptions). The table is
   // new and additive, nothing is backfilled.
   initWebPushStore(db);
-  initApnsPushStore(db, { skipSchemaMigration: needsV98AtomicMigration });
-  initApnsLiveActivityStore(db, { skipEnsureSchema: needsV98AtomicMigration });
   // v92 -> v93: second login factors (user_totp, user_recovery_codes).
   // v93 -> v94: passkeys (webauthn_credentials). The tables are new and
   // additive, nothing is backfilled.
@@ -2865,19 +2855,16 @@ export function initDatabase(
       ? migrateLegacyMainSessions(db)
       : null;
 
-  // v97 -> v98: atomic single-transaction migration for APNs HTTP/2 pool,
-  // device binding/policies, Live Activity tables/watermarks/outbox,
-  // apns_push_subscriptions 8-column UUID backfill + dual NOT NULL triggers,
-  // work_items.version, and re-upgrade detection after downgrade.
-  if (needsV98AtomicMigration) {
-    runSchemaV98Migration(db);
-    initApnsPushStore(db, { skipSchemaMigration: true });
-    initApnsLiveActivityStore(db, { skipEnsureSchema: true });
-  } else {
-    prepareCached(
-      'INSERT OR REPLACE INTO router_state (key, value) VALUES (?, ?)',
-    ).run('schema_version', String(CURRENT_SCHEMA_VERSION));
+  if (rawSchemaVersionBeforeInit !== String(CURRENT_SCHEMA_VERSION)) {
+    db.transaction(() => {
+      if (Number(getRouterStateInternal('schema_version') ?? 0) < 99)
+        migrateApnsV99();
+      prepareCached(
+        'INSERT OR REPLACE INTO router_state (key, value) VALUES (?, ?)',
+      ).run('schema_version', String(CURRENT_SCHEMA_VERSION));
+    }).immediate();
   }
+  initApnsPushStore(db);
 
   // Every startup, before any Runner: forgets v88 mappings and OOM counters
   // of sessions that no longer exist (a database write), then finishes a
@@ -2895,6 +2882,125 @@ export function initDatabase(
     }
   }
   return { legacyMainSessions, forgottenLegacyMainState };
+}
+
+// Both new databases and pre-v98 installations take the same forward path.
+function migrateApnsV99(): void {
+  const now = Date.now();
+  const has = (table: string) =>
+    db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")
+      .get(table);
+  db.exec(`
+    DROP TRIGGER IF EXISTS trg_apns_live_activity_session_end;
+    DROP TRIGGER IF EXISTS trg_apns_push_subscriptions_session_end;
+   CREATE TABLE IF NOT EXISTS apns_devices (
+     device_id TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL,
+     session_id TEXT,
+     account_hash TEXT NOT NULL DEFAULT '',
+     owner_epoch INTEGER NOT NULL DEFAULT 1,
+     bundle_id TEXT NOT NULL DEFAULT 'io.happyclaw.ios',
+     environment TEXT NOT NULL DEFAULT 'production',
+     platform TEXT NOT NULL DEFAULT 'ios',
+     hide_preview INTEGER NOT NULL DEFAULT 1,
+     full_preview_lease_until_ms INTEGER,
+     privacy_epoch INTEGER NOT NULL DEFAULT 1,
+     badge_enabled INTEGER NOT NULL DEFAULT 1,
+     time_sensitive_enabled INTEGER NOT NULL DEFAULT 1,
+     live_activity_enabled INTEGER NOT NULL DEFAULT 1,
+     approval_actions_v3 INTEGER NOT NULL DEFAULT 0,
+     push_to_start_token TEXT,
+     activity_id TEXT,
+     activity_push_token TEXT,
+     activity_started_at_ms INTEGER,
+     start_token_seq INTEGER NOT NULL DEFAULT 0,
+     activity_gen INTEGER NOT NULL DEFAULT 0,
+     activity_token_seq INTEGER NOT NULL DEFAULT 0,
+     prefs_rev INTEGER NOT NULL DEFAULT 0,
+     last_pushed_at_ms INTEGER,
+     last_pushed_hash TEXT,
+     updated_at_ms INTEGER NOT NULL
+   );
+   CREATE INDEX IF NOT EXISTS idx_apns_devices_user ON apns_devices(user_id);
+   CREATE INDEX IF NOT EXISTS idx_apns_devices_session ON apns_devices(session_id);
+  `);
+  if (has('apns_device_policies')) {
+    db.prepare(
+      `
+      WITH policies AS (
+        SELECT p.*, CASE WHEN privacy_mode='full' AND full_preview_lease_until_ms > ?
+          THEN full_preview_lease_until_ms END AS lease
+        FROM apns_device_policies p JOIN user_sessions s
+          ON s.id=p.session_id AND s.user_id=p.user_id AND julianday(s.expires_at)>julianday(?)
+      )
+      INSERT INTO apns_devices(device_id,user_id,session_id,account_hash,owner_epoch,
+        hide_preview,full_preview_lease_until_ms,privacy_epoch,badge_enabled,
+        time_sensitive_enabled,live_activity_enabled,updated_at_ms)
+      SELECT p.device_id,p.user_id,p.session_id,p.account_hash,max(1,coalesce(i.max_binding_epoch,1)),
+        lease IS NULL,lease,p.privacy_epoch,p.badge_enabled,p.time_sensitive_enabled,
+        p.live_activity_enabled,p.updated_at_ms
+      FROM policies p LEFT JOIN apns_device_installations i USING(device_id)
+    `,
+    ).run(now, new Date(now).toISOString());
+  }
+  if (has('apns_device_installations')) {
+    // A revoked installation may no longer have a user or policy.
+    db.exec(`INSERT OR IGNORE INTO apns_devices(device_id,user_id,owner_epoch,updated_at_ms)
+      SELECT device_id,'',max(1,max_binding_epoch),updated_at_ms FROM apns_device_installations`);
+  }
+  const rebuild = has('apns_push_subscriptions');
+  if (rebuild)
+    db.exec(
+      'ALTER TABLE apns_push_subscriptions RENAME TO old_apns_subscriptions',
+    );
+  db.exec(`CREATE TABLE apns_push_subscriptions (
+    device_token TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_id TEXT NOT NULL,
+    bundle_id TEXT NOT NULL, environment TEXT NOT NULL DEFAULT 'production',
+    platform TEXT NOT NULL DEFAULT 'ios', device_id TEXT, user_agent TEXT, created_at TEXT NOT NULL,
+    last_success_at TEXT, last_error_reason TEXT, consecutive_bad_token_count INTEGER NOT NULL DEFAULT 0,
+    last_bad_token_at_ms INTEGER
+  )`);
+  if (rebuild) {
+    const columns = (table: string) =>
+      (
+        db.prepare('PRAGMA table_info(' + table + ')').all() as {
+          name: string;
+        }[]
+      ).map((c) => c.name);
+    const old = columns('old_apns_subscriptions');
+    const kept = columns('apns_push_subscriptions')
+      .filter((c) => old.includes(c))
+      .join(',');
+    db.exec(`INSERT INTO apns_push_subscriptions(${kept}) SELECT ${kept} FROM old_apns_subscriptions;
+      DROP TABLE old_apns_subscriptions;`);
+    if (old.includes('device_id'))
+      db.exec(`
+      UPDATE apns_devices AS d SET (bundle_id,environment,platform) = (
+        SELECT bundle_id,environment,platform FROM apns_push_subscriptions s
+        WHERE s.device_id=d.device_id AND s.session_id=d.session_id AND s.user_id=d.user_id
+        ORDER BY created_at DESC LIMIT 1
+      ) WHERE EXISTS (SELECT 1 FROM apns_push_subscriptions s
+        WHERE s.device_id=d.device_id AND s.session_id=d.session_id AND s.user_id=d.user_id)`);
+  }
+  db.exec(`
+    CREATE INDEX idx_apns_sub_user ON apns_push_subscriptions(user_id);
+    CREATE INDEX idx_apns_sub_session ON apns_push_subscriptions(session_id);
+    DROP TABLE IF EXISTS apns_live_activity_outbox;
+    DROP TABLE IF EXISTS apns_live_activity_tombstones;
+    DROP TABLE IF EXISTS apns_live_activity_device_state;
+    DROP TABLE IF EXISTS apns_live_activity_token_watermarks;
+    DROP TABLE IF EXISTS apns_live_activity_tokens;
+    DROP TABLE IF EXISTS apns_device_policies;
+    DROP TABLE IF EXISTS apns_device_installations;
+    DELETE FROM router_state WHERE key GLOB 'apns_jwt_lease:*' OR key IN ('apns_approval_hmac_secret','apns_approval_hmac_key_gen');
+    CREATE TRIGGER trg_apns_push_subscriptions_session_end AFTER DELETE ON user_sessions BEGIN
+      DELETE FROM apns_push_subscriptions WHERE session_id = OLD.id;
+      UPDATE apns_devices SET session_id = NULL, hide_preview = 1, full_preview_lease_until_ms = NULL,
+        push_to_start_token = NULL, activity_id = NULL, activity_push_token = NULL,
+        activity_started_at_ms = NULL WHERE session_id = OLD.id;
+    END;
+  `);
 }
 
 const LEGACY_ROUTER_CURSOR_BLOBS: ReadonlyArray<
@@ -11331,6 +11437,9 @@ export function updateUserFieldsAndForceRuntimesToHost(
 function deleteLoginStateForUser(userId: string): void {
   prepareCached('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
   deleteWebPushSubscriptionsForUser(userId);
+  prepareCached('DELETE FROM apns_push_subscriptions WHERE user_id = ?').run(
+    userId,
+  );
   deleteAuthFactorsForUser(userId);
 }
 
@@ -11574,7 +11683,11 @@ export function replaceUserSessions(
 ): void {
   db.transaction(() => {
     moveWebPushSubscriptionsToSession(userId, currentSessionId, next.id);
-    moveApnsSessionDataToSession(userId, currentSessionId, next.id);
+    for (const table of ['apns_devices', 'apns_push_subscriptions']) {
+      prepareCached(
+        `UPDATE ${table} SET session_id=? WHERE user_id=? AND session_id=?`,
+      ).run(next.id, userId, currentSessionId);
+    }
     deleteUserSessionsByUserId(userId);
     createUserSession(next);
   })();
@@ -13974,7 +14087,6 @@ export function closeDatabase(): void {
   initWorkItemStore(null);
   initWebPushStore(null);
   initApnsPushStore(null);
-  initApnsLiveActivityStore(null);
   initWorkspaceDirStore(null);
   if (db) {
     db.close();

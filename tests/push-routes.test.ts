@@ -473,9 +473,7 @@ describe('sendWebPush', () => {
   });
 });
 
-describe('/api/push/apns v98 device-bind, policy, presence, live-activity routes', () => {
-  const secret = 'aa'.repeat(32);
-
+describe('/api/push/apns protocol v2', () => {
   function seedLiveSession(userId: string, sessionId: string): void {
     const now = new Date().toISOString();
     const future = new Date(Date.now() + 86_400_000).toISOString();
@@ -510,282 +508,175 @@ describe('/api/push/apns v98 device-bind, policy, presence, live-activity routes
     }
   }
 
-  test('APNS_HIDE_PREVIEW=true with no push channel reports hide_preview & global_hide_preview=true across status/bind/policy/presence', async () => {
-    seedLiveSession('v98-u1', 's-v98-u1');
-    as('v98-u1', 'member', 's-v98-u1');
-    const prevHide = process.env.APNS_HIDE_PREVIEW;
-    process.env.APNS_HIDE_PREVIEW = ' TRUE ';
-    try {
-      const statusRes = await call('GET', '/api/push/apns/status');
-      expect(statusRes.status).toBe(200);
-      expect(statusRes.body.available).toBe(false);
-      expect(statusRes.body.hide_preview).toBe(true);
-      expect(statusRes.body.global_hide_preview).toBe(true);
-      expect(statusRes.body.device_bind_supported).toBe(true);
+  const base = '/api/push/apns/';
+  const post = (url: string, data: unknown) => call('POST', base + url, data);
+  const id = '11111111-2222-4333-8444-555555555555';
+  const identity = {
+    device_id: id,
+    account_hash: '096ef27f70ecc78e',
+    owner_epoch: 1,
+  };
+  const register = { ...identity, device_token: 'aa'.repeat(32) };
+  function login(user: string) {
+    seedLiveSession(user, 's-' + user);
+    as(user);
+  }
 
-      const devId = '11111111-2222-4333-8444-555555555555';
-      const bindRes = await call('POST', '/api/push/apns/device-bind', {
-        device_id: devId,
-        device_secret: secret,
-        account_hash: '096ef27f70ecc78e',
-        binding_epoch: 1,
-        supports_versioned_work_item_actions: true,
-      });
-      expect(bindRes.status).toBe(200);
-      expect(bindRes.body.policy.global_hide_preview).toBe(true);
-      expect(Object.keys(bindRes.body.policy).sort()).toEqual([
-        'badge_enabled',
-        'full_preview_lease_until_ms',
-        'global_hide_preview',
-        'live_activity_enabled',
-        'policy_revision',
-        'privacy_epoch',
-        'privacy_mode',
-        'supports_versioned_work_item_actions',
-        'time_sensitive_enabled',
-      ]);
-
-      const polRes = await call('PUT', '/api/push/apns/device-policy', {
-        device_id: devId,
-        device_secret: secret,
-        binding_id: bindRes.body.binding_id,
-        policy_revision: 1,
-        privacy_mode: 'full',
-        badge_enabled: true,
-        time_sensitive_enabled: false,
-        live_activity_enabled: true,
-      });
-      expect(polRes.status).toBe(200);
-      expect(polRes.body.policy.global_hide_preview).toBe(true);
-      const leaseBefore = polRes.body.policy.full_preview_lease_until_ms;
-
-      const presRes = await call('POST', '/api/push/apns/device-presence', {
-        device_id: devId,
-        device_secret: secret,
-        binding_id: bindRes.body.binding_id,
-        foreground: true,
-        renew_full_preview: true,
-        expected_policy_revision: 1,
-      });
-      expect(presRes.status).toBe(200);
-      expect(presRes.body.global_hide_preview).toBe(true);
-      expect(presRes.body.full_preview_lease_until_ms).toBe(leaseBefore);
-    } finally {
-      if (prevHide === undefined) delete process.env.APNS_HIDE_PREVIEW;
-      else process.env.APNS_HIDE_PREVIEW = prevHide;
-    }
+  test('advertises v2, keeps legacy registration and enforces bundle and identity constraints', async () => {
+    login('legacy');
+    const token = 'bb'.repeat(32);
+    expect((await post('register', { device_token: token })).body.success).toBe(
+      true,
+    );
+    const { body } = await call('GET', base + 'status');
+    expect(body).toMatchObject({
+      protocol_version: 2,
+      live_activity_supported: true,
+      device_count: 1,
+    });
+    expect(body).not.toHaveProperty('device_bind_supported');
+    expect(JSON.stringify(body)).not.toContain(token);
+    expect(
+      (await post('register', { device_token: token, device_id: id })).status,
+    ).toBe(400);
+    expect(
+      (await post('register', { ...register, bundle_id: 'untrusted' })).status,
+    ).toBe(400);
+    login('intruder');
+    expect(await post('register', { device_token: token })).toMatchObject({
+      status: 409,
+      body: { code: 'push_subscription_conflict' },
+    });
+    expect((await post('unregister', { device_token: token })).status).toBe(
+      200,
+    );
+    login('legacy');
+    expect((await call('GET', base + 'status')).body.device_count).toBe(1);
   });
 
-  test('device-presence default does NOT renew lease; /update-token 4-way routing protects primary activity from stale/non-primary reports; snapshot & discriminated DELETE work', async () => {
-    seedLiveSession('v98-u2', 's-v98-u2');
-    as('v98-u2', 'member', 's-v98-u2');
-    const devId = '22222222-2222-4333-8444-555555555555';
-
-    const bindRes = await call('POST', '/api/push/apns/device-bind', {
-      device_id: devId,
-      device_secret: secret,
-      account_hash: '096ef27f70ecc78e',
-      binding_epoch: 1,
+  test('owner transfer rejects stale sessions, resets prefs and retains epoch after logout', async () => {
+    login('first');
+    const a = await post('register', register);
+    expect(a.body).toMatchObject({
+      success: true,
+      hide_preview: true,
+      privacy_epoch: 1,
+      session_tag: expect.stringMatching(/^[0-9a-f]{16}$/),
     });
-    expect(bindRes.status).toBe(200);
-    const bindingId = bindRes.body.binding_id as string;
-
-    // Initial snapshot before any device_state row exists returns state='idle', row_version=0, fleet_instance_id=null.
-    const snap0 = await app.request(
-      `/api/push/apns/live-activity/snapshot?device_id=${devId}&binding_id=${bindingId}`,
-      { headers: { 'x-hc-device-secret': secret } },
+    const prefs = {
+      device_id: id,
+      prefs_rev: 1,
+      hide_preview: false,
+      approval_actions_v3: true,
+    };
+    expect((await call('PUT', base + 'prefs', prefs)).body.hide_preview).toBe(
+      false,
     );
-    expect(snap0.status).toBe(200);
-    const snap0Body = (await snap0.json()) as any;
-    expect(snap0Body.state).toBe('idle');
-    expect(snap0Body.row_version).toBe(0);
-    expect(snap0Body.fleet_instance_id).toBeNull();
-
-    // Set full policy (policy_revision=1).
-    const polRes = await call('PUT', '/api/push/apns/device-policy', {
-      device_id: devId,
-      device_secret: secret,
-      binding_id: bindingId,
-      policy_revision: 1,
-      minimum_privacy_epoch: 3,
-      privacy_mode: 'full',
-      badge_enabled: true,
-      time_sensitive_enabled: true,
-      live_activity_enabled: true,
-      supports_versioned_work_item_actions: true,
+    expect((await post('register', register)).body.hide_preview).toBe(false);
+    login('second');
+    expect(
+      (await call('GET', base + 'fleet?device_id=' + id)).body,
+    ).toMatchObject({ hide_preview: true, fleet: { redacted: true } });
+    expect(await post('register', register)).toMatchObject({
+      status: 409,
+      body: { code: 'device_session_mismatch' },
     });
-    expect(polRes.status).toBe(200);
-    expect(polRes.body.policy.privacy_epoch).toBe(3);
-    const originalLease = polRes.body.policy
-      .full_preview_lease_until_ms as number;
-    expect(originalLease).toBeGreaterThan(Date.now());
-
-    // Default presence without renew_full_preview does NOT change lease.
-    const presDefault = await call('POST', '/api/push/apns/device-presence', {
-      device_id: devId,
-      device_secret: secret,
-      binding_id: bindingId,
-      foreground: true,
+    expect(
+      (await call('PUT', base + 'prefs', { ...prefs, owner_epoch: 2 })).status,
+    ).toBe(409);
+    expect(
+      (
+        await post('register', {
+          ...register,
+          device_id: '22222222-2222-4333-8444-555555555555',
+          owner_epoch: 2,
+        })
+      ).body.code,
+    ).toBe('push_subscription_conflict');
+    const b = await post('register', { ...register, owner_epoch: 2 });
+    expect(b.body).toMatchObject({
+      hide_preview: true,
+      privacy_epoch: 2,
+      full_preview_lease_until_ms: null,
     });
-    expect(presDefault.status).toBe(200);
-    expect(presDefault.body.full_preview_lease_until_ms).toBe(originalLease);
-
-    // Claim primary activity and register primary update token.
-    const claimRes = await call('POST', '/api/push/apns/live-activity/claim', {
-      device_id: devId,
-      device_secret: secret,
-      binding_id: bindingId,
+    expect(b.body.session_tag).not.toBe(a.body.session_tag);
+    db.deleteUserSession('s-second');
+    login('first');
+    expect(await post('register', register)).toMatchObject({
+      status: 409,
+      body: { code: 'stale_owner_epoch' },
     });
-    expect(claimRes.status).toBe(200);
-    const instanceId = claimRes.body.fleet_instance_id as string;
+    expect(
+      (await post('register', { ...register, owner_epoch: 2 })).status,
+    ).toBe(409);
+    expect((await call('GET', base + 'status')).body.device_count).toBe(0);
+  });
 
-    const primaryUpd = await call(
-      'POST',
-      '/api/push/apns/live-activity/update-token',
-      {
-        device_id: devId,
-        device_secret: secret,
-        binding_id: bindingId,
-        activity_id: 'act-primary',
-        fleet_instance_id: instanceId,
-        start_attempt_id: claimRes.body.start_attempt_id,
-        push_token: '11'.repeat(32),
-        token_op_seq: 1,
-      },
+  test('prefs bootstrap, rolling lease, App Lock revision and independent activity fences', async () => {
+    login('prefs');
+    const device_id = '33333333-2222-4333-8444-555555555555';
+    const prefs = (body: object) =>
+      call('PUT', base + 'prefs', { device_id, ...body });
+    expect((await prefs({ prefs_rev: 1 })).status).toBe(400);
+    const open = await prefs({
+      ...identity,
+      device_id,
+      prefs_rev: 1,
+      hide_preview: false,
+    });
+    expect(open.body.full_preview_lease_until_ms).toBeGreaterThan(
+      Date.now() + 6 * 86400000,
     );
-    expect(primaryUpd.status).toBe(200);
-    expect(primaryUpd.body.should_end).toBe(false);
-    expect(primaryUpd.body.state).toBe('active');
-    const primaryRowVersion = primaryUpd.body.row_version as number;
-
-    // 4-way branch ②: Non-primary activity_id for same authoritative instance returns should_end=true
-    // AND does NOT mutate authoritative row_version or primary_activity_id!
-    const nonPrimaryUpd = await call(
-      'POST',
-      '/api/push/apns/live-activity/update-token',
-      {
-        device_id: devId,
-        device_secret: secret,
-        binding_id: bindingId,
-        activity_id: 'act-rogue-second',
-        fleet_instance_id: instanceId,
-        start_attempt_id: claimRes.body.start_attempt_id,
-        push_token: '22'.repeat(32),
-        token_op_seq: 1,
-      },
+    const fleet = await call('GET', base + 'fleet?device_id=' + device_id);
+    expect(fleet.body.full_preview_lease_until_ms).toBeGreaterThanOrEqual(
+      open.body.full_preview_lease_until_ms,
     );
-    expect(nonPrimaryUpd.status).toBe(200);
-    expect(nonPrimaryUpd.body.should_end).toBe(true);
-    expect(nonPrimaryUpd.body.row_version).toBe(primaryRowVersion);
-
-    // 4-way branch ①: Stale instance returns should_end=true without mutating authoritative state.
-    const staleInstUpd = await call(
-      'POST',
-      '/api/push/apns/live-activity/update-token',
-      {
-        device_id: devId,
-        device_secret: secret,
-        binding_id: bindingId,
-        activity_id: 'act-stale-inst',
-        fleet_instance_id: 'deadbeef00112233',
-        start_attempt_id: 'aabbccddeeff',
-        push_token: '33'.repeat(32),
-        token_op_seq: 1,
-      },
-    );
-    expect(staleInstUpd.status).toBe(200);
-    expect(staleInstUpd.body.should_end).toBe(true);
-    expect(staleInstUpd.body.row_version).toBe(primaryRowVersion);
-
-    // Discriminated union DELETE rejects claim_aborted with activity_id present (400).
-    const badDel = await call('DELETE', '/api/push/apns/live-activity/token', {
-      scope: 'activity',
-      device_id: devId,
-      device_secret: secret,
-      binding_id: bindingId,
-      fleet_instance_id: instanceId,
-      reason: 'claim_aborted',
-      start_attempt_id: '000000000000',
-      expected_row_version: 1,
-      activity_id: 'must-not-be-here',
-    });
-    expect(badDel.status).toBe(400);
-
-    // Valid scope='activity' user_dismissed succeeds.
-    const okDel = await call('DELETE', '/api/push/apns/live-activity/token', {
-      scope: 'activity',
-      device_id: devId,
-      device_secret: secret,
-      binding_id: bindingId,
-      fleet_instance_id: instanceId,
-      reason: 'user_dismissed',
-      activity_id: 'act-primary',
-      token_op_seq: 2,
-    });
-    expect(okDel.status).toBe(200);
-
-    // Cross-device unregister attack: Device A's secret CANNOT delete Device B's registration!
-    const devB = '66666666-2222-4333-8444-555555555555';
-    const secretB = 'bb'.repeat(32);
-    const bindB = await call('POST', '/api/push/apns/device-bind', {
-      device_id: devB,
-      device_secret: secretB,
-      account_hash: '096ef27f70ecc78e',
-      binding_epoch: 1,
-    });
-    expect(bindB.status).toBe(200);
-    const regB = await call('POST', '/api/push/apns/register', {
-      device_token: 'fa'.repeat(32),
-      device_id: devB,
-      device_secret: secretB,
-      binding_id: bindB.body.binding_id,
-    });
-    expect(regB.status).toBe(200);
-
-    const crossUnreg = await call('POST', '/api/push/apns/unregister', {
-      device_token: 'fa'.repeat(32),
-      device_id: devId, // Device A's ID + secret targeting Device B's binding!
-      device_secret: secret,
-      binding_id: bindB.body.binding_id,
-      registration_id: regB.body.registration_id,
-    });
-    expect(crossUnreg.status).toBe(409);
-
-    // Strict DELETE schema rejects contradictory/extraneous keys on token scope (400).
-    const badTokDel = await call(
-      'DELETE',
-      '/api/push/apns/live-activity/token',
-      {
-        scope: 'token',
-        device_id: devB,
-        device_secret: secretB,
-        binding_id: bindB.body.binding_id,
-        token_kind: 'push_to_start',
-        registration_id: regB.body.registration_id,
-        start_token_op_seq: 1,
-        token_op_seq: 2,
-      },
-    );
-    expect(badTokDel.status).toBe(400);
-
-    // APNS_LIVE_ACTIVITY_ENABLED=false blocks /claim (409 live_activity_disabled).
-    const prevLa = process.env.APNS_LIVE_ACTIVITY_ENABLED;
-    process.env.APNS_LIVE_ACTIVITY_ENABLED = 'false';
-    try {
-      const disabledClaim = await call(
-        'POST',
-        '/api/push/apns/live-activity/claim',
-        {
-          device_id: devB,
-          device_secret: secretB,
-          binding_id: bindB.body.binding_id,
-        },
-      );
-      expect(disabledClaim.status).toBe(409);
-      expect(disabledClaim.body.code).toBe('live_activity_disabled');
-    } finally {
-      if (prevLa === undefined) delete process.env.APNS_LIVE_ACTIVITY_ENABLED;
-      else process.env.APNS_LIVE_ACTIVITY_ENABLED = prevLa;
+    expect(fleet.body.fleet.redacted).toBe(false);
+    expect(
+      (await prefs({ prefs_rev: 3, hide_preview: true })).body,
+    ).toMatchObject({ privacy_epoch: 2, full_preview_lease_until_ms: null });
+    expect(
+      (await prefs({ prefs_rev: 2, hide_preview: false })).body,
+    ).toMatchObject({ ignored: true, hide_preview: true, prefs_rev: 3 });
+    const start = {
+      device_id,
+      kind: 'start_token',
+      op_seq: 5,
+      push_to_start_token: 't',
+    };
+    const act = {
+      device_id,
+      kind: 'activity',
+      activity_gen: 2,
+      activity_id: 'a',
+      op_seq: 1,
+    };
+    expect(
+      (await post('live-activity', { ...start, activity_id: 'a' })).status,
+    ).toBe(400);
+    expect((await post('live-activity', act)).status).toBe(400);
+    for (const body of [start, { ...act, push_token: 'p' }]) {
+      expect((await post('live-activity', body)).body).toEqual({
+        ok: true,
+        privacy_epoch: 2,
+        session_tag: open.body.session_tag,
+      });
+      expect((await post('live-activity', body)).body.ignored).toBe(true);
     }
+    expect(
+      (await post('live-activity', { ...act, activity_gen: 9, ended: true }))
+        .body.ignored,
+    ).toBe(true);
+    expect(
+      (await post('live-activity', { ...act, ended: true })).body.ignored,
+    ).toBeUndefined();
+    expect((await post('unregister', {})).status).toBe(400);
+    expect((await post('unregister', { device_id })).body).toEqual({
+      success: true,
+    });
+    expect(await post('live-activity', start)).toMatchObject({
+      status: 409,
+      body: { code: 'device_session_mismatch' },
+    });
   });
 });

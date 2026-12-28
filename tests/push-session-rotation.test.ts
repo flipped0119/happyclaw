@@ -31,7 +31,6 @@ vi.mock('../src/logger.js', () => ({
 
 const db = await import('../src/db.js');
 const store = await import('../src/web-push-store.js');
-const apnsLaStore = await import('../src/apns-live-activity-store.js');
 const apnsPushStore = await import('../src/apns-push-store.js');
 const { saveRegistrationConfig } = await import('../src/runtime-config.js');
 const authRoutes = (await import('../src/routes/auth.js')).default;
@@ -190,7 +189,7 @@ describe('a password change keeps push on the device that made it', () => {
   });
 
   test(
-    'PUT /api/auth/password migrates all 7 APNs v98 session tables for current device and revokes other devices',
+    'PUT /api/auth/password migrates both APNs tables for current device and revokes other devices',
     { timeout: 15_000 },
     async () => {
       const regUser = await send('POST', '/api/auth/register', {
@@ -213,112 +212,37 @@ describe('a password change keeps push on the device that made it', () => {
       );
       const phoneDevId = '33333333-2222-4333-8444-555555555555';
       const otherDevId = '44444444-2222-4333-8444-555555555555';
-      const secret = '99'.repeat(32);
-
-      const bindPhone = await send('POST', '/api/push/apns/device-bind', {
-        cookie: phone,
-        body: {
-          device_id: phoneDevId,
-          device_secret: secret,
-          account_hash: '096ef27f70ecc78e',
-          binding_epoch: 1,
-        },
-      });
-      expect(bindPhone.status).toBe(200);
-      const phoneBindingId = (
-        (await bindPhone.json()) as { binding_id: string }
-      ).binding_id;
-
-      const bindOther = await send('POST', '/api/push/apns/device-bind', {
-        cookie: other,
-        body: {
-          device_id: otherDevId,
-          device_secret: secret,
-          account_hash: '096ef27f70ecc78e',
-          binding_epoch: 1,
-        },
-      });
-      expect(bindOther.status).toBe(200);
-
-      // Populate all 7 session tables for phoneDevId.
-      const regPhone = await send('POST', '/api/push/apns/register', {
-        cookie: phone,
-        body: {
-          device_token: 'ab'.repeat(32),
-          device_id: phoneDevId,
-          device_secret: secret,
-          binding_id: phoneBindingId,
-        },
-      });
-      expect(regPhone.status).toBe(200);
-      const stPhone = await send(
-        'POST',
-        '/api/push/apns/live-activity/start-token',
-        {
-          cookie: phone,
-          body: {
-            device_id: phoneDevId,
-            device_secret: secret,
-            binding_id: phoneBindingId,
-            start_token_op_seq: 1,
-            push_to_start_token: 'cd'.repeat(32),
-          },
-        },
-      );
-      expect(stPhone.status).toBe(200);
-      const clPhone = await send('POST', '/api/push/apns/live-activity/claim', {
-        cookie: phone,
-        body: {
-          device_id: phoneDevId,
-          device_secret: secret,
-          binding_id: phoneBindingId,
-        },
-      });
-      expect(clPhone.status).toBe(200);
-      const clBody = (await clPhone.json()) as {
-        fleet_instance_id: string;
-        start_attempt_id: string;
-      };
-      const updPhone = await send(
-        'POST',
-        '/api/push/apns/live-activity/update-token',
-        {
-          cookie: phone,
-          body: {
-            device_id: phoneDevId,
-            device_secret: secret,
-            binding_id: phoneBindingId,
-            activity_id: 'act-rot',
-            fleet_instance_id: clBody.fleet_instance_id,
-            start_attempt_id: clBody.start_attempt_id,
-            push_token: 'ef'.repeat(32),
-            token_op_seq: 1,
-          },
-        },
-      );
-      expect(updPhone.status).toBe(200);
-
-      const oldPhoneSessionId =
-        apnsLaStore.getDevicePolicy(phoneDevId)!.session_id;
-      apnsLaStore.insertTombstone(
-        apnsUserId,
-        phoneDevId,
-        oldPhoneSessionId,
-        '0011223344556677',
-      );
-      apnsLaStore.enqueueOutboxEvent({
-        userId: apnsUserId,
-        deviceId: phoneDevId,
-        sessionId: oldPhoneSessionId,
-        bindingId: phoneBindingId,
-        fleetInstanceId: clBody.fleet_instance_id,
-        eventKind: 'update',
-        targetRev: 2,
-        targetEventTs: Math.floor(Date.now() / 1000) + 1,
-        payloadJson: '{}',
-      });
-
-      // Change password on phone → phone's 7 APNs tables migrate to new session; other device is revoked!
+      for (const [cookie, id, hex] of [
+        [phone, phoneDevId, 'ab'],
+        [other, otherDevId, 'cd'],
+      ]) {
+        expect(
+          (
+            await send('POST', '/api/push/apns/register', {
+              cookie,
+              body: {
+                device_id: id,
+                owner_epoch: 5,
+                account_hash: 'a'.repeat(16),
+                device_token: hex.repeat(32),
+              },
+            })
+          ).status,
+        ).toBe(200);
+        expect(
+          (
+            await send('POST', '/api/push/apns/live-activity', {
+              cookie,
+              body: {
+                device_id: id,
+                kind: 'start_token',
+                op_seq: 2,
+                push_to_start_token: 'start',
+              },
+            })
+          ).status,
+        ).toBe(200);
+      }
       const pwRes = await send('PUT', '/api/auth/password', {
         cookie: phone,
         body: {
@@ -332,30 +256,18 @@ describe('a password change keeps push on the device that made it', () => {
       expect(
         apnsPushStore.getApnsPushSubscription('ab'.repeat(32))?.session_id,
       ).toBe(newSessionId);
-      expect(apnsLaStore.getDevicePolicy(phoneDevId)?.session_id).toBe(
-        newSessionId,
-      );
+      expect(apnsPushStore.getDevice(phoneDevId)).toMatchObject({
+        session_id: newSessionId,
+        push_to_start_token: 'start',
+      });
+      expect(apnsPushStore.getDevice(otherDevId)).toMatchObject({
+        session_id: null,
+        owner_epoch: 5,
+        push_to_start_token: null,
+      });
       expect(
-        apnsLaStore.getDeviceState(apnsUserId, phoneDevId)?.session_id,
-      ).toBe(newSessionId);
-      expect(apnsLaStore.getStartTokenForDevice(phoneDevId)?.session_id).toBe(
-        newSessionId,
-      );
-      expect(
-        apnsLaStore.listOutboxRowsForInstance(
-          apnsUserId,
-          phoneDevId,
-          clBody.fleet_instance_id,
-        )[0]?.session_id,
-      ).toBe(newSessionId);
-      // Other device policy was deleted, installation high-watermark retained with current_binding_id = NULL!
-      expect(apnsLaStore.getDevicePolicy(otherDevId)).toBeUndefined();
-      expect(
-        apnsLaStore.getDeviceInstallation(otherDevId)?.current_binding_id,
-      ).toBeNull();
-      expect(
-        apnsLaStore.getDeviceInstallation(otherDevId)?.max_binding_epoch,
-      ).toBe(1);
+        apnsPushStore.getApnsPushSubscription('cd'.repeat(32)),
+      ).toBeUndefined();
     },
   );
 });

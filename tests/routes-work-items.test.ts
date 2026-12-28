@@ -328,9 +328,7 @@ describe('permissions', () => {
         action: 'approve',
         expected_version: 2,
         device_id: '11111111-2222-4333-8444-555555555555',
-        binding_id: '22222222-2222-4333-8444-555555555555',
         account_hash: '096ef27f70ecc78e',
-        approval_token: 'abc1234567.def1234567',
       },
     );
     expect(conflict.status).toBe(409);
@@ -343,9 +341,7 @@ describe('permissions', () => {
       action: 'approve',
       expected_version: 2,
       device_id: '11111111-2222-4333-8444-555555555555',
-      binding_id: '22222222-2222-4333-8444-555555555555',
       account_hash: '096ef27f70ecc78e',
-      approval_token: 'abc1234567.def1234567',
     });
     expect(ok.status).toBe(200);
     expect(ok.body.item.version).toBe(3);

@@ -59,10 +59,7 @@ function stmt(sql: string): SqliteStatement {
 }
 
 /** Create the tables (idempotent) and bind the store; null unbinds it. */
-export function initWorkItemStore(
-  db: SqliteDatabase | null,
-  options?: { skipV98VersionColumn?: boolean },
-): void {
+export function initWorkItemStore(db: SqliteDatabase | null): void {
   database = db;
   statements.clear();
   if (!db) return;
@@ -191,9 +188,7 @@ export function initWorkItemStore(
   ensureColumn(db, 'work_items', 'origin_agent_id', 'TEXT');
   ensureColumn(db, 'work_items', 'origin_input_id', 'TEXT');
   // v97 -> v98: optimistic concurrency version for notification-action CAS.
-  if (!options?.skipV98VersionColumn) {
-    ensureColumn(db, 'work_items', 'version', 'INTEGER NOT NULL DEFAULT 1');
-  }
+  ensureColumn(db, 'work_items', 'version', 'INTEGER NOT NULL DEFAULT 1');
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_work_items_origin_agent
       ON work_items(origin_agent_id, status);

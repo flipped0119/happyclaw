@@ -1685,10 +1685,10 @@ describe('session deletion', () => {
 });
 
 describe('executeWorkItemNotificationAction (single BEGIN IMMEDIATE auth + version CAS)', () => {
-  test('enforces live session, binding, full preview policy, HMAC approvalToken, stage, version CAS, and post-commit-only side effects', async () => {
-    const laStore = await import('../src/apns-live-activity-store.js');
+  test('enforces live session, device ownership, lease, stage, version CAS, and post-commit-only side effects', async () => {
+    const laStore = await import('../src/apns-push-store.js');
     const nowIso = new Date().toISOString();
-    const futureIso = new Date(Date.now() + 86_400_000).toISOString();
+    const futureIso = new Date(Date.now() + 9 * 86_400_000).toISOString();
     const sessionId = 's-notif-action';
     try {
       db.createUser({
@@ -1717,33 +1717,14 @@ describe('executeWorkItemNotificationAction (single BEGIN IMMEDIATE auth + versi
     });
 
     const deviceId = '55555555-2222-4333-8444-555555555555';
-    const secret = '77'.repeat(32);
     const accountHash = '096ef27f70ecc78e';
-    const bound = laStore.bindApnsDevice({
-      deviceId,
-      deviceSecret: secret,
-      accountHash,
-      bindingEpoch: 1,
-      supportsVersionedWorkItemActions: true,
-      userId: OWNER,
-      sessionId,
-      globalHidePreview: false,
-    });
-    if (!bound.ok) throw new Error('bind failed');
-    laStore.updateApnsDevicePolicy({
-      deviceId,
-      deviceSecret: secret,
-      bindingId: bound.binding_id,
-      policyRevision: 1,
-      privacyMode: 'full',
-      badgeEnabled: true,
-      timeSensitiveEnabled: true,
-      liveActivityEnabled: true,
-      supportsVersionedWorkItemActions: true,
-      userId: OWNER,
-      sessionId,
-      globalHidePreview: false,
-      hasActiveWork: true,
+    laStore.updatePrefs(OWNER, sessionId, {
+      device_id: deviceId,
+      account_hash: accountHash,
+      owner_epoch: 1,
+      prefs_rev: 1,
+      approval_actions_v3: true,
+      hide_preview: false,
     });
 
     // Create a read-only work item in `approval` stage (`!writable && lastReport === 'ready'`).
@@ -1758,108 +1739,39 @@ describe('executeWorkItemNotificationAction (single BEGIN IMMEDIATE auth + versi
     const readyItem = store.getWorkItem(item.id)!;
     expect(readyItem.version).toBeGreaterThanOrEqual(2);
 
-    const token = laStore.signApprovalToken({
-      accountHash,
-      bindingId: bound.binding_id,
-      deviceId,
-      expiresAtSec: Math.floor(Date.now() / 1000) + 3600,
-      userId: OWNER,
-      expectedVersion: readyItem.version!,
+    const input = {
       workItemId: readyItem.id,
-    });
-
-    // Global APNS_HIDE_PREVIEW=true fast-rejects with 409 approval_privacy_revoked and zero side effects.
-    drained.length = 0;
-    expect(() =>
-      service.executeWorkItemNotificationAction({
-        workItemId: readyItem.id,
-        action: 'approve',
-        expectedVersion: readyItem.version!,
-        deviceId,
-        bindingId: bound.binding_id,
-        accountHash,
-        approvalToken: token,
-        userId: OWNER,
-        sessionId,
-        isAdmin: false,
-        env: { APNS_HIDE_PREVIEW: 'true' },
-      }),
-    ).toThrow(/全局隐私预览已关闭/);
-    expect(drained).toHaveLength(0);
-
-    // Wrong expectedVersion (mismatching token claims) rejected with 403.
-    expect(() =>
-      service.executeWorkItemNotificationAction({
-        workItemId: readyItem.id,
-        action: 'approve',
-        expectedVersion: readyItem.version! + 1,
-        deviceId,
-        bindingId: bound.binding_id,
-        accountHash,
-        approvalToken: token,
-        userId: OWNER,
-        sessionId,
-        isAdmin: false,
-      }),
-    ).toThrow(/审批令牌上下文不匹配/);
-
-    // Valid token succeeds, atomically bumps version, and fires post-commit drainLane!
-    const approvedView = service.executeWorkItemNotificationAction({
-      workItemId: readyItem.id,
-      action: 'approve',
+      action: 'approve' as const,
       expectedVersion: readyItem.version!,
       deviceId,
-      bindingId: bound.binding_id,
       accountHash,
-      approvalToken: token,
       userId: OWNER,
       sessionId,
       isAdmin: false,
-    });
-    expect(approvedView.approvedAt).not.toBeNull();
-    expect(approvedView.version).toBe(readyItem.version! + 1);
-    expect(drained).toHaveLength(1);
-
-    // Replaying the same token now fails (stage/version conflict) with zero extra side effects!
+    };
+    const act = (
+      patch: Partial<typeof input> & {
+        nowMs?: number;
+        env?: NodeJS.ProcessEnv;
+      } = {},
+    ) => service.executeWorkItemNotificationAction({ ...input, ...patch });
     drained.length = 0;
-    expect(() =>
-      service.executeWorkItemNotificationAction({
-        workItemId: readyItem.id,
-        action: 'approve',
-        expectedVersion: readyItem.version!,
-        deviceId,
-        bindingId: bound.binding_id,
-        accountHash,
-        approvalToken: token,
-        userId: OWNER,
-        sessionId,
-        isAdmin: false,
-      }),
-    ).toThrow();
+    expect(() => act({ env: { APNS_HIDE_PREVIEW: 'true' } })).toThrow(/隐私/);
+    expect(() => act({ accountHash: '0'.repeat(16) })).toThrow(/设备/);
+    expect(() => act({ expectedVersion: 1 })).toThrow(/版本/);
+    expect(() => act({ sessionId: 'other' })).toThrow(/会话/);
+    expect(() => act({ nowMs: Date.now() + 7 * 86400_000 })).toThrow(/租约/);
     expect(drained).toHaveLength(0);
-
-    // Stop action with valid updated version succeeds and calls stopWorkerLane.
+    const approvedView = act();
+    expect(approvedView.version).toBe(readyItem.version! + 1);
+    expect(approvedView.approvedAt).not.toBeNull();
+    expect(() => act()).toThrow(/版本/);
+    expect(drained).toHaveLength(1);
     stopped.length = 0;
-    const stopToken = laStore.signApprovalToken({
-      accountHash,
-      bindingId: bound.binding_id,
-      deviceId,
-      expiresAtSec: Math.floor(Date.now() / 1000) + 3600,
-      userId: OWNER,
-      expectedVersion: approvedView.version!,
-      workItemId: readyItem.id,
-    });
     const stoppedView = service.executeWorkItemNotificationAction({
-      workItemId: readyItem.id,
+      ...input,
       action: 'stop',
       expectedVersion: approvedView.version!,
-      deviceId,
-      bindingId: bound.binding_id,
-      accountHash,
-      approvalToken: stopToken,
-      userId: OWNER,
-      sessionId,
-      isAdmin: false,
     });
     expect(stoppedView.status).toBe('ended');
     expect(stoppedView.outcome).toBe('stopped');

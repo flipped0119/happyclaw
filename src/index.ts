@@ -462,8 +462,8 @@ import {
 import { closeApnsHttp2Pool } from './apns-push.js';
 import {
   notifyFleetDirty,
-  startLiveActivityOutboxDispatcher,
-  stopLiveActivityOutboxDispatcher,
+  startLiveActivityPusher,
+  stopLiveActivityPusher,
 } from './apns-live-activity-pusher.js';
 import { StreamingBuffer } from './streaming-buffer.js';
 import { resolveEffectiveAgentProfile } from './agent-profile-runtime.js';
@@ -20046,7 +20046,7 @@ async function main(): Promise<void> {
     // Phase 1: stop external/web intake and drain or stop every Agent loop.
     // Keep IM transports connected through this phase: active runs may still
     // need the authenticated Feishu client to finalize their current card.
-    stopLiveActivityOutboxDispatcher();
+    stopLiveActivityPusher();
     closeApnsHttp2Pool();
     await Promise.allSettled([
       shutdownWebServer().catch((err) =>
@@ -21239,10 +21239,7 @@ async function main(): Promise<void> {
       // away while the service was down end now; after this, session deletion
       // settles them.
       reconcileDelegatedWorkItems();
-      // Start APNs Live Activity Outbox Dispatcher ONLY AFTER team and delegated
-      // work-item reconciliation has settled persisted state (never gating on
-      // `getRolloutRole() === 'active'` since rollout.ts flips role right after).
-      startLiveActivityOutboxDispatcher({ skipStartupRecovery: handover });
+      startLiveActivityPusher();
       streamingBuffer.start();
       startRunnerSupervisor();
 
@@ -21267,7 +21264,7 @@ async function main(): Promise<void> {
         }, IM_BINDING_HEALTH_CHECK_INTERVAL),
       );
     } catch (err) {
-      stopLiveActivityOutboxDispatcher();
+      stopLiveActivityPusher();
       rolloutRuntimeActivated = false;
       throw err;
     }
@@ -21283,7 +21280,7 @@ async function main(): Promise<void> {
     );
     // Stop Live Activity Outbox Dispatcher synchronously BEFORE any await so
     // draining slot immediately cedes Outbox ownership!
-    stopLiveActivityOutboxDispatcher();
+    stopLiveActivityPusher();
     imManager.pauseInbound();
     clearActiveMaintenanceTimers();
     await automationScheduler

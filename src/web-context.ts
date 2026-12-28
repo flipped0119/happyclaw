@@ -42,12 +42,9 @@ export interface WsClientInfo {
   presence?: WsClientPresence;
   /** Connected with `/ws?resume=1`: gets numbered frames (see ws-resume-buffer). */
   resumable?: boolean;
-  /** Verified device binding attached on WS upgrade (`X-HC-Device-*`, never logged). */
-  deviceBinding?: {
-    deviceId: string;
-    bindingId: string;
-  };
 }
+
+export const activeWsDevices = new Map<string, Set<WebSocket>>();
 
 export interface WebDeps {
   queue: GroupQueue;
@@ -386,11 +383,17 @@ export function getCachedSessionWithUser(
 }
 
 export function invalidateSessionCache(sessionId: string): void {
+  for (const key of activeWsDevices.keys()) {
+    if (key.split(':').at(-2) === sessionId) activeWsDevices.delete(key);
+  }
   sessionCache.delete(sessionId);
   lastActiveCache.delete(sessionId);
 }
 
 export function invalidateUserSessions(userId: string): void {
+  for (const key of activeWsDevices.keys()) {
+    if (key.startsWith(userId + ':')) activeWsDevices.delete(key);
+  }
   for (const [sid, entry] of sessionCache.entries()) {
     if (entry.data.user_id === userId) {
       sessionCache.delete(sid);

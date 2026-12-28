@@ -23,13 +23,7 @@ import {
   isDirectChannelRoute,
   resolveChannelConversationKind,
 } from './channel-conversation-kind.js';
-import {
-  getApprovalHmacState,
-  getDeviceInstallation,
-  getDevicePolicy,
-  parseApprovalToken,
-  verifyApprovalTokenSignature,
-} from './apns-live-activity-store.js';
+import { effectiveHidePreview, getDevice } from './apns-push-store.js';
 import { resolveGlobalHidePreview } from './apns-push.js';
 import { canReadWorkItems } from './work-item-access.js';
 import {
@@ -884,134 +878,50 @@ export interface NotificationActionInput {
   action: 'approve' | 'stop';
   expectedVersion: number;
   deviceId: string;
-  bindingId: string;
   accountHash: string;
-  approvalToken: string;
   userId: string;
   sessionId: string;
-  isAdmin: boolean;
   env?: NodeJS.ProcessEnv;
   nowMs?: number;
 }
 
-/**
- * Dedicated versioned notification action endpoint (`POST /api/work-items/:id/notification-action`,
- * RFC-0002 §2.2(2)):
- * - Pre-transaction fast reject on malformed token or `APNS_HIDE_PREVIEW=true`;
- * - Single `BEGIN IMMEDIATE ... COMMIT` transaction verifying live `user_sessions`,
- *   active `apns_device_installations.current_binding_id`, `apns_device_policies`
- *   (`privacy_mode = 'full'`, unexpired lease, V2 capability, `!globalHidePreview`),
- *   constant-time HMAC-SHA256 `approvalToken` (`keyGen`, `exp`, exact claims),
- *   owner workspace permission, stage (`approval` for `approve`), and atomic
- *   `WHERE id = ? AND version = ?` CAS;
- * - Post-commit side effects ONLY after `changes === 1` commits cleanly.
- */
 export function executeWorkItemNotificationAction(
   input: NotificationActionInput,
 ): WorkItemView {
   const env = input.env ?? process.env;
 
-  // Pre-transaction fast reject: structural token check + global hide preview.
-  const parsedToken = parseApprovalToken(input.approvalToken);
-  if (!parsedToken) {
-    throw new WorkItemError('审批令牌格式无效', 403, 'invalid_approval_token');
-  }
-  if (resolveGlobalHidePreview(env)) {
-    throw new WorkItemError(
-      '全局隐私预览已关闭，无法通过通知快捷执行审批',
-      409,
-      'approval_privacy_revoked',
-    );
-  }
-
   const committed = runImmediateTransaction(() => {
-    // Capture authoritative time strictly AFTER acquiring the BEGIN IMMEDIATE
-    // writer lock so lock contention cannot authorize an expired session/token/lease!
+    // Read the clock after acquiring the write lock so contention cannot extend a lease.
     const nowMs = input.nowMs ?? Date.now();
-    const nowSec = Math.floor(nowMs / 1000);
     const nowIso = new Date(nowMs).toISOString();
 
-    // 1. Re-query user_sessions live (eliminating 30s web-context cache TOCTOU).
     const session = getSessionWithUser(input.sessionId);
     if (
       !session ||
       session.user_id !== input.userId ||
       session.status !== 'active' ||
-      session.expires_at < nowIso
+      session.expires_at <= nowIso
     ) {
       throw new WorkItemError('会话已失效', 401, 'session_invalid');
     }
 
-    // 2. Verify active installation binding.
-    const installation = getDeviceInstallation(input.deviceId);
-    if (!installation || installation.current_binding_id !== input.bindingId) {
-      throw new WorkItemError('设备绑定已失效', 409, 'binding_mismatch');
-    }
-
-    // 3. Verify device policy + plaintext lease + V2 capability + global hide preview.
-    const policy = getDevicePolicy(input.deviceId);
+    const device = getDevice(input.deviceId);
     if (
-      !policy ||
-      policy.user_id !== input.userId ||
-      policy.session_id !== input.sessionId ||
-      policy.binding_id !== input.bindingId ||
-      policy.account_hash !== input.accountHash
+      !device ||
+      device.user_id !== input.userId ||
+      device.session_id !== input.sessionId ||
+      device.account_hash !== input.accountHash
     ) {
-      throw new WorkItemError('设备绑定不匹配', 409, 'binding_mismatch');
+      throw new WorkItemError('设备会话不匹配', 409, 'device_session_mismatch');
     }
-    if (
-      resolveGlobalHidePreview(env) ||
-      policy.privacy_mode !== 'full' ||
-      policy.full_preview_lease_until_ms === null ||
-      policy.full_preview_lease_until_ms <= nowMs ||
-      policy.supports_versioned_work_item_actions !== 1
-    ) {
+    if (effectiveHidePreview(device, resolveGlobalHidePreview(env), nowMs)) {
       throw new WorkItemError(
-        '设备隐私策略或明文租约已撤销，请在 App 内查看并操作',
+        '设备隐私策略或明文租约已撤销',
         409,
         'approval_privacy_revoked',
       );
     }
 
-    // 4. Constant-time HMAC-SHA256 verification & full claim match.
-    const { secret, keyGen } = getApprovalHmacState();
-    const sigCheck = verifyApprovalTokenSignature(
-      parsedToken,
-      secret,
-      keyGen,
-      nowSec,
-    );
-    if (!sigCheck.ok) {
-      if (sigCheck.reason === 'expired') {
-        throw new WorkItemError(
-          '审批令牌已过期',
-          409,
-          'approval_token_expired',
-        );
-      }
-      throw new WorkItemError(
-        '审批令牌验证失败',
-        403,
-        'invalid_approval_token',
-      );
-    }
-    const claims = parsedToken.claims;
-    if (
-      claims.userId !== input.userId ||
-      claims.deviceId !== input.deviceId ||
-      claims.bindingId !== input.bindingId ||
-      claims.accountHash !== input.accountHash ||
-      claims.workItemId !== input.workItemId ||
-      claims.ver !== input.expectedVersion
-    ) {
-      throw new WorkItemError(
-        '审批令牌上下文不匹配',
-        403,
-        'invalid_approval_token',
-      );
-    }
-
-    // 5. Verify work item, workspace ownership, stage, and version CAS.
     const item = getWorkItem(input.workItemId);
     if (!item) {
       throw new WorkItemError('工作项不存在', 404, 'work_item_not_found');

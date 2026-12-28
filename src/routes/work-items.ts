@@ -209,9 +209,7 @@ const WorkItemNotificationActionSchema = z.object({
   action: z.enum(['approve', 'stop']),
   expected_version: z.number().int().min(1),
   device_id: z.string().uuid(),
-  binding_id: z.string().uuid(),
   account_hash: z.string().regex(/^[0-9a-f]{16}$/),
-  approval_token: z.string().min(10).max(2048),
 });
 
 workItemRoutes.post(
@@ -229,12 +227,9 @@ workItemRoutes.post(
       action: body.action,
       expectedVersion: body.expected_version,
       deviceId: body.device_id,
-      bindingId: body.binding_id,
       accountHash: body.account_hash,
-      approvalToken: body.approval_token,
       userId: user.id,
       sessionId: c.get('sessionId'),
-      isAdmin: user.role === 'admin',
     });
     return c.json({ item });
   }),

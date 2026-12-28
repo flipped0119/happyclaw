@@ -75,19 +75,11 @@ import agentProfileRoutes from './routes/agent-profiles.js';
 import workspaceRoutes from './routes/workspaces.js';
 import turnTraceRoutes from './routes/turn-traces.js';
 import pushRoutes from './routes/push.js';
-import { closeApnsHttp2Pool, resolveGlobalHidePreview } from './apns-push.js';
-import {
-  verifyActiveDeviceBinding,
-  verifyDeviceBindingForDelivery,
-} from './apns-live-activity-store.js';
-import {
-  buildRedactedFleetState,
-  setRuntimeFleetActivitySource,
-} from './apns-fleet-aggregator.js';
+import { closeApnsHttp2Pool } from './apns-push.js';
+import { setRuntimeFleetActivitySource } from './apns-fleet-aggregator.js';
 import {
   notifyFleetDirty,
-  setBoundDeviceSocketSender,
-  type FleetSnapshotWsFrame,
+  registerFleetSocket,
 } from './apns-live-activity-pusher.js';
 import { notifyWorkItemApns } from './web-push.js';
 import gitReviewRoutes from './routes/git-review.js';
@@ -1644,35 +1636,7 @@ function setupWebSocket(server: any): WebSocketServer {
     }
     request.__happyclawSessionId = token;
     request.__happyclawResume = parseWsResumeRequest(searchParams);
-    // Optional device binding headers for Live Activity WS snapshot push.
-    // Never log device_secret or raw headers.
-    const rawDevId =
-      typeof request.headers['x-hc-device-id'] === 'string'
-        ? request.headers['x-hc-device-id'].trim()
-        : '';
-    const rawDevSecret =
-      typeof request.headers['x-hc-device-secret'] === 'string'
-        ? request.headers['x-hc-device-secret'].trim()
-        : '';
-    const rawBindId =
-      typeof request.headers['x-hc-binding-id'] === 'string'
-        ? request.headers['x-hc-binding-id'].trim()
-        : '';
-    if (rawDevId && rawDevSecret && rawBindId) {
-      const bindCheck = verifyActiveDeviceBinding({
-        deviceId: rawDevId,
-        deviceSecret: rawDevSecret,
-        bindingId: rawBindId,
-        userId: session.user_id,
-        sessionId: token,
-      });
-      if (bindCheck.ok) {
-        request.__happyclawDeviceBinding = {
-          deviceId: rawDevId,
-          bindingId: rawBindId,
-        };
-      }
-    }
+    request.__happyclawDeviceId = searchParams.get('device_id');
     // A client that does not ask to resume gets the plain connection it always
     // had: browsers offer compression on every socket.
     if (!request.__happyclawResume) {
@@ -1688,9 +1652,6 @@ function setupWebSocket(server: any): WebSocketServer {
     const sessionId = request?.__happyclawSessionId as string | undefined;
     const resumeRequest = (request?.__happyclawResume ??
       null) as WsResumeRequest | null;
-    const deviceBinding = (request?.__happyclawDeviceBinding ?? undefined) as
-      | { deviceId: string; bindingId: string }
-      | undefined;
     logger.info('WebSocket client connected');
     // 心跳状态：浏览器由协议栈自动回 pong，前端无需改动。
     heartbeat.track(ws);
@@ -1702,8 +1663,15 @@ function setupWebSocket(server: any): WebSocketServer {
       userId: connSession?.user_id || '',
       role: (connSession?.role || 'member') as UserRole,
       ...(resumeRequest ? { resumable: true } : {}),
-      ...(deviceBinding ? { deviceBinding } : {}),
     });
+    if (connSession && sessionId && request.__happyclawDeviceId) {
+      registerFleetSocket(
+        ws,
+        connSession.user_id,
+        sessionId,
+        request.__happyclawDeviceId,
+      );
+    }
 
     // Push an authoritative logical-run snapshot on every connection. A warm
     // agent process may be active while no query is running, so process
@@ -2839,89 +2807,13 @@ const FLEET_STREAM_EVENT_TYPES = new Set([
   'status',
 ]);
 
-/**
- * Dedicated device-targeted WebSocket sender for `fleet_snapshot` frames
- * (RFC-0002 §2.5). Intentionally bypasses `safeBroadcastLocal`, `safeBroadcast`,
- * `wsResumeBuffer`, and the rollout event bus so per-device privacy snapshots
- * are only ever delivered to verified sockets bound to `(userId, sessionId,
- * deviceId, bindingId)`.
- */
-export function sendToBoundDeviceSockets(input: {
-  userId: string;
-  sessionId: string;
-  deviceId: string;
-  bindingId: string;
-  payload: FleetSnapshotWsFrame;
-}): number {
-  const nowMs = Date.now();
-  const verify = verifyDeviceBindingForDelivery({
-    deviceId: input.deviceId,
-    bindingId: input.bindingId,
-    userId: input.userId,
-    sessionId: input.sessionId,
-    nowMs,
-  });
-  if (!verify.valid || !verify.policy) return 0;
-
-  // Recheck live privacy mode, full-preview lease, and global override right
-  // before transmitting so a concurrent PUT /device-policy(redacted) committed
-  // on another rollout slot can NEVER leak a previously built plaintext frame!
-  const liveGlobalHide = resolveGlobalHidePreview(process.env);
-  const livePolicy = verify.policy;
-  const plaintextAllowed =
-    !liveGlobalHide &&
-    livePolicy.privacy_mode === 'full' &&
-    livePolicy.full_preview_lease_until_ms !== null &&
-    livePolicy.full_preview_lease_until_ms > nowMs;
-  const effectivePayload: FleetSnapshotWsFrame =
-    !plaintextAllowed && !input.payload.contentState.redacted
-      ? {
-          ...input.payload,
-          globalHidePreview: liveGlobalHide,
-          contentState: buildRedactedFleetState({
-            rev: input.payload.contentState.rev,
-            eventTs: input.payload.contentState.eventTs,
-            needsYou: input.payload.contentState.needsYou,
-            working: input.payload.contentState.working,
-            failed: input.payload.contentState.failed,
-            done: input.payload.contentState.done,
-          }),
-        }
-      : input.payload.globalHidePreview !== liveGlobalHide
-        ? { ...input.payload, globalHidePreview: liveGlobalHide }
-        : input.payload;
-
-  const encoded = JSON.stringify(effectivePayload);
-  let sent = 0;
-  for (const [client, clientInfo] of wsClients) {
-    if (client.readyState !== WebSocket.OPEN) {
-      wsClients.delete(client);
-      continue;
-    }
-    if (
-      clientInfo.userId !== input.userId ||
-      clientInfo.sessionId !== input.sessionId ||
-      clientInfo.deviceBinding?.deviceId !== input.deviceId ||
-      clientInfo.deviceBinding?.bindingId !== input.bindingId
-    ) {
-      continue;
-    }
-    try {
-      client.send(encoded);
-      sent += 1;
-    } catch {
-      wsClients.delete(client);
-    }
-  }
-  return sent;
-}
-
 function safeBroadcast(
   msg: WsMessageOut,
   adminOnly: boolean,
   allowedUserIds: Set<string> | null | undefined,
   scope: WsFrameScope | null,
 ): void {
+  if (msg.type === 'fleet_snapshot') return;
   safeBroadcastLocal(msg, adminOnly, allowedUserIds, scope);
   if (
     allowedUserIds !== null &&
@@ -2943,6 +2835,7 @@ function safeBroadcastLocal(
   allowedUserIds: Set<string> | null | undefined,
   scope: WsFrameScope | null,
 ): void {
+  if (msg.type === 'fleet_snapshot') return;
   const data = JSON.stringify(msg);
   // Users with a resume stream get the frame numbered, connected or not; one
   // seq per user, however many sockets they have. Only a frame the user may
@@ -4869,7 +4762,6 @@ export function startWebServer(webDeps: WebDeps): void {
   webDeps.queue.setOnQueryFinish(broadcastRunFinished);
 
   // Wire device-targeted WS sender & runtime session provider for Fleet Live Activity.
-  setBoundDeviceSocketSender(sendToBoundDeviceSockets);
   setRuntimeFleetActivitySource({
     listRunningSessionsForUser: (userId: string) => {
       const status = webDeps.queue.getStatus();
@@ -4989,7 +4881,6 @@ export function shutdownTerminals(): void {
 }
 
 export async function shutdownWebServer(): Promise<void> {
-  setBoundDeviceSocketSender(null);
   setRuntimeFleetActivitySource(null);
   closeApnsHttp2Pool();
   if (streamingStateSweepTimer) {

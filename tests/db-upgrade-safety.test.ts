@@ -244,11 +244,133 @@ describe('schema version head', () => {
     // v97: adopt upstream v95 automation full-text notice option, its run
     // snapshot and pending delivery receipt
     // (schema-v95-automation-notice.test.ts).
-    // v98: APNs HTTP/2 pool, device binding & privacy policies, Live Activity
-    // tokens/watermarks/device_state/tombstones/outbox (7 tables), 8-column
-    // apns_push_subscriptions backfill + dual NOT NULL triggers, and
-    // work_items.version for versioned notification actions
-    // (apns-live-activity-store.test.ts).
-    expect(db.CURRENT_SCHEMA_VERSION).toBe(98);
+    // v98 introduced work item versions. v99 consolidates APNs into two tables.
+    expect(db.CURRENT_SCHEMA_VERSION).toBe(99);
   });
+});
+
+test('v98 migration rolls back on failure and matches fresh v99 with policy leases and token history intact', () => {
+  process.env.HAPPYCLAW_MIGRATION_BACKUP_DIR = migrationBackups;
+  db.initDatabase();
+  db.closeDatabase();
+  const old = new Database(dbPath);
+  const schema = (probe: Database.Database) =>
+    probe
+      .prepare(
+        `SELECT name,sql FROM sqlite_master
+    WHERE name GLOB '*apns*' ORDER BY name`,
+      )
+      .all();
+  const fresh = schema(old);
+  const now = Date.now(),
+    future = now + 86400_000;
+  old.exec(`
+    DROP TRIGGER trg_apns_push_subscriptions_session_end;
+    DROP TABLE apns_devices;
+    UPDATE router_state SET value='98' WHERE key='schema_version';
+    INSERT INTO users(id,username,password_hash,created_at,updated_at) VALUES ('u','u','x','2025','2025');
+    INSERT INTO user_sessions(id,user_id,created_at,last_active_at,expires_at)
+      VALUES ('live','u','2025','2025','2099-01-01'),('dead','u','2025','2025','2025-01-01');
+    CREATE TABLE apns_device_installations(device_id TEXT PRIMARY KEY,max_binding_epoch INTEGER,updated_at_ms INTEGER);
+    CREATE TABLE apns_device_policies(device_id TEXT,user_id TEXT,session_id TEXT,privacy_mode TEXT,
+      full_preview_lease_until_ms INTEGER,account_hash TEXT,privacy_epoch INTEGER,badge_enabled INTEGER,
+      time_sensitive_enabled INTEGER,live_activity_enabled INTEGER,updated_at_ms INTEGER);
+    INSERT INTO apns_device_installations VALUES ('a',9,1),('b',0,1),('c',5,1),('d',3,1),('e',8,1);
+    INSERT INTO apns_device_policies VALUES
+      ('a','u','live','full',${future},'096ef27f70ecc78e',7,0,0,0,1),
+      ('b','u','live','full',${now},'hash',2,1,0,0,1),
+      ('c','u','live','redacted',${future},'hash',2,1,0,0,1),
+      ('d','u','dead','full',${future},'hash',2,1,0,0,1);
+    ALTER TABLE apns_push_subscriptions ADD COLUMN binding_id TEXT;
+    ALTER TABLE apns_push_subscriptions ADD COLUMN registration_id TEXT;
+    ALTER TABLE apns_push_subscriptions ADD COLUMN registered_at_ms INTEGER;
+    ALTER TABLE apns_push_subscriptions ADD COLUMN last_success_at_ms INTEGER;
+    ALTER TABLE apns_push_subscriptions ADD COLUMN updated_at TEXT;
+    INSERT INTO apns_push_subscriptions VALUES
+      ('token','u','live','custom','sandbox','ios','a','ua','created','success','error',2,123,'b','r',1,2,'updated');
+    CREATE TRIGGER trg_apns_live_activity_session_end AFTER DELETE ON user_sessions BEGIN
+      DELETE FROM apns_device_policies WHERE session_id=OLD.id; END;
+    CREATE TABLE apns_live_activity_outbox(id);
+    CREATE TABLE apns_live_activity_tokens(id);
+    CREATE TABLE apns_live_activity_device_state(id);
+    CREATE TABLE apns_live_activity_token_watermarks(id);
+    CREATE TABLE apns_live_activity_tombstones(id);
+    CREATE TRIGGER fail_version BEFORE INSERT ON router_state WHEN NEW.key='schema_version'
+      BEGIN SELECT RAISE(ABORT,'migration fault'); END;
+  `);
+  old.close();
+  expect(() => db.initDatabase()).toThrow(/migration fault/);
+  db.closeDatabase();
+  const retry = new Database(dbPath);
+  expect(tableExists(retry, 'apns_devices')).toBe(false);
+  expect(tableExists(retry, 'apns_device_policies')).toBe(true);
+  expect(
+    retry
+      .prepare("SELECT value FROM router_state WHERE key='schema_version'")
+      .pluck()
+      .get(),
+  ).toBe('98');
+  retry.exec('DROP TRIGGER fail_version');
+  retry.close();
+  db.initDatabase();
+  db.closeDatabase();
+  const migrated = new Database(dbPath);
+  expect(schema(migrated)).toEqual(fresh);
+  const device = (id: string) =>
+    migrated.prepare('SELECT * FROM apns_devices WHERE device_id=?').get(id);
+  expect(device('a')).toMatchObject({
+    account_hash: '096ef27f70ecc78e',
+    owner_epoch: 9,
+    session_id: 'live',
+    hide_preview: 0,
+    full_preview_lease_until_ms: future,
+    privacy_epoch: 7,
+    badge_enabled: 0,
+    time_sensitive_enabled: 0,
+    live_activity_enabled: 0,
+    approval_actions_v3: 0,
+    bundle_id: 'custom',
+    environment: 'sandbox',
+  });
+  for (const [id, owner_epoch] of [
+    ['b', 1],
+    ['c', 5],
+    ['d', 3],
+    ['e', 8],
+  ] as const)
+    expect(device(id)).toMatchObject({
+      owner_epoch,
+      hide_preview: 1,
+      full_preview_lease_until_ms: null,
+    });
+  expect(device('d')).toMatchObject({ session_id: null });
+  expect(device('e')).toMatchObject({ session_id: null });
+  expect(
+    migrated.prepare('SELECT * FROM apns_push_subscriptions').raw().get(),
+  ).toEqual([
+    'token',
+    'u',
+    'live',
+    'custom',
+    'sandbox',
+    'ios',
+    'a',
+    'ua',
+    'created',
+    'success',
+    'error',
+    2,
+    123,
+  ]);
+  migrated.exec("DELETE FROM user_sessions WHERE id='live'");
+  expect(device('a')).toMatchObject({
+    session_id: null,
+    owner_epoch: 9,
+    hide_preview: 1,
+    full_preview_lease_until_ms: null,
+  });
+  expect(
+    migrated.prepare('SELECT * FROM apns_push_subscriptions').get(),
+  ).toBeUndefined();
+  migrated.close();
 });
