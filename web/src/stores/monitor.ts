@@ -1,7 +1,8 @@
 import { create } from 'zustand';
-import { api } from '../api/client';
+import { api, apiFetch } from '../api/client';
 import { extractErrorMessage } from '../utils/error';
 import type { DeploymentMode } from './auth';
+import { registerUserScopedReset } from './user-scope';
 
 export interface SystemStatus {
   activeContainers: number;
@@ -31,6 +32,8 @@ export interface SystemStatus {
     sessionName: string | null;
     executionMode: 'host' | 'container';
     active: boolean;
+    queryInFlight: boolean;
+    /** Compatibility flag equivalent to pendingTasks > 0. */
     pendingMessages: boolean;
     pendingTasks: number;
     containerName: string | null;
@@ -61,6 +64,11 @@ interface MonitorState {
   clearPullResult: () => void;
 }
 
+let statusRequestId = 0;
+// A newer request may still be waiting for a version probe. Accept each
+// response that advances the displayed snapshot, even while polling overlaps.
+let appliedStatusId = 0;
+
 export const useMonitorStore = create<MonitorState>((set) => ({
   status: null,
   loading: false,
@@ -70,12 +78,18 @@ export const useMonitorStore = create<MonitorState>((set) => ({
   pullResult: null,
 
   loadStatus: async () => {
+    const requestId = ++statusRequestId;
     set({ loading: true });
     try {
-      const status = await api.get<SystemStatus>('/api/status');
+      // Cold Docker image and version probes can take 10s + 30s.
+      const status = await apiFetch<SystemStatus>('/api/status', {
+        timeoutMs: 60_000,
+      });
+      if (requestId <= appliedStatusId) return;
+      appliedStatusId = requestId;
       const update: Partial<MonitorState> = {
         status,
-        loading: false,
+        loading: requestId !== statusRequestId,
         error: null,
       };
       const state = useMonitorStore.getState();
@@ -100,8 +114,10 @@ export const useMonitorStore = create<MonitorState>((set) => ({
       }
       set(update);
     } catch (err) {
+      if (requestId <= appliedStatusId) return;
+      appliedStatusId = requestId;
       set({
-        loading: false,
+        loading: requestId !== statusRequestId,
         error: extractErrorMessage(err),
       });
     }
@@ -125,3 +141,9 @@ export const useMonitorStore = create<MonitorState>((set) => ({
 
   clearPullResult: () => set({ pullResult: null, pullLogs: [] }),
 }));
+
+registerUserScopedReset(() => {
+  // A slow version probe may finish after the next user has signed in.
+  appliedStatusId = statusRequestId;
+  useMonitorStore.setState(useMonitorStore.getInitialState(), true);
+});

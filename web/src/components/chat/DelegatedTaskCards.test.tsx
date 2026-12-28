@@ -272,7 +272,11 @@ describe('delegated task dock (Beautiful UI TaskRows + <=2 expanded / >=3 collap
   test('3+ items collapse by default into a single summary bar and expand on click', async () => {
     await render([
       item(1, { lastSummary: '已读完接口定义，正在补示例。' }),
-      item(2, { stage: 'answer', attention: '要不要覆盖旧文档？' }),
+      item(2, {
+        stage: 'answer',
+        lastReport: 'blocked',
+        attention: '要不要覆盖旧文档？',
+      }),
       ended(3, 'completed'),
       ended(4, 'failed'),
       ended(5, 'stopped'),
@@ -293,6 +297,16 @@ describe('delegated task dock (Beautiful UI TaskRows + <=2 expanded / >=3 collap
     expect(rows()[0].textContent).toContain('#2 任务 2');
     expect(rows()[1].textContent).toContain('#4 任务 4');
     expect(rows()[2].textContent).toContain('#1 任务 1');
+  });
+
+  test('distinguishes a blocked waiting worker from a running one even without stage=answer', async () => {
+    await render([
+      item(1, { lastSummary: '正在执行检索。' }),
+      item(2, { lastReport: 'blocked', attention: '等待确认路径' }),
+    ]);
+    expect(dock()?.textContent).toContain('1 个等你处理');
+    expect(dock()?.textContent).toContain('1 个进行中');
+    expect(dock()?.textContent).not.toContain('2 个进行中');
   });
 
   test('ended tasks go once the person writes again; open ones stay', async () => {

@@ -94,7 +94,8 @@ function delegatedStatus(item: WorkItemView): {
     if (
       item.stage === 'answer' ||
       item.stage === 'approval' ||
-      item.stage === 'blocked'
+      item.stage === 'blocked' ||
+      item.lastReport === 'blocked'
     ) {
       return { status: 'attention', priority: 0 };
     }

@@ -4,6 +4,7 @@ import { extractErrorMessage } from '../utils/error';
 import type { GroupInfo } from '../types';
 import { normalizeGroupInteractionMode } from '../lib/interaction-mode';
 import { isSessionOf, sessionJidOf } from '../lib/session-jid';
+import { captureUserScope, registerUserScopedReset } from './user-scope';
 
 export type { GroupInfo };
 
@@ -59,12 +60,14 @@ export const useGroupsStore = create<GroupsState>((set) => ({
   runnerStatesSynced: false,
 
   loadGroups: async () => {
+    const current = captureUserScope();
     set({ loading: true });
     try {
       const data = await api.get<{
         groups: Record<string, GroupInfo>;
         admin_host_only_mode?: boolean;
       }>('/api/groups');
+      if (!current()) return;
       const groups = Object.fromEntries(
         Object.entries(data.groups).map(([jid, group]) => [
           jid,
@@ -78,6 +81,7 @@ export const useGroupsStore = create<GroupsState>((set) => ({
         error: null,
       });
     } catch (err) {
+      if (!current()) return;
       set({
         loading: false,
         error: extractErrorMessage(err),
@@ -114,3 +118,7 @@ export const useGroupsStore = create<GroupsState>((set) => ({
     });
   },
 }));
+
+registerUserScopedReset(() => {
+  useGroupsStore.setState(useGroupsStore.getInitialState(), true);
+});

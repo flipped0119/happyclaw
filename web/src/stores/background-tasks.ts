@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { api } from '../api/client';
+import { captureUserScope, registerUserScopedReset } from './user-scope';
 
 export type SessionBackgroundTaskStatus =
   | 'running'
@@ -84,12 +85,13 @@ export const useBackgroundTasksStore = create<BackgroundTasksState>(
       })),
 
     loadTasks: async (groupJid, agentId) => {
+      const current = captureUserScope();
       const startVersion = get().versionBySession[agentId] ?? 0;
       try {
         const data = await api.get<{ tasks?: SessionBackgroundTask[] }>(
           `/api/groups/${encodeURIComponent(groupJid)}/agents/${encodeURIComponent(agentId)}/background-tasks`,
         );
-        if (!Array.isArray(data?.tasks)) return;
+        if (!current() || !Array.isArray(data?.tasks)) return;
         // Skip writing stale HTTP snapshots if a fresher WS update or clear
         // arrived while the GET was in flight.
         if ((get().versionBySession[agentId] ?? 0) !== startVersion) return;
@@ -128,6 +130,13 @@ export const useBackgroundTasksStore = create<BackgroundTasksState>(
       }),
   }),
 );
+
+registerUserScopedReset(() => {
+  useBackgroundTasksStore.setState(
+    useBackgroundTasksStore.getInitialState(),
+    true,
+  );
+});
 
 export async function fetchBackgroundTaskOutputTail(
   groupJid: string,

@@ -241,6 +241,9 @@ describe('schema version head', () => {
     // created by memory-dream-store.ts (schema-v95-memory-dream.test.ts).
     // v96: registered_groups.icon_emoji, custom workspace sidebar emoji icon
     // persisted across clients (schema-v96-workspace-icon.test.ts).
-    expect(db.CURRENT_SCHEMA_VERSION).toBe(96);
+    // v97: adopt upstream v95 automation full-text notice option, its run
+    // snapshot and pending delivery receipt
+    // (schema-v95-automation-notice.test.ts).
+    expect(db.CURRENT_SCHEMA_VERSION).toBe(97);
   });
 });

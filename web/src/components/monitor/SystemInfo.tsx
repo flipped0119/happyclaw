@@ -19,17 +19,6 @@ function extractVersion(raw: string | null | undefined): string | null {
   return match ? match[1] : null;
 }
 
-/** Check if a version string is outdated compared to latest */
-function isOutdated(
-  current: string | null | undefined,
-  latest: string | null | undefined,
-): boolean {
-  const cv = extractVersion(current);
-  const lv = extractVersion(latest);
-  if (!cv || !lv) return false;
-  return cv !== lv;
-}
-
 function VersionBadge({
   current,
   latest,
@@ -37,8 +26,14 @@ function VersionBadge({
   current: string | null | undefined;
   latest: string | null | undefined;
 }) {
-  if (!extractVersion(current) || !extractVersion(latest)) return null;
-  return isOutdated(current, latest) ? (
+  const installed = extractVersion(current);
+  const available = extractVersion(latest);
+  if (!installed || !available) return null;
+  const comparison = available.localeCompare(installed, 'en', {
+    numeric: true,
+  });
+  if (comparison < 0) return null;
+  return comparison > 0 ? (
     <Badge variant="warning">可更新</Badge>
   ) : (
     <Badge variant="success">最新</Badge>
@@ -58,22 +53,27 @@ function InfoRow({ label, children }: { label: string; children: ReactNode }) {
 
 export function SystemInfo({ status, hostOnly }: SystemInfoProps) {
   const [connected, setConnected] = useState<boolean>();
-  const mountedRef = useRef(true);
+  const requests = useRef({ issued: 0, applied: 0 });
   async function refreshChannel() {
+    const requestId = ++requests.current.issued;
+    let feishu: boolean | undefined;
     try {
       const channels = await api.get<Record<string, boolean>>(
         '/api/channel-accounts/status',
       );
-      if (mountedRef.current) setConnected(channels.feishu);
+      feishu = channels.feishu;
     } catch {
-      if (mountedRef.current) setConnected(undefined);
+      feishu = undefined;
     }
+    if (requestId <= requests.current.applied) return;
+    requests.current.applied = requestId;
+    setConnected(feishu);
   }
   useEffect(() => {
-    mountedRef.current = true;
+    const pending = requests.current;
     void refreshChannel();
     return () => {
-      mountedRef.current = false;
+      pending.applied = pending.issued;
     };
   }, []);
   useVisibleInterval(refreshChannel, 30000);
@@ -91,7 +91,11 @@ export function SystemInfo({ status, hostOnly }: SystemInfoProps) {
   const versions = status.claudeCodeVersions;
 
   return (
-    <StatTile label="系统与版本" icon={Activity} value="运行中">
+    <StatTile
+      label="系统与版本"
+      icon={Activity}
+      value={hostOnly ? '单人宿主机' : '多人模式'}
+    >
       <div className="space-y-1.5">
         <InfoRow label="运行时间">
           <span className="tabular-nums">{formatUptime(status.uptime)}</span>
