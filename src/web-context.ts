@@ -42,6 +42,11 @@ export interface WsClientInfo {
   presence?: WsClientPresence;
   /** Connected with `/ws?resume=1`: gets numbered frames (see ws-resume-buffer). */
   resumable?: boolean;
+  /** Verified device binding attached on WS upgrade (`X-HC-Device-*`, never logged). */
+  deviceBinding?: {
+    deviceId: string;
+    bindingId: string;
+  };
 }
 
 export interface WebDeps {

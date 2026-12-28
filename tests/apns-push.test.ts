@@ -48,10 +48,12 @@ const {
   buildApnsBody,
   buildApnsJwt,
   deliverApnsToUser,
+  getApnsStatus,
   openHttpConnectTunnel,
   resetApnsJwtCacheForTests,
   resolveApnsConfig,
   resolveApnsProxyUrl,
+  resolveGlobalHidePreview,
   sendApnsViaRelay,
 } = await import('../src/apns-push.js');
 
@@ -254,7 +256,10 @@ describe('APNs push store, routes, JWT, and delivery', () => {
               device_token: string;
             };
             if (parsed.device_token === deadToken) {
-              return new Response('Unregistered', { status: 410 });
+              return new Response(JSON.stringify({ reason: 'Unregistered' }), {
+                status: 410,
+                headers: { 'content-type': 'application/json' },
+              });
             }
             return new Response('{"ok":true}', { status: 200 });
           }),
@@ -392,21 +397,20 @@ describe('APNs push store, routes, JWT, and delivery', () => {
       body: '任务执行失败',
     });
 
-    // sendApnsViaRelay strips preview by default when hidePreview is omitted.
+    // sendApnsViaRelay strips preview by default when hidePreview is omitted,
+    // and rejects unregistered/missing subscriptions when DB verification is active.
+    const relayUser = makeUserAndCookie('relay_u', 'u-relay-priv');
+    const relayTok = 'd'.repeat(64);
+    upsertApnsPushSubscription({
+      deviceToken: relayTok,
+      userId: 'u-relay-priv',
+      sessionId: relayUser.sessionId,
+      bundleId: 'io.happyclaw.ios',
+      environment: 'production',
+    });
     let sentBody: Record<string, unknown> | null = null;
     await sendApnsViaRelay(
-      {
-        device_token: 'd'.repeat(64),
-        user_id: 'u1',
-        session_id: 's1',
-        bundle_id: 'io.happyclaw.ios',
-        environment: 'production',
-        platform: 'ios',
-        user_agent: null,
-        created_at: '',
-        updated_at: '',
-        last_success_at: null,
-      },
+      listApnsPushSubscriptions('u-relay-priv')[0]!,
       { title: 'My Private WS', body: 'Private text', kind: 'reply' },
       { mode: 'relay', relayUrl: 'https://relay.example.com/apns' },
       async (_url, init) => {
@@ -421,6 +425,38 @@ describe('APNs push store, routes, JWT, and delivery', () => {
         }
       )?.payload.aps.alert,
     ).toEqual({ title: 'HappyClaw', body: '收到一条新回复' });
+
+    // Deleted subscription is rejected before calling relay fetch!
+    deleteApnsPushSubscription(relayTok, 'u-relay-priv');
+    const fetchAfterDelete = vi.fn();
+    const afterDeleteRes = await sendApnsViaRelay(
+      {
+        device_token: relayTok,
+        user_id: 'u-relay-priv',
+        session_id: relayUser.sessionId,
+        bundle_id: 'io.happyclaw.ios',
+        environment: 'production',
+        platform: 'ios',
+        user_agent: null,
+        created_at: '',
+        updated_at: '',
+        last_success_at: null,
+        device_id: null,
+        binding_id: null,
+        registration_id: 'reg-deleted',
+        registered_at_ms: 1,
+        last_success_at_ms: null,
+        last_error_reason: null,
+        consecutive_bad_token_count: 0,
+        last_bad_token_at_ms: null,
+      },
+      { title: 'x', body: 'y', kind: 'reply' },
+      { mode: 'relay', relayUrl: 'https://relay.example.com/apns' },
+      fetchAfterDelete,
+    );
+    expect(afterDeleteRes.ok).toBe(false);
+    expect(afterDeleteRes.reason).toBe('subscription_missing_before_send');
+    expect(fetchAfterDelete).not.toHaveBeenCalled();
   });
 
   test('direct APNs resolves HTTPS_PROXY with NO_PROXY bypass and establishes HTTP CONNECT tunnel', async () => {
@@ -467,5 +503,56 @@ describe('APNs push store, routes, JWT, and delivery', () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  test.each(['true', '1', 'yes', 'on', ' TRUE ', ' Yes '])(
+    'APNS_HIDE_PREVIEW=%s reports hidePreview=true even when unconfigured via parseOptionalBool',
+    (rawVal) => {
+      const env = { APNS_HIDE_PREVIEW: rawVal };
+      expect(resolveGlobalHidePreview(env)).toBe(true);
+      const status = getApnsStatus(env);
+      expect(status).toEqual({
+        available: false,
+        mode: 'unconfigured',
+        hidePreview: true,
+        liveActivitySupported: false,
+      });
+    },
+  );
+
+  test('buildApnsBody hidePreview=true strips sensitive fields, routes thread-id to hc-redacted, and omits approval category', () => {
+    const body = buildApnsBody(
+      {
+        title: 'PrivateWorkspace · SecretSession',
+        body: 'Sensitive approval details',
+        workspaceJid: 'web:secret',
+        sessionId: 'sess-secret',
+        workItemId: 'wi-secret',
+        workflowTaskId: 'wf-secret',
+        expectedVersion: 3,
+        kind: 'approval',
+        threadId: 'web:secret',
+      },
+      {
+        hidePreview: true,
+        supportsVersionedWorkItemActions: true,
+        accountHash: '096ef27f70ecc78e',
+        bindingTag: 'cf4c4732fd3b8f8a',
+        approvalToken: 'secret.token',
+      },
+    ) as { aps: Record<string, unknown>; [key: string]: unknown };
+
+    expect(body.aps.alert).toEqual({
+      title: 'HappyClaw',
+      body: '有任务需要查看',
+    });
+    expect(body.aps['thread-id']).toBe('hc-redacted');
+    expect(body.aps.category).toBeUndefined();
+    expect(body.workspaceJid).toBeUndefined();
+    expect(body.sessionId).toBeUndefined();
+    expect(body.workItemId).toBeUndefined();
+    expect(body.workflowTaskId).toBeUndefined();
+    expect(body.expectedVersion).toBeUndefined();
+    expect(body.approvalToken).toBeUndefined();
   });
 });

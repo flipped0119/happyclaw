@@ -1683,3 +1683,186 @@ describe('session deletion', () => {
     expect(broadcasts).not.toContain(item.id);
   });
 });
+
+describe('executeWorkItemNotificationAction (single BEGIN IMMEDIATE auth + version CAS)', () => {
+  test('enforces live session, binding, full preview policy, HMAC approvalToken, stage, version CAS, and post-commit-only side effects', async () => {
+    const laStore = await import('../src/apns-live-activity-store.js');
+    const nowIso = new Date().toISOString();
+    const futureIso = new Date(Date.now() + 86_400_000).toISOString();
+    const sessionId = 's-notif-action';
+    try {
+      db.createUser({
+        id: OWNER,
+        username: 'owner_notif',
+        password_hash: '$2b$12$dummy',
+        display_name: 'Owner',
+        role: 'member',
+        status: 'active',
+        must_change_password: false,
+        notes: '',
+        created_at: nowIso,
+        updated_at: nowIso,
+      });
+    } catch {
+      /* exists */
+    }
+    db.createUserSession({
+      id: sessionId,
+      user_id: OWNER,
+      ip_address: '127.0.0.1',
+      user_agent: 'HappyClaw-iOS/1.0',
+      created_at: nowIso,
+      expires_at: futureIso,
+      last_active_at: nowIso,
+    });
+
+    const deviceId = '55555555-2222-4333-8444-555555555555';
+    const secret = '77'.repeat(32);
+    const accountHash = '096ef27f70ecc78e';
+    const bound = laStore.bindApnsDevice({
+      deviceId,
+      deviceSecret: secret,
+      accountHash,
+      bindingEpoch: 1,
+      supportsVersionedWorkItemActions: true,
+      userId: OWNER,
+      sessionId,
+      globalHidePreview: false,
+    });
+    if (!bound.ok) throw new Error('bind failed');
+    laStore.updateApnsDevicePolicy({
+      deviceId,
+      deviceSecret: secret,
+      bindingId: bound.binding_id,
+      policyRevision: 1,
+      privacyMode: 'full',
+      badgeEnabled: true,
+      timeSensitiveEnabled: true,
+      liveActivityEnabled: true,
+      supportsVersionedWorkItemActions: true,
+      userId: OWNER,
+      sessionId,
+      globalHidePreview: false,
+      hasActiveWork: true,
+    });
+
+    // Create a read-only work item in `approval` stage (`!writable && lastReport === 'ready'`).
+    storeCandidate('om_notif_approve', { listed: false });
+    const accepted = await accept('om_notif_approve');
+    const item = store.getWorkItem(accepted.workItemId as string)!;
+    await service.handleWorkIpc(workerCaller(item), {
+      type: 'work_report',
+      state: 'ready',
+      summary: 'Ready for approval',
+    });
+    const readyItem = store.getWorkItem(item.id)!;
+    expect(readyItem.version).toBeGreaterThanOrEqual(2);
+
+    const token = laStore.signApprovalToken({
+      accountHash,
+      bindingId: bound.binding_id,
+      deviceId,
+      expiresAtSec: Math.floor(Date.now() / 1000) + 3600,
+      userId: OWNER,
+      expectedVersion: readyItem.version!,
+      workItemId: readyItem.id,
+    });
+
+    // Global APNS_HIDE_PREVIEW=true fast-rejects with 409 approval_privacy_revoked and zero side effects.
+    drained.length = 0;
+    expect(() =>
+      service.executeWorkItemNotificationAction({
+        workItemId: readyItem.id,
+        action: 'approve',
+        expectedVersion: readyItem.version!,
+        deviceId,
+        bindingId: bound.binding_id,
+        accountHash,
+        approvalToken: token,
+        userId: OWNER,
+        sessionId,
+        isAdmin: false,
+        env: { APNS_HIDE_PREVIEW: 'true' },
+      }),
+    ).toThrow(/全局隐私预览已关闭/);
+    expect(drained).toHaveLength(0);
+
+    // Wrong expectedVersion (mismatching token claims) rejected with 403.
+    expect(() =>
+      service.executeWorkItemNotificationAction({
+        workItemId: readyItem.id,
+        action: 'approve',
+        expectedVersion: readyItem.version! + 1,
+        deviceId,
+        bindingId: bound.binding_id,
+        accountHash,
+        approvalToken: token,
+        userId: OWNER,
+        sessionId,
+        isAdmin: false,
+      }),
+    ).toThrow(/审批令牌上下文不匹配/);
+
+    // Valid token succeeds, atomically bumps version, and fires post-commit drainLane!
+    const approvedView = service.executeWorkItemNotificationAction({
+      workItemId: readyItem.id,
+      action: 'approve',
+      expectedVersion: readyItem.version!,
+      deviceId,
+      bindingId: bound.binding_id,
+      accountHash,
+      approvalToken: token,
+      userId: OWNER,
+      sessionId,
+      isAdmin: false,
+    });
+    expect(approvedView.approvedAt).not.toBeNull();
+    expect(approvedView.version).toBe(readyItem.version! + 1);
+    expect(drained).toHaveLength(1);
+
+    // Replaying the same token now fails (stage/version conflict) with zero extra side effects!
+    drained.length = 0;
+    expect(() =>
+      service.executeWorkItemNotificationAction({
+        workItemId: readyItem.id,
+        action: 'approve',
+        expectedVersion: readyItem.version!,
+        deviceId,
+        bindingId: bound.binding_id,
+        accountHash,
+        approvalToken: token,
+        userId: OWNER,
+        sessionId,
+        isAdmin: false,
+      }),
+    ).toThrow();
+    expect(drained).toHaveLength(0);
+
+    // Stop action with valid updated version succeeds and calls stopWorkerLane.
+    stopped.length = 0;
+    const stopToken = laStore.signApprovalToken({
+      accountHash,
+      bindingId: bound.binding_id,
+      deviceId,
+      expiresAtSec: Math.floor(Date.now() / 1000) + 3600,
+      userId: OWNER,
+      expectedVersion: approvedView.version!,
+      workItemId: readyItem.id,
+    });
+    const stoppedView = service.executeWorkItemNotificationAction({
+      workItemId: readyItem.id,
+      action: 'stop',
+      expectedVersion: approvedView.version!,
+      deviceId,
+      bindingId: bound.binding_id,
+      accountHash,
+      approvalToken: stopToken,
+      userId: OWNER,
+      sessionId,
+      isAdmin: false,
+    });
+    expect(stoppedView.status).toBe('ended');
+    expect(stoppedView.outcome).toBe('stopped');
+    expect(stopped).toHaveLength(1);
+  });
+});

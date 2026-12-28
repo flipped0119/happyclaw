@@ -135,6 +135,10 @@ export function hasAnyPeerDrainingSessions(): boolean {
   return peerDrainingSessionSnapshot.size > 0;
 }
 
+export function listPeerDrainingSessionIds(): string[] {
+  return [...peerDrainingSessionSnapshot];
+}
+
 export function isPeerDrainingSessionJid(chatJid: string): boolean {
   if (peerDrainingSessionSnapshot.size === 0) return false;
   const marker = '#agent:';

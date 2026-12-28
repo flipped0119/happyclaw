@@ -321,6 +321,22 @@ export function listSessionBackgroundTasks(
   return sortTasks(map);
 }
 
+/** Snapshot of all currently running detached background tasks across sessions (used by Fleet projection). */
+export function listAllRunningBackgroundTasks(): Array<{
+  runtimeJid: string;
+  task: PublicBackgroundTask;
+}> {
+  const out: Array<{ runtimeJid: string; task: PublicBackgroundTask }> = [];
+  for (const [runtimeJid, map] of sessionTasks.entries()) {
+    for (const task of map.values()) {
+      if (task.status === 'running') {
+        out.push({ runtimeJid, task });
+      }
+    }
+  }
+  return out;
+}
+
 export function hasSessionBackgroundTask(
   runtimeJid: string,
   taskId: string,

@@ -1,0 +1,337 @@
+{
+  "vectors": {
+    "accountHash": {
+      "normalizedServerURL": "https://example.com",
+      "userId": "u42",
+      "expected": "096ef27f70ecc78e"
+    },
+    "bindingTag": {
+      "bindingId": "11111111-2222-4333-8444-555555555555",
+      "expected": "cf4c4732fd3b8f8a"
+    }
+  },
+  "expectedBytes": {
+    "attributes": 152,
+    "attributesMaxEpoch": 160,
+    "sampleState": 389,
+    "start": 795,
+    "update": 500,
+    "endState": 110,
+    "end": 221,
+    "redactedStart": 513,
+    "redactedUpdate": 220,
+    "maxBudgetContentState": 3072,
+    "maxBudgetStart": 3479
+  },
+  "attributes": {
+    "accountHash": "096ef27f70ecc78e",
+    "bindingTag": "cf4c4732fd3b8f8a",
+    "fleetInstanceId": "f1a2b3c4d5e60718",
+    "privacyEpoch": 1,
+    "startAttemptId": "a1b2c3d4e5f6"
+  },
+  "attributesMaxEpoch": {
+    "accountHash": "096ef27f70ecc78e",
+    "bindingTag": "cf4c4732fd3b8f8a",
+    "fleetInstanceId": "f1a2b3c4d5e60718",
+    "privacyEpoch": 999999999,
+    "startAttemptId": "a1b2c3d4e5f6"
+  },
+  "sampleState": {
+    "done": 1,
+    "eventTs": 1766880000,
+    "failed": 0,
+    "items": [
+      {
+        "deepLink": "happyclaw://session?workspace=w1&id=s42",
+        "detail": "Running unit tests (3/5)",
+        "id": "wf:w1:s42",
+        "isBackground": true,
+        "kind": "working",
+        "place": "happyclaw-apple",
+        "progress": {
+          "done": 3,
+          "total": 5
+        },
+        "since": 1766879700,
+        "title": "Build & verify widgets",
+        "workflowPhase": "Verify"
+      }
+    ],
+    "needsYou": 0,
+    "redacted": false,
+    "rev": 42,
+    "v": 2,
+    "working": 2
+  },
+  "fixtures": {
+    "start.json": {
+      "canonical": "{\"aps\":{\"alert\":{\"body\":\"2 项任务正在执行\",\"title\":\"HappyClaw\"},\"attributes\":{\"accountHash\":\"096ef27f70ecc78e\",\"bindingTag\":\"cf4c4732fd3b8f8a\",\"fleetInstanceId\":\"f1a2b3c4d5e60718\",\"privacyEpoch\":1,\"startAttemptId\":\"a1b2c3d4e5f6\"},\"attributes-type\":\"HCFleetActivityAttributes\",\"content-state\":{\"done\":1,\"eventTs\":1766880000,\"failed\":0,\"items\":[{\"deepLink\":\"happyclaw://session?workspace=w1&id=s42\",\"detail\":\"Running unit tests (3/5)\",\"id\":\"wf:w1:s42\",\"isBackground\":true,\"kind\":\"working\",\"place\":\"happyclaw-apple\",\"progress\":{\"done\":3,\"total\":5},\"since\":1766879700,\"title\":\"Build & verify widgets\",\"workflowPhase\":\"Verify\"}],\"needsYou\":0,\"redacted\":false,\"rev\":42,\"v\":2,\"working\":2},\"event\":\"start\",\"input-push-token\":1,\"relevance-score\":75,\"stale-date\":1766880300,\"timestamp\":1766880000}}",
+      "bytes": 795,
+      "payload": {
+        "aps": {
+          "alert": {
+            "body": "2 项任务正在执行",
+            "title": "HappyClaw"
+          },
+          "attributes": {
+            "accountHash": "096ef27f70ecc78e",
+            "bindingTag": "cf4c4732fd3b8f8a",
+            "fleetInstanceId": "f1a2b3c4d5e60718",
+            "privacyEpoch": 1,
+            "startAttemptId": "a1b2c3d4e5f6"
+          },
+          "attributes-type": "HCFleetActivityAttributes",
+          "content-state": {
+            "done": 1,
+            "eventTs": 1766880000,
+            "failed": 0,
+            "items": [
+              {
+                "deepLink": "happyclaw://session?workspace=w1&id=s42",
+                "detail": "Running unit tests (3/5)",
+                "id": "wf:w1:s42",
+                "isBackground": true,
+                "kind": "working",
+                "place": "happyclaw-apple",
+                "progress": {
+                  "done": 3,
+                  "total": 5
+                },
+                "since": 1766879700,
+                "title": "Build & verify widgets",
+                "workflowPhase": "Verify"
+              }
+            ],
+            "needsYou": 0,
+            "redacted": false,
+            "rev": 42,
+            "v": 2,
+            "working": 2
+          },
+          "event": "start",
+          "input-push-token": 1,
+          "relevance-score": 75,
+          "stale-date": 1766880300,
+          "timestamp": 1766880000
+        }
+      }
+    },
+    "update.json": {
+      "canonical": "{\"aps\":{\"content-state\":{\"done\":1,\"eventTs\":1766880000,\"failed\":0,\"items\":[{\"deepLink\":\"happyclaw://session?workspace=w1&id=s42\",\"detail\":\"Running unit tests (3/5)\",\"id\":\"wf:w1:s42\",\"isBackground\":true,\"kind\":\"working\",\"place\":\"happyclaw-apple\",\"progress\":{\"done\":3,\"total\":5},\"since\":1766879700,\"title\":\"Build & verify widgets\",\"workflowPhase\":\"Verify\"}],\"needsYou\":0,\"redacted\":false,\"rev\":42,\"v\":2,\"working\":2},\"event\":\"update\",\"relevance-score\":75,\"stale-date\":1766880300,\"timestamp\":1766880000}}",
+      "bytes": 500,
+      "payload": {
+        "aps": {
+          "content-state": {
+            "done": 1,
+            "eventTs": 1766880000,
+            "failed": 0,
+            "items": [
+              {
+                "deepLink": "happyclaw://session?workspace=w1&id=s42",
+                "detail": "Running unit tests (3/5)",
+                "id": "wf:w1:s42",
+                "isBackground": true,
+                "kind": "working",
+                "place": "happyclaw-apple",
+                "progress": {
+                  "done": 3,
+                  "total": 5
+                },
+                "since": 1766879700,
+                "title": "Build & verify widgets",
+                "workflowPhase": "Verify"
+              }
+            ],
+            "needsYou": 0,
+            "redacted": false,
+            "rev": 42,
+            "v": 2,
+            "working": 2
+          },
+          "event": "update",
+          "relevance-score": 75,
+          "stale-date": 1766880300,
+          "timestamp": 1766880000
+        }
+      }
+    },
+    "end.json": {
+      "canonical": "{\"aps\":{\"content-state\":{\"done\":1,\"eventTs\":1766880300,\"failed\":0,\"items\":[],\"needsYou\":0,\"redacted\":false,\"rev\":43,\"v\":2,\"working\":0},\"dismissal-date\":1766880480,\"event\":\"end\",\"relevance-score\":0,\"timestamp\":1766880300}}",
+      "bytes": 221,
+      "payload": {
+        "aps": {
+          "content-state": {
+            "done": 1,
+            "eventTs": 1766880300,
+            "failed": 0,
+            "items": [],
+            "needsYou": 0,
+            "redacted": false,
+            "rev": 43,
+            "v": 2,
+            "working": 0
+          },
+          "dismissal-date": 1766880480,
+          "event": "end",
+          "relevance-score": 0,
+          "timestamp": 1766880300
+        }
+      }
+    },
+    "redacted-start.json": {
+      "canonical": "{\"aps\":{\"alert\":{\"body\":\"有任务需要查看\",\"title\":\"HappyClaw\"},\"attributes\":{\"accountHash\":\"096ef27f70ecc78e\",\"bindingTag\":\"cf4c4732fd3b8f8a\",\"fleetInstanceId\":\"f1a2b3c4d5e60718\",\"privacyEpoch\":1,\"startAttemptId\":\"a1b2c3d4e5f6\"},\"attributes-type\":\"HCFleetActivityAttributes\",\"content-state\":{\"done\":0,\"eventTs\":1766880000,\"failed\":0,\"items\":[],\"needsYou\":1,\"redacted\":true,\"rev\":1,\"v\":2,\"working\":1},\"event\":\"start\",\"input-push-token\":1,\"relevance-score\":100,\"stale-date\":1766880300,\"timestamp\":1766880000}}",
+      "bytes": 513,
+      "payload": {
+        "aps": {
+          "alert": {
+            "body": "有任务需要查看",
+            "title": "HappyClaw"
+          },
+          "attributes": {
+            "accountHash": "096ef27f70ecc78e",
+            "bindingTag": "cf4c4732fd3b8f8a",
+            "fleetInstanceId": "f1a2b3c4d5e60718",
+            "privacyEpoch": 1,
+            "startAttemptId": "a1b2c3d4e5f6"
+          },
+          "attributes-type": "HCFleetActivityAttributes",
+          "content-state": {
+            "done": 0,
+            "eventTs": 1766880000,
+            "failed": 0,
+            "items": [],
+            "needsYou": 1,
+            "redacted": true,
+            "rev": 1,
+            "v": 2,
+            "working": 1
+          },
+          "event": "start",
+          "input-push-token": 1,
+          "relevance-score": 100,
+          "stale-date": 1766880300,
+          "timestamp": 1766880000
+        }
+      }
+    },
+    "redacted-update.json": {
+      "canonical": "{\"aps\":{\"content-state\":{\"done\":0,\"eventTs\":1766880000,\"failed\":0,\"items\":[],\"needsYou\":1,\"redacted\":true,\"rev\":1,\"v\":2,\"working\":1},\"event\":\"update\",\"relevance-score\":100,\"stale-date\":1766880300,\"timestamp\":1766880000}}",
+      "bytes": 220,
+      "payload": {
+        "aps": {
+          "content-state": {
+            "done": 0,
+            "eventTs": 1766880000,
+            "failed": 0,
+            "items": [],
+            "needsYou": 1,
+            "redacted": true,
+            "rev": 1,
+            "v": 2,
+            "working": 1
+          },
+          "event": "update",
+          "relevance-score": 100,
+          "stale-date": 1766880300,
+          "timestamp": 1766880000
+        }
+      }
+    },
+    "max-budget-start.json": {
+      "canonical": "{\"aps\":{\"alert\":{\"body\":\"2 项任务正在执行\",\"title\":\"HappyClaw\"},\"attributes\":{\"accountHash\":\"096ef27f70ecc78e\",\"bindingTag\":\"cf4c4732fd3b8f8a\",\"fleetInstanceId\":\"f1a2b3c4d5e60718\",\"privacyEpoch\":1,\"startAttemptId\":\"a1b2c3d4e5f6\"},\"attributes-type\":\"HCFleetActivityAttributes\",\"content-state\":{\"done\":9999,\"eventTs\":4102444800,\"failed\":9999,\"items\":[{\"deepLink\":\"happyclaw://session?workspace=ws-0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&id=sess-0-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"detail\":\"详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详\",\"id\":\"wf:w0:s0:kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\",\"isBackground\":true,\"kind\":\"approval\",\"place\":\"区区区区区区区区区区区区区区区区区区区区区\",\"progress\":{\"done\":99,\"total\":100},\"since\":4102444700,\"title\":\"任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任\",\"workflowPhase\":\"阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶\"},{\"deepLink\":\"happyclaw://session?workspace=ws-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&id=sess-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"detail\":\"详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详\",\"id\":\"wf:w1:s1:kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\",\"isBackground\":true,\"kind\":\"working\",\"place\":\"区区区区区区区区区区区区区区区区区区区区区\",\"progress\":{\"done\":99,\"total\":100},\"since\":4102444700,\"title\":\"任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任\",\"workflowPhase\":\"阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶\"},{\"deepLink\":\"happyclaw://session?workspace=ws-2-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&id=sess-2-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"id\":\"wf:w2:s2:kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\",\"isBackground\":true,\"kind\":\"working\",\"place\":\"区区区区区区区区区区区区区区区区区区区区区\",\"progress\":{\"done\":99,\"total\":100},\"since\":4102444700,\"title\":\"任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任\",\"workflowPhase\":\"阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶\"},{\"deepLink\":\"happyclaw://session?workspace=ws-3-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&id=sess-3-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbzzzzzzzzzzzzzzzzzzzz\",\"id\":\"wf:w3:s3:kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\",\"isBackground\":true,\"kind\":\"working\",\"place\":\"区区区区区区区区区区区区区区区区区区区区区\",\"progress\":{\"done\":99,\"total\":100},\"since\":4102444700,\"title\":\"任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任\",\"workflowPhase\":\"阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶\"}],\"needsYou\":9999,\"redacted\":false,\"rev\":9007199254740991,\"v\":2,\"working\":9999},\"event\":\"start\",\"input-push-token\":1,\"relevance-score\":100,\"stale-date\":4102444800,\"timestamp\":4102444800}}",
+      "bytes": 3479,
+      "payload": {
+        "aps": {
+          "alert": {
+            "body": "2 项任务正在执行",
+            "title": "HappyClaw"
+          },
+          "attributes": {
+            "accountHash": "096ef27f70ecc78e",
+            "bindingTag": "cf4c4732fd3b8f8a",
+            "fleetInstanceId": "f1a2b3c4d5e60718",
+            "privacyEpoch": 1,
+            "startAttemptId": "a1b2c3d4e5f6"
+          },
+          "attributes-type": "HCFleetActivityAttributes",
+          "content-state": {
+            "done": 9999,
+            "eventTs": 4102444800,
+            "failed": 9999,
+            "items": [
+              {
+                "deepLink": "happyclaw://session?workspace=ws-0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&id=sess-0-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "detail": "详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详",
+                "id": "wf:w0:s0:kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+                "isBackground": true,
+                "kind": "approval",
+                "place": "区区区区区区区区区区区区区区区区区区区区区",
+                "progress": {
+                  "done": 99,
+                  "total": 100
+                },
+                "since": 4102444700,
+                "title": "任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任",
+                "workflowPhase": "阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶"
+              },
+              {
+                "deepLink": "happyclaw://session?workspace=ws-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&id=sess-1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "detail": "详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详详",
+                "id": "wf:w1:s1:kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+                "isBackground": true,
+                "kind": "working",
+                "place": "区区区区区区区区区区区区区区区区区区区区区",
+                "progress": {
+                  "done": 99,
+                  "total": 100
+                },
+                "since": 4102444700,
+                "title": "任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任",
+                "workflowPhase": "阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶"
+              },
+              {
+                "deepLink": "happyclaw://session?workspace=ws-2-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&id=sess-2-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "id": "wf:w2:s2:kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+                "isBackground": true,
+                "kind": "working",
+                "place": "区区区区区区区区区区区区区区区区区区区区区",
+                "progress": {
+                  "done": 99,
+                  "total": 100
+                },
+                "since": 4102444700,
+                "title": "任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任",
+                "workflowPhase": "阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶"
+              },
+              {
+                "deepLink": "happyclaw://session?workspace=ws-3-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&id=sess-3-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbzzzzzzzzzzzzzzzzzzzz",
+                "id": "wf:w3:s3:kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+                "isBackground": true,
+                "kind": "working",
+                "place": "区区区区区区区区区区区区区区区区区区区区区",
+                "progress": {
+                  "done": 99,
+                  "total": 100
+                },
+                "since": 4102444700,
+                "title": "任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任任",
+                "workflowPhase": "阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶阶"
+              }
+            ],
+            "needsYou": 9999,
+            "redacted": false,
+            "rev": 9007199254740991,
+            "v": 2,
+            "working": 9999
+          },
+          "event": "start",
+          "input-push-token": 1,
+          "relevance-score": 100,
+          "stale-date": 4102444800,
+          "timestamp": 4102444800
+        }
+      }
+    }
+  }
+}

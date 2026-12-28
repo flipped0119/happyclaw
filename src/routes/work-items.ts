@@ -8,6 +8,7 @@
 // by the guest guard (no allowlist entry) and here.
 
 import { Hono } from 'hono';
+import { z } from 'zod';
 
 import { getGroupsByOwner, getRegisteredGroup } from '../db.js';
 import { canReadWorkItems } from '../work-item-access.js';
@@ -27,6 +28,7 @@ import {
 } from '../route-helpers.js';
 import {
   approveWorkItem,
+  executeWorkItemNotificationAction,
   followupWorkItem,
   getWorkItemDetail,
   listTeamMountViews,
@@ -200,6 +202,41 @@ workItemRoutes.post(
     if (!ownedItemDetail(user, id))
       return c.json({ error: ITEM_NOT_FOUND }, 404);
     return c.json({ item: await approveWorkItem(id, actorOf(user)) });
+  }),
+);
+
+const WorkItemNotificationActionSchema = z.object({
+  action: z.enum(['approve', 'stop']),
+  expected_version: z.number().int().min(1),
+  device_id: z.string().uuid(),
+  binding_id: z.string().uuid(),
+  account_hash: z.string().regex(/^[0-9a-f]{16}$/),
+  approval_token: z.string().min(10).max(2048),
+});
+
+workItemRoutes.post(
+  '/work-items/:id/notification-action',
+  authMiddleware,
+  handle(async (c, user) => {
+    const id = param(c, 'id');
+    const body = await readBody(
+      c,
+      WorkItemNotificationActionSchema,
+      () => new WorkItemError('请求格式不正确', 400, 'invalid_request'),
+    );
+    const item = executeWorkItemNotificationAction({
+      workItemId: id,
+      action: body.action,
+      expectedVersion: body.expected_version,
+      deviceId: body.device_id,
+      bindingId: body.binding_id,
+      accountHash: body.account_hash,
+      approvalToken: body.approval_token,
+      userId: user.id,
+      sessionId: c.get('sessionId'),
+      isAdmin: user.role === 'admin',
+    });
+    return c.json({ item });
   }),
 );
 

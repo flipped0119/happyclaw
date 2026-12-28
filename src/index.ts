@@ -459,6 +459,12 @@ import {
   notifyWebTurn,
   type WebTurnNotice,
 } from './web-push.js';
+import { closeApnsHttp2Pool } from './apns-push.js';
+import {
+  notifyFleetDirty,
+  startLiveActivityOutboxDispatcher,
+  stopLiveActivityOutboxDispatcher,
+} from './apns-live-activity-pusher.js';
 import { StreamingBuffer } from './streaming-buffer.js';
 import { resolveEffectiveAgentProfile } from './agent-profile-runtime.js';
 import {
@@ -20014,6 +20020,8 @@ async function main(): Promise<void> {
     // Phase 1: stop external/web intake and drain or stop every Agent loop.
     // Keep IM transports connected through this phase: active runs may still
     // need the authenticated Feishu client to finalize their current card.
+    stopLiveActivityOutboxDispatcher();
+    closeApnsHttp2Pool();
     await Promise.allSettled([
       shutdownWebServer().catch((err) =>
         logger.warn({ err }, 'Error shutting down web server'),
@@ -21205,6 +21213,10 @@ async function main(): Promise<void> {
       // away while the service was down end now; after this, session deletion
       // settles them.
       reconcileDelegatedWorkItems();
+      // Start APNs Live Activity Outbox Dispatcher ONLY AFTER team and delegated
+      // work-item reconciliation has settled persisted state (never gating on
+      // `getRolloutRole() === 'active'` since rollout.ts flips role right after).
+      startLiveActivityOutboxDispatcher({ skipStartupRecovery: handover });
       streamingBuffer.start();
       startRunnerSupervisor();
 
@@ -21229,6 +21241,7 @@ async function main(): Promise<void> {
         }, IM_BINDING_HEALTH_CHECK_INTERVAL),
       );
     } catch (err) {
+      stopLiveActivityOutboxDispatcher();
       rolloutRuntimeActivated = false;
       throw err;
     }
@@ -21242,6 +21255,9 @@ async function main(): Promise<void> {
       { maxDrainMs: options.maxDrainMs, exitWhenIdle: options.exitWhenIdle },
       'Rollout: entering drain mode',
     );
+    // Stop Live Activity Outbox Dispatcher synchronously BEFORE any await so
+    // draining slot immediately cedes Outbox ownership!
+    stopLiveActivityOutboxDispatcher();
     imManager.pauseInbound();
     clearActiveMaintenanceTimers();
     await automationScheduler
@@ -21298,6 +21314,7 @@ async function main(): Promise<void> {
       await shutdownWebServer().catch((err) =>
         logger.warn({ err }, 'Error shutting down web server after drain'),
       );
+      closeApnsHttp2Pool();
       try {
         closeDatabase();
       } catch (err) {
@@ -21441,6 +21458,18 @@ async function main(): Promise<void> {
         });
       }
       resumePendingDelegatedWorkers();
+      // Invalidate Fleet projection for owners whose peer-draining sessions finished!
+      const notifiedOwners = new Set<string>();
+      for (const releasedId of releasedAgentIds) {
+        const agent = getAgent(releasedId);
+        const ownerId = agent
+          ? registeredGroups[agent.chat_jid]?.created_by
+          : undefined;
+        if (ownerId && !notifiedOwners.has(ownerId)) {
+          notifiedOwners.add(ownerId);
+          notifyFleetDirty(ownerId, { highPriority: true });
+        }
+      }
     }
   };
   applyPeerDrainingSessionsRef = applyPeerDrainingSessions;

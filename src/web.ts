@@ -75,6 +75,21 @@ import agentProfileRoutes from './routes/agent-profiles.js';
 import workspaceRoutes from './routes/workspaces.js';
 import turnTraceRoutes from './routes/turn-traces.js';
 import pushRoutes from './routes/push.js';
+import { closeApnsHttp2Pool, resolveGlobalHidePreview } from './apns-push.js';
+import {
+  verifyActiveDeviceBinding,
+  verifyDeviceBindingForDelivery,
+} from './apns-live-activity-store.js';
+import {
+  buildRedactedFleetState,
+  setRuntimeFleetActivitySource,
+} from './apns-fleet-aggregator.js';
+import {
+  notifyFleetDirty,
+  setBoundDeviceSocketSender,
+  type FleetSnapshotWsFrame,
+} from './apns-live-activity-pusher.js';
+import { notifyWorkItemApns } from './web-push.js';
 import gitReviewRoutes from './routes/git-review.js';
 import {
   resolveWorkspaceProjectRoot,
@@ -91,7 +106,12 @@ import { initCodexCatalogSync } from './codex-gateway/model-catalog-sync.js';
 import { initModelCatalogSync } from './model-catalog-sync.js';
 import { CODEX_GATEWAY_ROUTE } from './codex-gateway/types.js';
 import { requestCompressionGatewayApp } from './request-compression-gateway/gateway.js';
-import { getRolloutRole, getRolloutSlot, rolloutRoutes } from './rollout.js';
+import {
+  getRolloutRole,
+  getRolloutSlot,
+  listPeerDrainingSessionIds,
+  rolloutRoutes,
+} from './rollout.js';
 import { RolloutEventBus, type RolloutBusRecord } from './rollout-event-bus.js';
 import { REQUEST_COMPRESSION_GATEWAY_ROUTE } from './request-compression-gateway/runner-tokens.js';
 import channelAccountRoutes, {
@@ -130,6 +150,7 @@ import { onConversationContextCleared } from './context-usage-events.js';
 import {
   clearSessionBackgroundTasks,
   hasSessionBackgroundTask,
+  listAllRunningBackgroundTasks,
   markSessionBackgroundTasksEndedOnRunnerExit,
   recordBackgroundTaskEvent,
   TERMINAL_TASK_STATUSES,
@@ -1620,6 +1641,35 @@ function setupWebSocket(server: any): WebSocketServer {
     }
     request.__happyclawSessionId = token;
     request.__happyclawResume = parseWsResumeRequest(searchParams);
+    // Optional device binding headers for Live Activity WS snapshot push.
+    // Never log device_secret or raw headers.
+    const rawDevId =
+      typeof request.headers['x-hc-device-id'] === 'string'
+        ? request.headers['x-hc-device-id'].trim()
+        : '';
+    const rawDevSecret =
+      typeof request.headers['x-hc-device-secret'] === 'string'
+        ? request.headers['x-hc-device-secret'].trim()
+        : '';
+    const rawBindId =
+      typeof request.headers['x-hc-binding-id'] === 'string'
+        ? request.headers['x-hc-binding-id'].trim()
+        : '';
+    if (rawDevId && rawDevSecret && rawBindId) {
+      const bindCheck = verifyActiveDeviceBinding({
+        deviceId: rawDevId,
+        deviceSecret: rawDevSecret,
+        bindingId: rawBindId,
+        userId: session.user_id,
+        sessionId: token,
+      });
+      if (bindCheck.ok) {
+        request.__happyclawDeviceBinding = {
+          deviceId: rawDevId,
+          bindingId: rawBindId,
+        };
+      }
+    }
     // A client that does not ask to resume gets the plain connection it always
     // had: browsers offer compression on every socket.
     if (!request.__happyclawResume) {
@@ -1635,6 +1685,9 @@ function setupWebSocket(server: any): WebSocketServer {
     const sessionId = request?.__happyclawSessionId as string | undefined;
     const resumeRequest = (request?.__happyclawResume ??
       null) as WsResumeRequest | null;
+    const deviceBinding = (request?.__happyclawDeviceBinding ?? undefined) as
+      | { deviceId: string; bindingId: string }
+      | undefined;
     logger.info('WebSocket client connected');
     // 心跳状态：浏览器由协议栈自动回 pong，前端无需改动。
     heartbeat.track(ws);
@@ -1646,6 +1699,7 @@ function setupWebSocket(server: any): WebSocketServer {
       userId: connSession?.user_id || '',
       role: (connSession?.role || 'member') as UserRole,
       ...(resumeRequest ? { resumable: true } : {}),
+      ...(deviceBinding ? { deviceBinding } : {}),
     });
 
     // Push an authoritative logical-run snapshot on every connection. A warm
@@ -2589,6 +2643,10 @@ function applyPeerRolloutBusRecord(record: RolloutBusRecord): void {
         );
       }
     }
+    const seedOwner = getRegisteredGroup(
+      stripVirtualJidSuffix(normalizeHomeJid(chatJid)),
+    )?.created_by;
+    if (seedOwner) notifyFleetDirty(seedOwner);
     return;
   }
   const msg = record.msg;
@@ -2626,6 +2684,47 @@ function applyPeerRolloutBusRecord(record: RolloutBusRecord): void {
       ? new Set(record.allowedUserIds)
       : undefined;
   safeBroadcastLocal(msg, record.adminOnly, allowed, record.scope ?? null);
+
+  // Invalidate Fleet on the active slot when a draining peer emits lifecycle
+  // events (work items, runs, questions, tasks, messages) — without ever
+  // forwarding device-specific snapshots across the rollout bus!
+  const peerJid =
+    'workspaceJid' in msg && typeof msg.workspaceJid === 'string'
+      ? msg.workspaceJid
+      : 'chatJid' in msg && typeof msg.chatJid === 'string'
+        ? msg.chatJid
+        : record.scope?.chatJid;
+  if (peerJid) {
+    const peerOwner = getRegisteredGroup(
+      stripVirtualJidSuffix(normalizeHomeJid(peerJid)),
+    )?.created_by;
+    if (peerOwner) {
+      if (
+        msg.type === 'work_item_updated' ||
+        msg.type === 'run_started' ||
+        msg.type === 'run_finished'
+      ) {
+        notifyFleetDirty(peerOwner, { highPriority: true });
+      } else if (
+        msg.type === 'stream_event' &&
+        FLEET_STREAM_EVENT_TYPES.has(msg.event.eventType)
+      ) {
+        notifyFleetDirty(peerOwner, {
+          highPriority:
+            msg.event.eventType === 'task_start' ||
+            msg.event.eventType === 'task_notification',
+        });
+      } else if (
+        msg.type === 'agent_status' ||
+        msg.type === 'runner_state' ||
+        msg.type === 'new_message' ||
+        msg.type === 'message_deleted' ||
+        msg.type === 'background_tasks_updated'
+      ) {
+        notifyFleetDirty(peerOwner);
+      }
+    }
+  }
 }
 
 export function startRolloutEventBusSubscriber(sinceMs?: number): void {
@@ -2688,6 +2787,130 @@ export function closeWebSocketsForRollout(reason = 'rollout_handover'): number {
     }
   }
   return closedCount;
+}
+
+const lastWorkflowPhaseAlertAt = new Map<
+  string,
+  { phase: string; atMs: number }
+>();
+
+function extractWorkflowPhaseFromSnapshot(snapshotJid: string): {
+  workflowPhase?: string;
+  progress?: { done: number; total: number };
+} {
+  const snap = streamingSnapshots.get(snapshotJid);
+  if (!snap?.taskStates) return {};
+  for (const task of Object.values(snap.taskStates)) {
+    const wf = task.workflowRun;
+    if (!wf || wf.status !== 'running') continue;
+    const runningAgent = wf.agents.find((a) => a.state === 'running');
+    const phaseFromIndex =
+      runningAgent?.phaseIndex !== undefined
+        ? wf.phases.find((p) => p.index === runningAgent.phaseIndex)?.title
+        : undefined;
+    const workflowPhase =
+      runningAgent?.phaseTitle ||
+      phaseFromIndex ||
+      wf.phases.at(-1)?.title ||
+      wf.workflowName ||
+      task.workflowName ||
+      undefined;
+    const total = wf.agents.length > 0 ? wf.agents.length : wf.phases.length;
+    const done =
+      wf.agents.length > 0
+        ? wf.agents.filter((a) => a.state === 'done').length
+        : 0;
+    return {
+      workflowPhase,
+      progress: total > 0 ? { done, total } : undefined,
+    };
+  }
+  return {};
+}
+
+const FLEET_STREAM_EVENT_TYPES = new Set([
+  'task_start',
+  'task_updated',
+  'task_notification',
+  'todo_update',
+  'status',
+]);
+
+/**
+ * Dedicated device-targeted WebSocket sender for `fleet_snapshot` frames
+ * (RFC-0002 §2.5). Intentionally bypasses `safeBroadcastLocal`, `safeBroadcast`,
+ * `wsResumeBuffer`, and the rollout event bus so per-device privacy snapshots
+ * are only ever delivered to verified sockets bound to `(userId, sessionId,
+ * deviceId, bindingId)`.
+ */
+export function sendToBoundDeviceSockets(input: {
+  userId: string;
+  sessionId: string;
+  deviceId: string;
+  bindingId: string;
+  payload: FleetSnapshotWsFrame;
+}): number {
+  const nowMs = Date.now();
+  const verify = verifyDeviceBindingForDelivery({
+    deviceId: input.deviceId,
+    bindingId: input.bindingId,
+    userId: input.userId,
+    sessionId: input.sessionId,
+    nowMs,
+  });
+  if (!verify.valid || !verify.policy) return 0;
+
+  // Recheck live privacy mode, full-preview lease, and global override right
+  // before transmitting so a concurrent PUT /device-policy(redacted) committed
+  // on another rollout slot can NEVER leak a previously built plaintext frame!
+  const liveGlobalHide = resolveGlobalHidePreview(process.env);
+  const livePolicy = verify.policy;
+  const plaintextAllowed =
+    !liveGlobalHide &&
+    livePolicy.privacy_mode === 'full' &&
+    livePolicy.full_preview_lease_until_ms !== null &&
+    livePolicy.full_preview_lease_until_ms > nowMs;
+  const effectivePayload: FleetSnapshotWsFrame =
+    !plaintextAllowed && !input.payload.contentState.redacted
+      ? {
+          ...input.payload,
+          globalHidePreview: liveGlobalHide,
+          contentState: buildRedactedFleetState({
+            rev: input.payload.contentState.rev,
+            eventTs: input.payload.contentState.eventTs,
+            needsYou: input.payload.contentState.needsYou,
+            working: input.payload.contentState.working,
+            failed: input.payload.contentState.failed,
+            done: input.payload.contentState.done,
+          }),
+        }
+      : input.payload.globalHidePreview !== liveGlobalHide
+        ? { ...input.payload, globalHidePreview: liveGlobalHide }
+        : input.payload;
+
+  const encoded = JSON.stringify(effectivePayload);
+  let sent = 0;
+  for (const [client, clientInfo] of wsClients) {
+    if (client.readyState !== WebSocket.OPEN) {
+      wsClients.delete(client);
+      continue;
+    }
+    if (
+      clientInfo.userId !== input.userId ||
+      clientInfo.sessionId !== input.sessionId ||
+      clientInfo.deviceBinding?.deviceId !== input.deviceId ||
+      clientInfo.deviceBinding?.bindingId !== input.bindingId
+    ) {
+      continue;
+    }
+    try {
+      client.send(encoded);
+      sent += 1;
+    } catch {
+      wsClients.delete(client);
+    }
+  }
+  return sent;
 }
 
 function safeBroadcast(
@@ -2951,6 +3174,12 @@ export function broadcastNewMessage(
         }
       : undefined,
   );
+  const ownerId = getRegisteredGroup(
+    stripVirtualJidSuffix(normalizeHomeJid(chatJid)),
+  )?.created_by;
+  if (ownerId) {
+    notifyFleetDirty(ownerId);
+  }
 }
 
 function deliverNewMessage(
@@ -3027,6 +3256,10 @@ export function broadcastMessageDeleted(
     allowedUserIds,
     frameScopeOf(baseChatJid),
   );
+  const ownerId = getRegisteredGroup(stripVirtualJidSuffix(jid))?.created_by;
+  if (ownerId) {
+    notifyFleetDirty(ownerId, { highPriority: true });
+  }
 }
 
 /**
@@ -4031,6 +4264,35 @@ export function broadcastStreamEvent(
 
   // Accumulate snapshot for both main and agent streams.
   updateStreamingSnapshot(snapshotJid, event, decision.runId);
+
+  // Trigger Fleet Live Activity refresh strictly on coarse lifecycle events
+  // (never on text_delta / thinking_delta / tool_progress).
+  if (FLEET_STREAM_EVENT_TYPES.has(event.eventType)) {
+    const ownerId = getRegisteredGroup(jid)?.created_by;
+    if (ownerId) {
+      let highPriority =
+        event.eventType === 'task_start' ||
+        event.eventType === 'task_notification';
+      if (event.eventType === 'task_updated') {
+        const wfInfo = extractWorkflowPhaseFromSnapshot(snapshotJid);
+        if (wfInfo.workflowPhase) {
+          const prev = lastWorkflowPhaseAlertAt.get(snapshotJid);
+          const nowMs = Date.now();
+          if (
+            !prev ||
+            (prev.phase !== wfInfo.workflowPhase && nowMs - prev.atMs >= 15_000)
+          ) {
+            lastWorkflowPhaseAlertAt.set(snapshotJid, {
+              phase: wfInfo.workflowPhase,
+              atMs: nowMs,
+            });
+            highPriority = true;
+          }
+        }
+      }
+      notifyFleetDirty(ownerId, { highPriority });
+    }
+  }
 }
 
 export function broadcastGroupCreated(
@@ -4090,11 +4352,18 @@ export function broadcastAutomationEvent(event: AutomationWsEvent): void {
  * nothing (their allowlist does not include the work item routes either).
  */
 export function broadcastWorkItemEvent(event: WorkItemWsEvent): void {
-  const ownerId = getRegisteredGroup(event.workspaceJid)?.created_by;
+  const group = getRegisteredGroup(event.workspaceJid);
+  const ownerId = group?.created_by;
   if (!ownerId) return;
   safeBroadcast(event, false, new Set([ownerId]), {
     chatJid: event.workspaceJid,
     ownerOnly: true,
+  });
+  notifyFleetDirty(ownerId, { highPriority: true });
+  void notifyWorkItemApns({
+    ownerUserId: ownerId,
+    item: event.item,
+    workspaceName: group?.name,
   });
 }
 
@@ -4184,6 +4453,12 @@ export function broadcastAgentStatus(
     isHostGroupJid(chatJid),
     worktree ? (forGuests as WsMessageOut) : msg,
   );
+  const ownerId = getRegisteredGroup(jid)?.created_by;
+  if (ownerId) {
+    notifyFleetDirty(ownerId, {
+      highPriority: status === 'running' || status === 'error',
+    });
+  }
 }
 
 export function broadcastAgentRemoved(
@@ -4247,6 +4522,10 @@ export function broadcastRunnerState(
     frameScopeOf(chatJid),
   );
   if (state === 'idle') pruneOrphanedAgentSnapshots(jid);
+  const ownerId = getRegisteredGroup(baseJid)?.created_by;
+  if (ownerId) {
+    notifyFleetDirty(ownerId, { highPriority: true });
+  }
 }
 
 /**
@@ -4298,6 +4577,10 @@ export function broadcastRunStarted(
     allowedUserIds,
     frameScopeOf(chatJid),
   );
+  const ownerId = getRegisteredGroup(baseJid)?.created_by;
+  if (ownerId) {
+    notifyFleetDirty(ownerId, { highPriority: true });
+  }
 }
 
 /**
@@ -4353,6 +4636,10 @@ export function broadcastBackgroundTasksUpdate(
     isHostGroupJid(chatJid),
     null,
   );
+  const ownerId = getRegisteredGroup(stripVirtualJidSuffix(jid))?.created_by;
+  if (ownerId) {
+    notifyFleetDirty(ownerId);
+  }
 }
 
 export function finalizeSessionBackgroundTasksOnRunnerExit(
@@ -4410,6 +4697,11 @@ export function broadcastRunFinished(
   activeLogicalRuns.delete(jid);
   streamRunFence.finish(jid, runId);
   streamingSnapshots.delete(jid);
+  lastWorkflowPhaseAlertAt.delete(jid);
+  const ownerId = getRegisteredGroup(baseJid)?.created_by;
+  if (ownerId) {
+    notifyFleetDirty(ownerId, { highPriority: true });
+  }
   streamingFullTexts.delete(jid);
   snapshotTombstones.set(jid, finishedAt);
   if (snapshotTombstones.size > MAX_SNAPSHOT_TOMBSTONES) {
@@ -4552,6 +4844,112 @@ export function startWebServer(webDeps: WebDeps): void {
   webDeps.queue.setOnQueryStart(broadcastRunStarted);
   webDeps.queue.setOnQueryFinish(broadcastRunFinished);
 
+  // Wire device-targeted WS sender & runtime session provider for Fleet Live Activity.
+  setBoundDeviceSocketSender(sendToBoundDeviceSockets);
+  setRuntimeFleetActivitySource({
+    listRunningSessionsForUser: (userId: string) => {
+      const status = webDeps.queue.getStatus();
+      const seenSessionIds = new Set<string>();
+      const out: Array<{
+        id: string;
+        workspaceJid: string;
+        workspaceName: string;
+        sessionId: string;
+        title: string;
+        workflowPhase?: string;
+        progress?: { done: number; total: number };
+        sinceSec?: number;
+        isBackground?: boolean;
+      }> = [];
+      for (const g of status.groups) {
+        if (!g.queryInFlight) continue;
+        const baseJid = stripVirtualJidSuffix(g.jid);
+        const group = getRegisteredGroup(baseJid);
+        if (!group || group.created_by !== userId) continue;
+        const marker = '#agent:';
+        const idx = g.jid.indexOf(marker);
+        if (idx === -1) continue;
+        const sessionId = g.jid.slice(idx + marker.length);
+        const agent = getAgent(sessionId);
+        // Work items are already aggregated via deriveWorkStage.
+        if (agent?.source_kind === 'work_item') continue;
+        seenSessionIds.add(sessionId);
+        const startedMs =
+          typeof g.queryStartedAt === 'number' ? g.queryStartedAt : NaN;
+        const wfInfo = extractWorkflowPhaseFromSnapshot(g.jid);
+        out.push({
+          id: `sess:${crypto.createHash('sha256').update(`${baseJid}\0${sessionId}`).digest('hex').slice(0, 16)}`,
+          workspaceJid: baseJid,
+          workspaceName: group.name || group.folder,
+          sessionId,
+          title: agent?.name || '正在执行任务',
+          ...(wfInfo.workflowPhase
+            ? { workflowPhase: wfInfo.workflowPhase }
+            : {}),
+          ...(wfInfo.progress ? { progress: wfInfo.progress } : {}),
+          sinceSec: Number.isFinite(startedMs)
+            ? Math.floor(startedMs / 1000)
+            : undefined,
+          isBackground: false,
+        });
+      }
+      // Include running detached background tasks (even after the launching
+      // query settled) using a bounded stable ID hash so multiple tasks in one
+      // UUID session NEVER collide after sanitizeItem's 64-grapheme ID cap!
+      for (const { runtimeJid, task } of listAllRunningBackgroundTasks()) {
+        const baseJid = stripVirtualJidSuffix(runtimeJid);
+        const group = getRegisteredGroup(baseJid);
+        if (!group || group.created_by !== userId) continue;
+        const marker = '#agent:';
+        const idx = runtimeJid.indexOf(marker);
+        if (idx === -1) continue;
+        const sessionId = runtimeJid.slice(idx + marker.length);
+        const stableIdHash = crypto
+          .createHash('sha256')
+          .update(`${runtimeJid}\0${task.id}`)
+          .digest('hex')
+          .slice(0, 16);
+        out.push({
+          id: `bg:${stableIdHash}`,
+          workspaceJid: baseJid,
+          workspaceName: group.name || group.folder,
+          sessionId,
+          title: task.title || '后台任务运行中',
+          sinceSec: Number.isFinite(task.startedAt)
+            ? Math.floor(task.startedAt / 1000)
+            : undefined,
+          isBackground: true,
+        });
+      }
+      // During rollout handover, include peer-draining sessions ONLY when the
+      // session is actively running (status === 'running', not idle warm runners).
+      for (const peerSessionId of listPeerDrainingSessionIds()) {
+        if (seenSessionIds.has(peerSessionId)) continue;
+        const agent = getAgent(peerSessionId);
+        if (
+          !agent ||
+          agent.source_kind === 'work_item' ||
+          agent.status !== 'running'
+        ) {
+          continue;
+        }
+        const baseJid = stripVirtualJidSuffix(agent.chat_jid);
+        const group = getRegisteredGroup(baseJid);
+        if (!group || group.created_by !== userId) continue;
+        seenSessionIds.add(peerSessionId);
+        out.push({
+          id: `sess:${baseJid}:${peerSessionId}`,
+          workspaceJid: baseJid,
+          workspaceName: group.name || group.folder,
+          sessionId: peerSessionId,
+          title: agent.name || '正在执行任务',
+          isBackground: false,
+        });
+      }
+      return out;
+    },
+  });
+
   if (streamingStateSweepTimer) clearInterval(streamingStateSweepTimer);
   streamingStateSweepTimer = setInterval(
     () => sweepStaleStreamingState(),
@@ -4567,6 +4965,9 @@ export function shutdownTerminals(): void {
 }
 
 export async function shutdownWebServer(): Promise<void> {
+  setBoundDeviceSocketSender(null);
+  setRuntimeFleetActivitySource(null);
+  closeApnsHttp2Pool();
   if (streamingStateSweepTimer) {
     clearInterval(streamingStateSweepTimer);
     streamingStateSweepTimer = null;

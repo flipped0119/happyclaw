@@ -34,6 +34,7 @@ import type {
   UserSession,
 } from '../types.js';
 import { invalidateUserSessions, getWebDeps } from '../web-context.js';
+import { notifyFleetDirty } from '../apns-live-activity-pusher.js';
 import { revokeGuestSessionsForOwner } from '../guest-accounts.js';
 import { imManager } from '../im-manager.js';
 import {
@@ -623,6 +624,7 @@ adminRoutes.patch(
           if (validation.data.role !== target.role) {
             postCommitActions.push(() => {
               invalidateUserSessions(id);
+              notifyFleetDirty(id, { highPriority: true });
               logAuthEvent({
                 event_type: 'role_changed',
                 username: target.username,
@@ -686,6 +688,7 @@ adminRoutes.patch(
           if (prevSorted !== nextSorted) {
             postCommitActions.push(() => {
               invalidateUserSessions(id);
+              notifyFleetDirty(id, { highPriority: true });
               logAuthEvent({
                 event_type: 'session_revoked',
                 username: target.username,

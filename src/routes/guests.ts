@@ -16,6 +16,7 @@ import { Hono, type Context } from 'hono';
 
 import type { Variables } from '../web-context.js';
 import { invalidateUserSessions } from '../web-context.js';
+import { notifyFleetDirty } from '../apns-live-activity-pusher.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { GuestCreateSchema, GuestPatchSchema } from '../schemas.js';
 import {
@@ -300,6 +301,7 @@ guestRoutes.patch('/:id', authMiddleware, async (c) => {
   if (Object.keys(updates).length > 0) updateUserFields(guest.id, updates);
   if (workspaceJids) {
     replaceGuestWorkspaceGrants(guest.id, owner.id, workspaceJids);
+    notifyFleetDirty(guest.id, { highPriority: true });
   }
 
   const ip = getClientIp(c);

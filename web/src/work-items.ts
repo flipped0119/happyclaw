@@ -274,6 +274,8 @@ export interface WorkItem {
   attentionMessageId: string | null;
   /** The owner approved edits on an item that started read-only. */
   approvedAt: string | null;
+  /** Optimistic concurrency version, incremented on every persisted mutation (Schema v98). */
+  version?: number;
   createdAt: string;
   updatedAt: string;
   endedAt: string | null;

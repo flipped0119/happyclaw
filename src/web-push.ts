@@ -27,10 +27,22 @@ import {
   type WebPushSubscription,
 } from './web-push-store.js';
 import { logger } from './logger.js';
-import { wsClients, type WsClientInfo } from './web-context.js';
+import {
+  hasHostExecutionPermission,
+  isHostExecutionGroup,
+  wsClients,
+  type WsClientInfo,
+} from './web-context.js';
+import { canModifyGroup } from './group-acl.js';
 import { postPushMessage } from './web-push-transport.js';
-import { deliverApnsToUser } from './apns-push.js';
+import { deliverApnsToUser, type ApnsAlertKind } from './apns-push.js';
 import { listApnsPushSubscriptions } from './apns-push-store.js';
+import { aggregateFleetForUser } from './apns-fleet-aggregator.js';
+import { noteNonzeroBadgeDelivered } from './apns-live-activity-pusher.js';
+import { getRegisteredGroup, getUserById } from './db.js';
+import { canReadWorkItems } from './work-item-access.js';
+import { getWorkItem } from './work-item-store.js';
+import { deriveWorkStage, type WorkItem } from './work-items.js';
 
 // ─── VAPID identity ────────────────────────────────────────────────────
 
@@ -575,9 +587,14 @@ export async function notifyWebTurn(
       return null;
     }
     const subscriptions = deps.listSubscriptions(userId);
-    const hasApns = listApnsPushSubscriptions(userId).length > 0;
+    const hasApns =
+      listApnsPushSubscriptions(userId).length > 0 &&
+      canUserReceiveTurnApns(userId, notice.conversation.chatJid);
     if (subscriptions.length === 0 && !hasApns) return null;
     const payload = buildPushPayload(notice);
+    const apnsActionableCount = hasApns
+      ? aggregateFleetForUser(userId).actionableCount
+      : 0;
     const [webSummary, apnsSummary] = await Promise.all([
       subscriptions.length > 0
         ? deliverToSubscriptions(userId, subscriptions, payload, deps)
@@ -590,9 +607,25 @@ export async function notifyWebTurn(
             sessionId: notice.conversation.agentId,
             kind: notice.kind,
             threadId: notice.conversation.chatJid,
+            badgeCount: apnsActionableCount,
+            resolveBadgeCount: () =>
+              aggregateFleetForUser(userId).actionableCount,
+            authorizeBeforeWrite: () =>
+              canUserReceiveTurnApns(userId, notice.conversation.chatJid),
           })
-        : Promise.resolve({ attempted: 0, delivered: 0, removed: 0 }),
+        : Promise.resolve({
+            attempted: 0,
+            delivered: 0,
+            removed: 0,
+            nonzeroBadgeDelivered: false,
+          }),
     ]);
+    if (
+      apnsSummary.nonzeroBadgeDelivered ||
+      (apnsSummary.delivered > 0 && apnsActionableCount > 0)
+    ) {
+      noteNonzeroBadgeDelivered(userId);
+    }
     return {
       attempted: webSummary.attempted + apnsSummary.attempted,
       delivered: webSummary.delivered + apnsSummary.delivered,
@@ -600,6 +633,142 @@ export async function notifyWebTurn(
     };
   } catch (err) {
     logger.warn({ err }, 'Web push notification failed');
+    return null;
+  }
+}
+
+const lastNotifiedWorkItemTransition = new Map<string, string>();
+
+function canUserReceiveTurnApns(userId: string, chatJid: string): boolean {
+  const userRow = getUserById(userId);
+  if (!userRow || userRow.status !== 'active' || userRow.role === 'guest') {
+    return false;
+  }
+  const workspace = getRegisteredGroup(chatJid);
+  if (!workspace) return false;
+  const authUser = {
+    id: userRow.id,
+    username: userRow.username,
+    display_name: userRow.display_name,
+    role: userRow.role,
+    status: userRow.status,
+    must_change_password: userRow.must_change_password,
+    permissions: userRow.permissions,
+  };
+  return (
+    canModifyGroup(authUser, { ...workspace, jid: chatJid }) &&
+    (!isHostExecutionGroup(workspace) || hasHostExecutionPermission(authUser))
+  );
+}
+
+function canUserReceiveWorkItemPush(
+  userId: string,
+  workspaceJid: string,
+): boolean {
+  const userRow = getUserById(userId);
+  if (!userRow || userRow.status !== 'active' || userRow.role === 'guest') {
+    return false;
+  }
+  const workspace = getRegisteredGroup(workspaceJid);
+  if (!workspace) return false;
+  return canReadWorkItems(
+    {
+      id: userRow.id,
+      username: userRow.username,
+      display_name: userRow.display_name,
+      role: userRow.role,
+      status: userRow.status,
+      must_change_password: userRow.must_change_password,
+      permissions: userRow.permissions,
+    },
+    { ...workspace, jid: workspaceJid },
+  );
+}
+
+/**
+ * Push a work-item stage transition (`approval`, `answer` -> `question`,
+ * `blocked`, or `failed` -> `error`) to native APNs subscribers, enforcing
+ * live `canReadWorkItems` authorization, deduplicating repeated broadcasts of
+ * the same `(workItemId, stage, version)`, and rejecting obsolete versions
+ * right before physical HTTP/2 writes.
+ */
+export async function notifyWorkItemApns(input: {
+  ownerUserId: string | null | undefined;
+  item: WorkItem;
+  workspaceName?: string | null;
+}): Promise<PushDeliverySummary | null> {
+  try {
+    const userId = input.ownerUserId;
+    if (!userId) return null;
+    if (listApnsPushSubscriptions(userId).length === 0) return null;
+    if (!canUserReceiveWorkItemPush(userId, input.item.workspaceJid)) {
+      return null;
+    }
+
+    const stage = deriveWorkStage(input.item);
+    const expectedVersion = input.item.version ?? 1;
+    const dedupKey = `${stage}:${expectedVersion}`;
+    if (lastNotifiedWorkItemTransition.get(input.item.id) === dedupKey) {
+      return null;
+    }
+
+    let kind: ApnsAlertKind | null = null;
+    let body = input.item.lastSummary || input.item.title;
+    if (stage === 'approval') {
+      kind = 'approval';
+      body = `等待批准：${input.item.title}`;
+    } else if (stage === 'answer') {
+      kind = 'question';
+      body = input.item.attention || `需要回答：${input.item.title}`;
+    } else if (stage === 'blocked') {
+      kind = 'blocked';
+      body = input.item.lastSummary || `任务受阻：${input.item.title}`;
+    } else if (stage === 'failed') {
+      kind = 'error';
+      body = `⚠️ ${input.item.lastSummary || input.item.title}`;
+    }
+
+    lastNotifiedWorkItemTransition.set(input.item.id, dedupKey);
+    if (lastNotifiedWorkItemTransition.size > 2000) {
+      const oldestKey = lastNotifiedWorkItemTransition.keys().next().value;
+      if (oldestKey) lastNotifiedWorkItemTransition.delete(oldestKey);
+    }
+
+    if (!kind) {
+      return null;
+    }
+
+    const fleet = aggregateFleetForUser(userId);
+    const summary = await deliverApnsToUser(userId, {
+      title: input.workspaceName?.trim() || 'HappyClaw',
+      body: plainTextPreview(body),
+      workspaceJid: input.item.workspaceJid,
+      sessionId: input.item.agentId,
+      kind,
+      threadId: input.item.workspaceJid,
+      workItemId: input.item.id,
+      expectedVersion,
+      badgeCount: fleet.actionableCount,
+      resolveBadgeCount: () => aggregateFleetForUser(userId).actionableCount,
+      authorizeBeforeWrite: () => {
+        if (!canUserReceiveWorkItemPush(userId, input.item.workspaceJid)) {
+          return false;
+        }
+        const liveItem = getWorkItem(input.item.id);
+        if (!liveItem) return false;
+        if ((liveItem.version ?? 1) !== expectedVersion) return false;
+        return deriveWorkStage(liveItem) === stage;
+      },
+    });
+    if (
+      summary.nonzeroBadgeDelivered ||
+      (summary.delivered > 0 && fleet.actionableCount > 0)
+    ) {
+      noteNonzeroBadgeDelivered(userId);
+    }
+    return summary;
+  } catch (err) {
+    logger.warn({ err }, 'Work item APNs notification failed');
     return null;
   }
 }

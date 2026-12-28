@@ -59,7 +59,10 @@ function stmt(sql: string): SqliteStatement {
 }
 
 /** Create the tables (idempotent) and bind the store; null unbinds it. */
-export function initWorkItemStore(db: SqliteDatabase | null): void {
+export function initWorkItemStore(
+  db: SqliteDatabase | null,
+  options?: { skipV98VersionColumn?: boolean },
+): void {
   database = db;
   statements.clear();
   if (!db) return;
@@ -101,6 +104,7 @@ export function initWorkItemStore(db: SqliteDatabase | null): void {
       origin TEXT NOT NULL DEFAULT 'team' CHECK (origin IN ('team', 'delegated')),
       origin_agent_id TEXT,
       origin_input_id TEXT,
+      version INTEGER NOT NULL DEFAULT 1,
       UNIQUE (workspace_jid, seq),
       UNIQUE (channel_jid, source_message_id)
     );
@@ -186,6 +190,10 @@ export function initWorkItemStore(db: SqliteDatabase | null): void {
   );
   ensureColumn(db, 'work_items', 'origin_agent_id', 'TEXT');
   ensureColumn(db, 'work_items', 'origin_input_id', 'TEXT');
+  // v97 -> v98: optimistic concurrency version for notification-action CAS.
+  if (!options?.skipV98VersionColumn) {
+    ensureColumn(db, 'work_items', 'version', 'INTEGER NOT NULL DEFAULT 1');
+  }
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_work_items_origin_agent
       ON work_items(origin_agent_id, status);
@@ -322,6 +330,7 @@ interface WorkItemRow {
   origin: string;
   origin_agent_id: string | null;
   origin_input_id: string | null;
+  version: number;
 }
 
 function mapItem(row: WorkItemRow): WorkItem {
@@ -348,6 +357,7 @@ function mapItem(row: WorkItemRow): WorkItem {
     attention: row.attention,
     attentionMessageId: row.attention_message_id,
     approvedAt: row.approved_at,
+    version: Number.isInteger(row.version) ? row.version : 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     endedAt: row.ended_at,
@@ -487,6 +497,35 @@ export function listWorkItems(
           'SELECT * FROM work_items WHERE workspace_jid = ? ORDER BY updated_at DESC LIMIT ?',
         ).all(workspaceJid, limit)
   ) as WorkItemRow[];
+  return rows.map(mapItem);
+}
+
+/** Complete unpaginated list of open work items for Fleet projection (never truncated by history). */
+export function listAllOpenWorkItems(workspaceJid: string): WorkItem[] {
+  const rows = stmt(
+    "SELECT * FROM work_items WHERE workspace_jid = ? AND status = 'open' ORDER BY updated_at DESC",
+  ).all(workspaceJid) as WorkItemRow[];
+  return rows.map(mapItem);
+}
+
+/**
+ * Unpaginated list of recently ended (`completed` / `failed`) work items inside
+ * a sliding window (`ended_at >= endedSinceIso`) so Fleet terminal counts never
+ * drop eligible items behind an arbitrary 100-row cap or newer stopped/dropped rows.
+ */
+export function listRecentTerminalWorkItems(
+  workspaceJid: string,
+  endedSinceIso: string,
+): WorkItem[] {
+  const rows = stmt(
+    `SELECT * FROM work_items
+     WHERE workspace_jid = ?
+       AND status = 'ended'
+       AND outcome IN ('completed', 'failed')
+       AND ended_at IS NOT NULL
+       AND ended_at >= ?
+     ORDER BY updated_at DESC`,
+  ).all(workspaceJid, endedSinceIso) as WorkItemRow[];
   return rows.map(mapItem);
 }
 
@@ -642,12 +681,46 @@ export function updateWorkItem(
     sets.push(`${column} = ?`);
     values.push(patch[key]);
   }
+  sets.push('version = version + 1');
   sets.push('updated_at = ?');
   values.push(now, id);
   // Dynamic column lists are not cached: there are few combinations and the
   // statement cache keys on the SQL text anyway.
   stmt(`UPDATE work_items SET ${sets.join(', ')} WHERE id = ?`).run(...values);
   return getWorkItem(id);
+}
+
+/**
+ * Optimistic-concurrency update for notification actions: mutates the row
+ * only when `version = expectedVersion`, incrementing `version` atomically.
+ * Returns `{ updated, changes }`.
+ */
+export function updateWorkItemVersioned(
+  id: string,
+  expectedVersion: number,
+  patch: WorkItemPatch,
+  now: string,
+): { updated: WorkItem | undefined; changes: number } {
+  const sets: string[] = [];
+  const values: unknown[] = [];
+  for (const [key, column] of Object.entries(PATCH_COLUMNS) as [
+    keyof WorkItemPatch,
+    string,
+  ][]) {
+    if (patch[key] === undefined) continue;
+    sets.push(`${column} = ?`);
+    values.push(patch[key]);
+  }
+  sets.push('version = version + 1');
+  sets.push('updated_at = ?');
+  values.push(now, id, expectedVersion);
+  const res = stmt(
+    `UPDATE work_items SET ${sets.join(', ')} WHERE id = ? AND version = ?`,
+  ).run(...values);
+  return {
+    updated: res.changes > 0 ? getWorkItem(id) : undefined,
+    changes: res.changes,
+  };
 }
 
 // ── Subscriptions ──────────────────────────────────────────────────────

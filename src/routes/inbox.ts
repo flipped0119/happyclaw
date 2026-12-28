@@ -8,6 +8,7 @@ import { isHostExecutionGroup, type Variables } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { canViewHostGroup } from '../guest-access.js';
 import {
+  getUserById,
   iterateQuestionHistory,
   listConversationAgentsByJids,
   type QuestionHistoryRow,
@@ -165,6 +166,28 @@ export function listPendingQuestions(user: AuthUser): PendingQuestionItem[] {
     }
   }
   return found.sort((a, b) => b.at - a.at).map(({ item }) => item);
+}
+
+/**
+ * Shared projection helper reused by Fleet Live Activity aggregation so
+ * pending `AskUserQuestion` counts and items match `/api/inbox/pending-questions`
+ * identically without duplicating turn-history logic.
+ */
+export function listPendingQuestionsForUser(
+  userId: string,
+): PendingQuestionItem[] {
+  const row = getUserById(userId);
+  if (!row || row.status !== 'active' || row.role === 'guest') return [];
+  const authUser: AuthUser = {
+    id: row.id,
+    username: row.username,
+    display_name: row.display_name,
+    role: row.role,
+    status: row.status,
+    must_change_password: row.must_change_password,
+    permissions: row.permissions,
+  };
+  return listPendingQuestions(authUser);
 }
 
 const inboxRoutes = new Hono<{ Variables: Variables }>();

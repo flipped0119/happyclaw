@@ -985,6 +985,7 @@ export interface UsageLimitWaitSnapshot {
 export type WsMessageOut =
   | import('./automation-contract.js').AutomationWsEvent
   | import('./work-items.js').WorkItemWsEvent
+  | import('./apns-live-activity-pusher.js').FleetSnapshotWsFrame
   | {
       /**
        * How full a conversation's context is: after each completed turn, and

@@ -135,10 +135,12 @@ import {
   initWebPushStore,
   moveWebPushSubscriptionsToSession,
 } from './web-push-store.js';
+import { initApnsPushStore } from './apns-push-store.js';
 import {
-  initApnsPushStore,
-  moveApnsPushSubscriptionsToSession,
-} from './apns-push-store.js';
+  initApnsLiveActivityStore,
+  moveApnsSessionDataToSession,
+  runSchemaV98Migration,
+} from './apns-live-activity-store.js';
 import {
   DEFAULT_WORK_MODE,
   parseWorkMode,
@@ -2643,16 +2645,20 @@ export function initDatabase(
   // v94 -> v95: full-text notice opt-in, its per-run snapshot and the
   // acknowledged reply awaiting settlement. Existing runs keep summaries.
   initAutomationStore(db);
+  const needsV98AtomicMigration =
+    rawSchemaVersionBeforeInit === null ||
+    Number(rawSchemaVersionBeforeInit) < 98;
   // v86 -> v87: team mode (团队模式). work-item-store.ts owns its tables
   // (team_mounts, work_items, work_item_subscriptions, work_item_events,
   // work_decisions); they are new and additive, nothing is backfilled.
   // v88 -> v89: work_items.origin / origin_agent_id / origin_input_id
   // (multi-task mode); every existing item is a team item.
-  initWorkItemStore(db);
+  initWorkItemStore(db, { skipV98VersionColumn: needsV98AtomicMigration });
   // v90 -> v91: Web Push subscriptions (web_push_subscriptions). The table is
   // new and additive, nothing is backfilled.
   initWebPushStore(db);
-  initApnsPushStore(db);
+  initApnsPushStore(db, { skipSchemaMigration: needsV98AtomicMigration });
+  initApnsLiveActivityStore(db, { skipEnsureSchema: needsV98AtomicMigration });
   // v92 -> v93: second login factors (user_totp, user_recovery_codes).
   // v93 -> v94: passkeys (webauthn_credentials). The tables are new and
   // additive, nothing is backfilled.
@@ -2859,9 +2865,19 @@ export function initDatabase(
       ? migrateLegacyMainSessions(db)
       : null;
 
-  prepareCached(
-    'INSERT OR REPLACE INTO router_state (key, value) VALUES (?, ?)',
-  ).run('schema_version', String(CURRENT_SCHEMA_VERSION));
+  // v97 -> v98: atomic single-transaction migration for APNs HTTP/2 pool,
+  // device binding/policies, Live Activity tables/watermarks/outbox,
+  // apns_push_subscriptions 8-column UUID backfill + dual NOT NULL triggers,
+  // work_items.version, and re-upgrade detection after downgrade.
+  if (needsV98AtomicMigration) {
+    runSchemaV98Migration(db);
+    initApnsPushStore(db, { skipSchemaMigration: true });
+    initApnsLiveActivityStore(db, { skipEnsureSchema: true });
+  } else {
+    prepareCached(
+      'INSERT OR REPLACE INTO router_state (key, value) VALUES (?, ?)',
+    ).run('schema_version', String(CURRENT_SCHEMA_VERSION));
+  }
 
   // Every startup, before any Runner: forgets v88 mappings and OOM counters
   // of sessions that no longer exist (a database write), then finishes a
@@ -11558,7 +11574,7 @@ export function replaceUserSessions(
 ): void {
   db.transaction(() => {
     moveWebPushSubscriptionsToSession(userId, currentSessionId, next.id);
-    moveApnsPushSubscriptionsToSession(userId, currentSessionId, next.id);
+    moveApnsSessionDataToSession(userId, currentSessionId, next.id);
     deleteUserSessionsByUserId(userId);
     createUserSession(next);
   })();
@@ -13958,6 +13974,7 @@ export function closeDatabase(): void {
   initWorkItemStore(null);
   initWebPushStore(null);
   initApnsPushStore(null);
+  initApnsLiveActivityStore(null);
   initWorkspaceDirStore(null);
   if (db) {
     db.close();

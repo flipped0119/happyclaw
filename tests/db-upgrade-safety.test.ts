@@ -244,6 +244,11 @@ describe('schema version head', () => {
     // v97: adopt upstream v95 automation full-text notice option, its run
     // snapshot and pending delivery receipt
     // (schema-v95-automation-notice.test.ts).
-    expect(db.CURRENT_SCHEMA_VERSION).toBe(97);
+    // v98: APNs HTTP/2 pool, device binding & privacy policies, Live Activity
+    // tokens/watermarks/device_state/tombstones/outbox (7 tables), 8-column
+    // apns_push_subscriptions backfill + dual NOT NULL triggers, and
+    // work_items.version for versioned notification actions
+    // (apns-live-activity-store.test.ts).
+    expect(db.CURRENT_SCHEMA_VERSION).toBe(98);
   });
 });

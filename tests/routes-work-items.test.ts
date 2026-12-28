@@ -40,6 +40,7 @@ vi.mock('../src/middleware/auth.ts', async (importOriginal) => {
         status: 'active',
         permissions: [],
       });
+      c.set('sessionId', process.env.HAPPYCLAW_TEST_SESSION_ID ?? 's-alice');
       return next();
     },
   };
@@ -53,6 +54,7 @@ const service = vi.hoisted(() => ({
   stopWorkItem: vi.fn(),
   followupWorkItem: vi.fn(),
   approveWorkItem: vi.fn(),
+  executeWorkItemNotificationAction: vi.fn(),
   listWorkDecisionsForWorkspace: vi.fn(),
 }));
 vi.mock('../src/work-item-service.ts', async (importOriginal) => ({
@@ -304,6 +306,49 @@ describe('permissions', () => {
     expect(
       (await call('GET', `/api/workspaces/${enc(GROUP)}/team-mounts`)).status,
     ).toBe(404);
+  });
+
+  test('POST /api/work-items/:id/notification-action validates strict Zod schema and returns service error codes', async () => {
+    as('alice', 'member');
+    // Missing required fields → 400 invalid_request.
+    const bad = await call('POST', '/api/work-items/wi-1/notification-action', {
+      action: 'approve',
+    });
+    expect(bad.status).toBe(400);
+    expect(bad.body.code).toBe('invalid_request');
+
+    // Valid payload delegates to executeWorkItemNotificationAction and preserves machine error code.
+    service.executeWorkItemNotificationAction.mockImplementationOnce(() => {
+      throw new WorkItemError('版本冲突', 409, 'work_item_version_conflict');
+    });
+    const conflict = await call(
+      'POST',
+      '/api/work-items/wi-1/notification-action',
+      {
+        action: 'approve',
+        expected_version: 2,
+        device_id: '11111111-2222-4333-8444-555555555555',
+        binding_id: '22222222-2222-4333-8444-555555555555',
+        account_hash: '096ef27f70ecc78e',
+        approval_token: 'abc1234567.def1234567',
+      },
+    );
+    expect(conflict.status).toBe(409);
+    expect(conflict.body.code).toBe('work_item_version_conflict');
+
+    service.executeWorkItemNotificationAction.mockReturnValueOnce(
+      item({ id: 'wi-1', version: 3 }),
+    );
+    const ok = await call('POST', '/api/work-items/wi-1/notification-action', {
+      action: 'approve',
+      expected_version: 2,
+      device_id: '11111111-2222-4333-8444-555555555555',
+      binding_id: '22222222-2222-4333-8444-555555555555',
+      account_hash: '096ef27f70ecc78e',
+      approval_token: 'abc1234567.def1234567',
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.body.item.version).toBe(3);
   });
 });
 
