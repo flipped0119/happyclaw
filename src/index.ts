@@ -666,6 +666,8 @@ import {
   broadcastContextUsage,
   broadcastTyping,
   broadcastStreamEvent,
+  observeSessionBackgroundTaskStreamEvent,
+  finalizeSessionBackgroundTasksOnRunnerExit,
   broadcastAgentStatus,
   broadcastTitleGenerating,
   broadcastBillingUpdate,
@@ -675,7 +677,6 @@ import {
   shutdownWebServer,
   getActiveStreamingTexts,
   clearStreamingSnapshot,
-  finalizeSessionBackgroundTasksOnRunnerExit,
   broadcastAutomationEvent,
   broadcastWorkItemEvent,
   broadcastFollowUpUpdate,
@@ -13678,6 +13679,23 @@ async function processAgentConversation(
       resetIdleTimer();
       return;
     }
+    if (output.backgroundTasksClosed) {
+      finalizeSessionBackgroundTasksOnRunnerExit(virtualChatJid);
+      return;
+    }
+    if (
+      output.backgroundTaskEvent &&
+      !output.streamEvent &&
+      output.status === 'stream'
+    ) {
+      observeSessionBackgroundTaskStreamEvent(
+        virtualChatJid,
+        output.backgroundTaskEvent,
+        effectiveGroup.executionMode,
+        interactionMode,
+      );
+      return;
+    }
     // #547: warm-lifecycle bookkeeping — mark activity, and flag query-idle on
     // a substantive result / interruption so the runner can be kept warm.
     queue.markRunnerActivity(virtualJid);
@@ -14004,6 +14022,14 @@ async function processAgentConversation(
         broadcastStreamEvent(chatJid, note, agentId);
       }
       turnTraces.observe(outputInputTurnId, output.streamEvent);
+      if (output.backgroundTaskEvent || output.streamEvent.parentToolUseId) {
+        observeSessionBackgroundTaskStreamEvent(
+          virtualChatJid,
+          output.backgroundTaskEvent ?? output.streamEvent,
+          effectiveGroup.executionMode,
+          interactionMode,
+        );
+      }
       const webStreamEvent = projectSdkStreamEventForWeb(
         interactionMode,
         processVisibility,

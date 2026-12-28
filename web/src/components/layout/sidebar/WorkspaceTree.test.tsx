@@ -17,6 +17,8 @@ const {
   setWorkspaceArchived,
   setWorkspaceCustomIcon,
 } = await import('../../../lib/sidebar-workspace-prefs');
+const { workspaceFoldStorageKey } =
+  await import('../../../lib/sidebar-workspace-fold');
 const { buildCommandGroups } = await import('../../../lib/command-items');
 
 (
@@ -157,7 +159,7 @@ describe('WorkspaceTree sidebar polish', () => {
     ]);
 
     const foldToggle = container!.querySelector<HTMLButtonElement>(
-      '[data-hc-agent-group-fold-toggle="agent-dev"]',
+      '[data-hc-agent-fold-toggle="agent-dev"]',
     )!;
     expect(foldToggle.textContent).toContain('展开其余 3 个工作区');
 
@@ -170,9 +172,9 @@ describe('WorkspaceTree sidebar polish', () => {
     ];
     expect(rowsAfter).toHaveLength(8);
     expect(foldToggle.textContent).toContain('收起不活跃工作区');
-    expect(readSidebarWorkspacePrefs('u1').expandedAllAgentIds).toEqual([
-      'agent-dev',
-    ]);
+    expect(
+      JSON.parse(localStorage.getItem(workspaceFoldStorageKey('u1')!) || '[]'),
+    ).toEqual(['agent-dev']);
 
     // Collapse again and verify persistence clears.
     await act(async () => foldToggle.click());
@@ -181,7 +183,9 @@ describe('WorkspaceTree sidebar polish', () => {
         '[data-hc-agent-group-list="agent-dev"] [data-hc-workspace-row]',
       ),
     ).toHaveLength(5);
-    expect(readSidebarWorkspacePrefs('u1').expandedAllAgentIds).toEqual([]);
+    expect(
+      JSON.parse(localStorage.getItem(workspaceFoldStorageKey('u1')!) || '[]'),
+    ).toEqual([]);
   });
 
   test('renders top dynamic attention section with unread ahead of running, single-signal, max 5', async () => {

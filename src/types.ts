@@ -1250,27 +1250,7 @@ export type WsMessageOut =
       type: 'background_tasks_updated';
       chatJid: string;
       agentId: string;
-      tasks: Array<{
-        id: string;
-        taskType: string;
-        subagentType?: string;
-        title: string;
-        command?: string;
-        status: 'running' | 'completed' | 'failed' | 'stopped';
-        startedAt: number;
-        updatedAt: number;
-        endedAt?: number;
-        summary?: string;
-        hasOutputFile: boolean;
-        hasLiveOutput?: boolean;
-        hasSubagentTrace?: boolean;
-        lastToolName?: string;
-        usage?: {
-          totalTokens: number;
-          toolUses: number;
-          durationMs: number;
-        };
-      }>;
+      tasks: import('./background-tasks.js').PublicBackgroundTask[];
     };
 
 export type WsMessageIn =

@@ -8,13 +8,11 @@
 
 以下改动已提交上游 PR；上游合入后，下次同步 `origin/main` 时可直接由上游提交覆盖并从此表移除。
 
-> 注：原 `#1048`、`#1053`、`#1055`、`#1060`、`#1062` 已随上游 `origin/main`（`f93f4ada`）合入并采用上游加固版，`#1049` 已由上游独立重写修复，均已从此表清出；`#1050`（HTTP `keepAliveTimeout` 65s）已由上游关闭未收，转入第 3 节仅留 `fork/prod`。
+> 注：原 `#1048`、`#1053`、`#1055`、`#1060`、`#1062` 已随上游 `origin/main`（`f93f4ada`）合入并采用上游加固版，`#1049` 已由上游独立重写修复；原 `#1064`、`#1065`、`#1066` 已随上游 `origin/main`（`9fce3d89`，PR `#1067`）合入并采用上游加固版，均已从此表清出；`#1050`（HTTP `keepAliveTimeout` 65s）已由上游关闭未收，转入第 3 节仅留 `fork/prod`。
 
-| 上游 PR | 关联 Issue | 主题                                                                     | 主要涉及范围                                                                                                         | 当前状态   |
-| ------- | ---------- | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------- |
-| `#1064` | `#1056`    | PR 1：侧栏自定义智能体组内 >5 工作区折叠与桌面/手机一致搜索筛选          | `web/src/lib/sidebar-workspace-fold.ts`、`UnifiedSidebar.tsx`、`WorkspaceTree.tsx`、`PhoneWorkspaceList.tsx`         | 待上游合并 |
-| `#1065` | `#1051`    | 方案 B：记忆页主人手动触发整理（前后 Diff、逐条/批量确认、版本校验回滚） | `src/memory-consolidate.ts`、`src/routes/memory.ts`、`web/src/features/workspace-memory/MemoryConsolidateDialog.tsx` | 待上游合并 |
-| `#1066` | `#1052`    | PR 1：后端 + Runner 只读后台任务状态、`get_task_output` IPC 与访客 ACL   | `src/background-tasks.ts`、`container/agent-runner/src/task-output-ipc.ts`、`src/routes/agents.ts`                   | 待上游合并 |
+| 上游 PR               | 关联 Issue | 主题 | 主要涉及范围 | 当前状态 |
+| --------------------- | ---------- | ---- | ------------ | -------- |
+| （暂无待合入上游 PR） | —          | —    | —            | —        |
 
 ## 2. 已提上游 Issue / RFC 待对齐拆 PR
 

@@ -30,7 +30,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, apiFetch } from '../api/client';
-import { useIsGuest } from '../stores/auth';
+import { useAuthStore, useIsGuest } from '../stores/auth';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { cn } from '@/lib/utils';
 import { errorMessageOr } from '@/utils/error';
@@ -71,6 +71,7 @@ import {
   PhonePageHeader,
 } from '@/components/layout/PhonePageHeader';
 import { useIsPhone } from '@/components/layout/phone';
+import { MemoryConsolidateDialog } from '@/features/workspace-memory/MemoryConsolidateDialog';
 import {
   KIND_META,
   WORKSPACE_MEMORY_KINDS,
@@ -132,6 +133,26 @@ const CHANGE_TYPE_LABELS: Record<string, string> = {
   update: '更新',
   forget: '忘记',
 };
+
+function restorePayload(
+  version: WorkspaceMemoryVersion,
+  expectedRevision: number,
+) {
+  const { kind, title, content } = version;
+  return {
+    expectedRevision,
+    kind,
+    title,
+    content,
+    provenance: { observedAt: new Date().toISOString() },
+  };
+}
+
+function exceedsRestoreLimit(payload: ReturnType<typeof restorePayload>) {
+  return (
+    new TextEncoder().encode(JSON.stringify(payload)).byteLength > 60 * 1024
+  );
+}
 
 function matchesQuery(item: WorkspaceMemoryItem, query: string): boolean {
   const needle = query.trim().toLocaleLowerCase();
@@ -299,6 +320,7 @@ export function MemoryPage() {
   // item's `?item=` is a history step, so back returns to the list.
   const showDetail = isMobile && !!requestedItem;
 
+  const [consolidateOpen, setConsolidateOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [dreamOpen, setDreamOpen] = useState(false);
   const [createDraft, setCreateDraft] = useState<Draft>(EMPTY_DRAFT);
@@ -331,6 +353,7 @@ export function MemoryPage() {
   );
   // Read-only guests view memory but never create, edit or forget it.
   const isGuest = useIsGuest();
+  const ownerId = useAuthStore((state) => state.user?.id);
   const canModify = !isGuest && selectedWorkspace?.can_modify === true;
   const proposedView = statusView === 'proposed';
   // The proposals view holds the list the counter would count.
@@ -451,6 +474,7 @@ export function MemoryPage() {
       setVersionNextCursor(null);
       setLoadingMoreVersions(false);
       setDetailLoading(false);
+      setConsolidateOpen(false);
       setCreateOpen(false);
       setDreamOpen(false);
       setCreating(false);
@@ -1104,19 +1128,42 @@ export function MemoryPage() {
     }
   };
 
-  const handleSave = async () => {
-    if (!selectedWorkspaceJid || !selectedItem || !draft.content.trim()) return;
+  const handleSave = async (version?: WorkspaceMemoryVersion) => {
+    if (
+      !selectedWorkspaceJid ||
+      !selectedItem ||
+      (!version && !draft.content.trim())
+    )
+      return;
     const workspaceJid = selectedWorkspaceJid;
     const workspaceEpoch = workspaceEpochRef.current;
     const itemId = selectedItem.id;
     if (!isCurrentWorkspace(workspaceJid, workspaceEpoch)) return;
+    const restore = version && restorePayload(version, selectedItem.revision);
+    if (version && restore) {
+      if (
+        exceedsRestoreLimit(restore) ||
+        !canModify ||
+        selectedItem.status !== 'active' ||
+        version.status !== 'active' ||
+        !(await confirmDialog({
+          title: `恢复到 r${version.revision}？`,
+          message:
+            '当前标题、类型和内容将被替换，未保存的编辑会丢失。此次恢复将生成新修订。',
+          confirmText: '恢复此版本',
+        })) ||
+        !isCurrentWorkspace(workspaceJid, workspaceEpoch) ||
+        detailTargetRef.current !== itemId
+      )
+        return;
+    }
     const requestGeneration = ++saveGenerationRef.current;
     setSaving(true);
     setConflict(null);
     try {
       const result = await api.patch<WorkspaceMemoryItemResult>(
         memoryItemPath(workspaceJid, itemId),
-        {
+        restore ?? {
           expectedRevision: selectedItem.revision,
           kind: draft.kind,
           title: draft.title.trim() || null,
@@ -1346,6 +1393,16 @@ export function MemoryPage() {
         title: '记忆',
         groups: [
           [
+            ...(!isGuest && canModify
+              ? [
+                  {
+                    label: '整理记忆',
+                    icon: Sparkles,
+                    onSelect: () => setConsolidateOpen(true),
+                    disabled: dirty || saving,
+                  },
+                ]
+              : []),
             ...(!isGuest && canModify && selectedWorkspaceJid
               ? [
                   {
@@ -1374,6 +1431,27 @@ export function MemoryPage() {
       data-memory-v2="true"
     >
       {phoneHeader}
+      {ownerId && canModify && selectedWorkspaceJid && (
+        <MemoryConsolidateDialog
+          ownerId={ownerId}
+          workspaceJid={selectedWorkspaceJid}
+          open={consolidateOpen}
+          onOpenChange={setConsolidateOpen}
+          onMutated={() => {
+            detailGenerationRef.current++;
+            versionsGenerationRef.current++;
+            setDetailLoading(false);
+            clearSelection();
+            if (requestedItem) {
+              openedItemRef.current = null;
+              const next = new URLSearchParams(searchParams);
+              next.delete('item');
+              setAllowedSearchParams(next, { replace: true });
+            }
+            void refreshMemoryView();
+          }}
+        />
+      )}
       {/* A phone names the page in its top bar; the list starts right
           under the workspace picker. */}
       {isPhone ? (
@@ -1402,6 +1480,16 @@ export function MemoryPage() {
                   工作区
                 </Label>
                 {workspaceSelect('w-48 sm:w-56')}
+                {!isGuest && canModify && (
+                  <Button
+                    variant="outline"
+                    disabled={dirty || saving}
+                    onClick={() => setConsolidateOpen(true)}
+                  >
+                    <Sparkles />
+                    整理记忆
+                  </Button>
+                )}
                 {!isGuest && (
                   <>
                     <Button
@@ -1889,29 +1977,54 @@ export function MemoryPage() {
                       ) : (
                         <>
                           <div className="divide-y divide-surface-border overflow-hidden rounded-lg ring-1 ring-surface-border">
-                            {versions.map((version) => (
-                              <div
-                                key={version.revision}
-                                className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2"
-                              >
-                                <Badge
-                                  variant="outline"
-                                  className="tabular-nums"
+                            {versions.map((version) => {
+                              const tooLarge =
+                                version.status === 'active' &&
+                                exceedsRestoreLimit(
+                                  restorePayload(version, shownItem.revision),
+                                );
+                              return (
+                                <div
+                                  key={version.revision}
+                                  className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2"
                                 >
-                                  r{version.revision}
-                                </Badge>
-                                <span className="text-label text-foreground">
-                                  {CHANGE_TYPE_LABELS[version.changeType] ||
-                                    version.changeType}
-                                </span>
-                                <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">
-                                  {provenanceLabel(version.provenance)}
-                                </span>
-                                <span className="text-caption text-muted-foreground tabular-nums">
-                                  {formatTime(version.createdAt)}
-                                </span>
-                              </div>
-                            ))}
+                                  <Badge
+                                    variant="outline"
+                                    className="tabular-nums"
+                                  >
+                                    r{version.revision}
+                                  </Badge>
+                                  <span className="text-label text-foreground">
+                                    {CHANGE_TYPE_LABELS[version.changeType] ||
+                                      version.changeType}
+                                  </span>
+                                  <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">
+                                    {provenanceLabel(version.provenance)}
+                                  </span>
+                                  <span className="text-caption text-muted-foreground tabular-nums">
+                                    {formatTime(version.createdAt)}
+                                  </span>
+                                  {canModify &&
+                                    shownItem.status === 'active' &&
+                                    version.revision !== shownItem.revision &&
+                                    version.status === 'active' && (
+                                      <Button
+                                        variant="outline"
+                                        size="sm"
+                                        disabled={saving || tooLarge}
+                                        title={
+                                          tooLarge
+                                            ? '此版本超过单次恢复请求的大小限制（60 KiB）'
+                                            : undefined
+                                        }
+                                        onClick={() => void handleSave(version)}
+                                      >
+                                        恢复此版本
+                                      </Button>
+                                    )}
+                                </div>
+                              );
+                            })}
                           </div>
                           {versionNextCursor && (
                             <Button

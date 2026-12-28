@@ -1,5 +1,4 @@
 import {
-  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -13,13 +12,11 @@ import {
   PanelLeft,
   Plus,
   Search,
-  SlidersHorizontal,
   SquarePen,
 } from 'lucide-react';
 import { useChatStore } from '../../stores/chat';
 import { useAuthStore, useIsGuest } from '../../stores/auth';
 import { useBillingStore } from '../../stores/billing';
-import { isWorkspaceRunning, useGroupsStore } from '../../stores/groups';
 import { useShellStore } from '../../stores/shell';
 import { useClearWorkspace } from '../../hooks/useClearWorkspace';
 import { useDeleteWorkspace } from '../../hooks/useDeleteWorkspace';
@@ -30,13 +27,6 @@ import { useStableCallback } from '../../hooks/useStableCallback';
 import { ConfirmDialog } from '@/components/common';
 import { EmojiAvatar } from '../common/EmojiAvatar';
 import { IconButton } from '../common/IconButton';
-import { SearchInput } from '../common/SearchInput';
-import { SegmentedControl } from '../common/SegmentedControl';
-import {
-  shouldShowSidebarFilterBar,
-  type WorkspaceFilterMode,
-  type WorkspaceFilterState,
-} from '../../lib/sidebar-workspace-logic';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -59,7 +49,12 @@ import { enterWorkspace } from '../../lib/chat-navigation';
 import { filterNavItems } from './nav-items';
 import { withBasePath } from '../../utils/url';
 import { SidebarItem } from './sidebar/SidebarItem';
-import { WorkspaceTree } from './sidebar/WorkspaceTree';
+import {
+  WorkspaceTree,
+  WorkspaceFilterBar,
+  WorkspaceFilterButton,
+  useWorkspaceSearch,
+} from './sidebar/WorkspaceTree';
 import { SessionTreeList } from './sidebar/SessionTreeList';
 import { SidebarResizeHandle } from './sidebar/SidebarResizeHandle';
 import type { GroupEntry } from '../../utils/group-utils';
@@ -120,30 +115,7 @@ export function UnifiedSidebar() {
   const currentGroup = useChatStore((s) => s.currentGroup);
   const loading = useChatStore((s) => s.loading);
   const togglePin = useChatStore((s) => s.togglePin);
-  const hasRunning = useGroupsStore((s) =>
-    Object.values(s.runnerStates).some((state) => state === 'running'),
-  );
-  const hasUnread = useChatStore((s) =>
-    Object.values(s.unreadReplies).some((count) => count > 0),
-  );
   const { allGroups, agentSections, agentPartitions } = useWorkspaceTree();
-  const [filterQuery, setFilterQuery] = useState('');
-  const [filterMode, setFilterMode] = useState<WorkspaceFilterMode>('all');
-  const [filterManuallyOpen, setFilterManuallyOpen] = useState(false);
-  const filter = useMemo<WorkspaceFilterState>(
-    () => ({ query: filterQuery, mode: filterMode }),
-    [filterQuery, filterMode],
-  );
-  const showFilterBar = shouldShowSidebarFilterBar({
-    totalWorkspaces: allGroups.length,
-    hasAttention: hasRunning || hasUnread,
-    filter,
-    manualOpen: filterManuallyOpen,
-  });
-  const resetFilter = useStableCallback(() => {
-    setFilterQuery('');
-    setFilterMode('all');
-  });
   const {
     clearState,
     clearMessage,
@@ -171,6 +143,7 @@ export function UnifiedSidebar() {
   const isChatRoute = location.pathname.startsWith('/chat');
   const activeSessionId = isChatRoute ? searchParams.get('agent') : null;
   const currentGroupJid = isChatRoute ? currentGroup : null;
+  const search = useWorkspaceSearch(agentPartitions, currentGroupJid);
 
   // The tree and its rows are memoized; hand them stable callbacks. Opening
   // a workspace expands it because it becomes current, without persisting.
@@ -226,10 +199,9 @@ export function UnifiedSidebar() {
         activeSessionId={sessionId}
         depth={depth}
         navigate={navigateTo}
-        runningOnly={filterMode === 'active'}
       />
     ),
-    [navigateTo, filterMode],
+    [navigateTo],
   );
 
   return (
@@ -375,15 +347,7 @@ export function UnifiedSidebar() {
               工作区
             </span>
             <div className="flex items-center gap-0.5">
-              {!showFilterBar && allGroups.length > 1 && (
-                <IconButton
-                  label="筛选工作区"
-                  icon={<SlidersHorizontal />}
-                  size="icon-xs"
-                  onClick={() => setFilterManuallyOpen(true)}
-                  className="text-muted-foreground"
-                />
-              )}
+              <WorkspaceFilterButton filter={search} />
               {isGuest ? (
                 <GuestBadge />
               ) : (
@@ -397,15 +361,7 @@ export function UnifiedSidebar() {
               )}
             </div>
           </div>
-          {showFilterBar && allGroups.length > 0 && (
-            <SidebarWorkspaceFilterBar
-              allGroups={allGroups}
-              query={filterQuery}
-              mode={filterMode}
-              onQueryChange={setFilterQuery}
-              onModeChange={setFilterMode}
-            />
-          )}
+          <WorkspaceFilterBar filter={search} variant="desktop" />
           <div className="min-h-0 flex-1 overflow-y-auto px-2 pt-1 pb-3">
             {loading && allGroups.length === 0 ? (
               <SkeletonCardList count={6} compact />
@@ -416,12 +372,12 @@ export function UnifiedSidebar() {
             ) : (
               <WorkspaceTree
                 variant="sidebar"
+                matches={search.matches}
+                onResetSearch={search.resetSearch}
                 primary={agentPartitions.primary}
                 custom={agentPartitions.custom}
                 currentGroupJid={currentGroupJid}
                 activeSessionId={activeSessionId}
-                filter={filter}
-                onResetFilter={resetFilter}
                 allowLocalPrefs={!isGuest}
                 onSelect={selectWorkspace}
                 // Guests only browse: no rename, delete, pin, new session,
@@ -475,71 +431,3 @@ export function UnifiedSidebar() {
     </>
   );
 }
-
-/**
- * Compact filter controls above the sidebar workspace tree: real-time keyword
- * search (reusing SearchInput) + "全部 | 进行中" segmented switcher (reusing
- * SegmentedControl). Isolated in its own memo component so activeCount updates
- * never re-render the rest of UnifiedSidebar.
- */
-const SidebarWorkspaceFilterBar = memo(function SidebarWorkspaceFilterBar({
-  allGroups,
-  query,
-  mode,
-  onQueryChange,
-  onModeChange,
-}: {
-  allGroups: GroupEntry[];
-  query: string;
-  mode: WorkspaceFilterMode;
-  onQueryChange: (value: string) => void;
-  onModeChange: (value: WorkspaceFilterMode) => void;
-}) {
-  const runnerStates = useGroupsStore((s) => s.runnerStates);
-  const unreadReplies = useChatStore((s) => s.unreadReplies);
-
-  const activeCount = useMemo(
-    () =>
-      allGroups.filter(
-        (group) =>
-          isWorkspaceRunning(runnerStates, group.jid) ||
-          (unreadReplies[group.jid] ?? 0) > 0,
-      ).length,
-    [allGroups, runnerStates, unreadReplies],
-  );
-
-  const modeOptions = useMemo(
-    () => [
-      { value: 'all' as const, label: '全部' },
-      {
-        value: 'active' as const,
-        label: activeCount > 0 ? `进行中 · ${activeCount}` : '进行中',
-      },
-    ],
-    [activeCount],
-  );
-
-  return (
-    <div
-      data-hc-sidebar-filter
-      className="flex shrink-0 flex-col gap-1.5 px-2 pt-1 pb-1.5"
-    >
-      <SearchInput
-        value={query}
-        onChange={onQueryChange}
-        debounce={120}
-        placeholder="筛选工作区…"
-        ariaLabel="筛选工作区"
-        className="[&_input]:h-7 [&_input]:bg-surface-raised/70 [&_input]:text-caption [&_svg]:size-3.5"
-      />
-      <SegmentedControl
-        label="工作区状态筛选"
-        size="sm"
-        value={mode}
-        options={modeOptions}
-        onChange={onModeChange}
-        className="w-full [&>button]:flex-1"
-      />
-    </div>
-  );
-});

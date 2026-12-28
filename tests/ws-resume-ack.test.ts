@@ -480,6 +480,8 @@ describe('while the only client is away', () => {
           workspaceJid: WS,
           automationId: 'a1',
         } as any),
+      broadcastBackgroundTasksUpdate: () =>
+        web.broadcastBackgroundTasksUpdate(WS, 'away'),
       broadcastWorkItemEvent: () =>
         web.broadcastWorkItemEvent({
           type: 'work_item_updated',
@@ -506,8 +508,6 @@ describe('while the only client is away', () => {
         ),
       broadcastContextUsage: () =>
         web.broadcastContextUsage('resume-ws', 's1', { tokens: 1 } as any),
-      broadcastBackgroundTasksUpdate: () =>
-        web.broadcastBackgroundTasksUpdate(WS, 's1', []),
       broadcastRunFinished: () =>
         web.broadcastRunFinished(LANE, 'run', 'completed' as any, 2),
       broadcastDockerPullLog: () => web.broadcastDockerPullLog('layer'),

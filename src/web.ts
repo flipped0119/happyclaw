@@ -149,13 +149,15 @@ import {
 import { onConversationContextCleared } from './context-usage-events.js';
 import {
   clearSessionBackgroundTasks,
-  hasSessionBackgroundTask,
   listAllRunningBackgroundTasks,
+  projectSessionBackgroundTasks,
   markSessionBackgroundTasksEndedOnRunnerExit,
+  matchesSessionBackgroundTaskRun,
+  isTaskLifecycleEvent,
   recordBackgroundTaskEvent,
-  TERMINAL_TASK_STATUSES,
-  type PublicBackgroundTask,
+  registerSessionBackgroundTaskRun,
 } from './background-tasks.js';
+import { resolveBackgroundTaskExposure } from './turn-trace.js';
 import {
   NO_CONTEXT_USAGE,
   readSessionContextUsage,
@@ -170,6 +172,7 @@ import { agentIdOfJid, stripVirtualJidSuffix } from './utils.js';
 import { isSessionExpired } from './auth.js';
 import type {
   AgentStatus,
+  InteractionMode,
   NewMessage,
   FollowUpMode,
   FollowUpTransition,
@@ -4169,19 +4172,33 @@ export function broadcastStreamEvent(
     }
     return;
   }
-  // Keep host-only fields (taskResult, outputFile, sdkTaskId) for the
-  // server-side background task registry, and strip them before stream events
-  // reach the Web.
-  const rawEventForBackground = event;
+  // Keep the original tool/task timeline, including workflows, for both
+  // audiences. Checkpoint answers and registry metadata never reach the Web.
   if (
+    isTaskLifecycleEvent(event) ||
     event.taskResult !== undefined ||
     event.outputFile !== undefined ||
-    event.sdkTaskId !== undefined
+    event.sdkTaskId !== undefined ||
+    event.taskResultTotalBytes !== undefined ||
+    event.taskResultTruncated !== undefined ||
+    event.backgroundListed !== undefined
   ) {
     event = { ...event };
     delete event.taskResult;
+    delete event.taskResultTotalBytes;
+    delete event.taskResultTruncated;
     delete event.outputFile;
     delete event.sdkTaskId;
+    delete event.backgroundListed;
+    if (isTaskLifecycleEvent(event)) delete event.toolInput;
+    if (
+      event.taskPatch &&
+      typeof event.taskPatch === 'object' &&
+      'output_file' in event.taskPatch
+    ) {
+      const { output_file: _file, ...patch } = event.taskPatch;
+      event.taskPatch = patch;
+    }
   }
 
   const jid = normalizeHomeJid(chatJid);
@@ -4193,31 +4210,6 @@ export function broadcastStreamEvent(
     ? streamRunFence.observeExact(snapshotJid, event.queryRunId, event.turnId)
     : streamRunFence.observe(snapshotJid, event.turnId);
   if (!decision.accepted) {
-    // A detached background command can emit its terminal task_notification
-    // after the turn that launched it has already settled. Allow terminal
-    // notifications for already-tracked tasks to settle the registry even when
-    // the stream fence rejects superseded query frames.
-    const lateTaskId =
-      rawEventForBackground.taskId || rawEventForBackground.toolUseId;
-    const isLateTerminalTaskEvent =
-      rawEventForBackground.eventType === 'task_notification' ||
-      (rawEventForBackground.eventType === 'task_updated' &&
-        typeof rawEventForBackground.taskPatch?.status === 'string' &&
-        TERMINAL_TASK_STATUSES.has(rawEventForBackground.taskPatch.status));
-    if (
-      agentId &&
-      lateTaskId &&
-      isLateTerminalTaskEvent &&
-      hasSessionBackgroundTask(snapshotJid, lateTaskId)
-    ) {
-      const bgUpdate = recordBackgroundTaskEvent(
-        snapshotJid,
-        rawEventForBackground,
-      );
-      if (bgUpdate.changed) {
-        broadcastBackgroundTasksUpdate(jid, agentId, bgUpdate.tasks);
-      }
-    }
     logger.debug(
       {
         chatJid: snapshotJid,
@@ -4227,15 +4219,6 @@ export function broadcastStreamEvent(
       'Discarding stream event from superseded query attempt',
     );
     return;
-  }
-  if (agentId) {
-    const bgUpdate = recordBackgroundTaskEvent(
-      snapshotJid,
-      rawEventForBackground,
-    );
-    if (bgUpdate.changed) {
-      broadcastBackgroundTasksUpdate(jid, agentId, bgUpdate.tasks);
-    }
   }
   const msg: WsMessageOut = agentId
     ? {
@@ -4563,6 +4546,7 @@ export function broadcastRunStarted(
   const allowedUserIds = getGroupAllowedUserIds(baseJid);
   activeLogicalRuns.set(jid, { runId, startedAt });
   streamRunFence.start(jid, runId);
+  registerSessionBackgroundTaskRun(jid, runId);
   // New exact attempt supersedes the previous attempt's late-event tombstone.
   snapshotTombstones.delete(jid);
   safeBroadcast(
@@ -4622,47 +4606,87 @@ export async function broadcastContextUsage(
 export function broadcastBackgroundTasksUpdate(
   chatJid: string,
   agentId: string,
-  tasks: PublicBackgroundTask[],
 ): void {
-  const jid = normalizeHomeJid(chatJid);
-  broadcastToGroupAudience(
-    chatJid,
-    {
-      type: 'background_tasks_updated',
-      chatJid: jid,
-      agentId,
-      tasks,
-    },
-    isHostGroupJid(chatJid),
-    null,
-  );
-  const ownerId = getRegisteredGroup(stripVirtualJidSuffix(jid))?.created_by;
-  if (ownerId) {
-    notifyFleetDirty(ownerId);
+  try {
+    const group = getRegisteredGroup(chatJid);
+    const agent = getAgent(agentId);
+    if (!group || agent?.chat_jid !== chatJid) return;
+    const tasks = projectSessionBackgroundTasks(
+      `${chatJid}#agent:${agentId}`,
+      resolveBackgroundTaskExposure(group.folder, agent.kind),
+    );
+    if (!tasks) return;
+    broadcastToGroupAudience(
+      chatJid,
+      {
+        type: 'background_tasks_updated',
+        chatJid,
+        agentId,
+        tasks,
+      },
+      isHostGroupJid(chatJid),
+      null,
+    );
+    const ownerId = group.created_by;
+    if (ownerId) {
+      notifyFleetDirty(ownerId);
+    }
+  } catch (err) {
+    logger.warn(
+      { err, chatJid, agentId },
+      'Failed to publish background task update',
+    );
+  }
+}
+
+// The observer cannot advance a stream fence, restore a snapshot or affect
+// settlement. A detached task may outlive its initiating Web turn.
+export function observeSessionBackgroundTaskStreamEvent(
+  runtimeJid: string,
+  event: StreamEvent,
+  executionMode: 'host' | 'container' = 'container',
+  interactionMode: InteractionMode = 'assistant',
+): void {
+  const jid = normalizeRuntimeJid(runtimeJid);
+  const id = event.parentToolUseId || event.taskId;
+  const agentId = agentIdOfJid(jid);
+  if (!id || !agentId) return;
+  if (
+    event.queryRunId &&
+    activeLogicalRuns.get(jid)?.runId !== event.queryRunId &&
+    !matchesSessionBackgroundTaskRun(jid, id, event.queryRunId)
+  )
+    return;
+  if (
+    recordBackgroundTaskEvent(jid, event, Date.now(), {
+      executionMode,
+      interactionMode,
+    })
+  ) {
+    broadcastBackgroundTasksUpdate(stripVirtualJidSuffix(jid), agentId);
   }
 }
 
 export function finalizeSessionBackgroundTasksOnRunnerExit(
   runtimeJid: string,
 ): void {
-  const baseJid = stripVirtualJidSuffix(runtimeJid);
-  const agentId = agentIdOfJid(runtimeJid);
+  const jid = normalizeRuntimeJid(runtimeJid);
+  const agentId = agentIdOfJid(jid);
   if (!agentId) return;
-  const normalized = `${normalizeHomeJid(baseJid)}#agent:${agentId}`;
-  const res = markSessionBackgroundTasksEndedOnRunnerExit(normalized);
-  if (res.changed) {
-    broadcastBackgroundTasksUpdate(baseJid, agentId, res.tasks);
+  if (markSessionBackgroundTasksEndedOnRunnerExit(jid)) {
+    broadcastBackgroundTasksUpdate(stripVirtualJidSuffix(jid), agentId);
   }
 }
 
 // A cleared conversation shows an empty ring until its next turn.
 onConversationContextCleared((groupFolder, agentId) => {
   void broadcastContextUsage(groupFolder, agentId, NO_CONTEXT_USAGE);
-  const jids = getJidsByFolder(groupFolder);
-  for (const jid of jids) {
-    const normalized = `${normalizeHomeJid(jid)}#agent:${agentId}`;
-    if (clearSessionBackgroundTasks(normalized)) {
-      broadcastBackgroundTasksUpdate(jid, agentId, []);
+  for (const jid of getJidsByFolder(groupFolder)) {
+    if (
+      jid.startsWith('web:') &&
+      clearSessionBackgroundTasks(`${jid}#agent:${agentId}`)
+    ) {
+      broadcastBackgroundTasksUpdate(jid, agentId);
     }
   }
 });
