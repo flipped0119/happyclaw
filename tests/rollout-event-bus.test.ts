@@ -146,7 +146,9 @@ describe('RolloutEventBus', () => {
     green.stopSubscriber();
 
     expect(received).toHaveLength(1);
-    expect((received[0].msg as { chatJid?: string }).chatJid).toBe('web:recent');
+    expect((received[0].msg as { chatJid?: string }).chatJid).toBe(
+      'web:recent',
+    );
   });
 
   it('handles partial writes, malformed lines, and compaction cleanly', () => {

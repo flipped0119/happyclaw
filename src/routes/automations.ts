@@ -164,7 +164,10 @@ automationRoutes.post(
     if (getRolloutRole() === 'standby') {
       return c.json({ error: 'Slot is in standby mode' }, 503);
     }
-    return c.json({ run: await service.runNow(actorOf(c), param(c, 'id')) }, 202);
+    return c.json(
+      { run: await service.runNow(actorOf(c), param(c, 'id')) },
+      202,
+    );
   }),
 );
 

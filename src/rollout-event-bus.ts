@@ -168,7 +168,10 @@ export class RolloutEventBus {
       fs.appendFileSync(this.filePath, line, { encoding: 'utf8', mode: 0o600 });
       return true;
     } catch (err) {
-      logger.warn({ err, filePath: this.filePath }, 'RolloutEventBus: append failed');
+      logger.warn(
+        { err, filePath: this.filePath },
+        'RolloutEventBus: append failed',
+      );
       return false;
     }
   }
@@ -215,7 +218,10 @@ export class RolloutEventBus {
       fs.appendFileSync(this.filePath, line, { encoding: 'utf8', mode: 0o600 });
       return true;
     } catch (err) {
-      logger.warn({ err, filePath: this.filePath }, 'RolloutEventBus: seed append failed');
+      logger.warn(
+        { err, filePath: this.filePath },
+        'RolloutEventBus: seed append failed',
+      );
       return false;
     }
   }
@@ -238,7 +244,10 @@ export class RolloutEventBus {
     try {
       this.ensureDir();
     } catch (err) {
-      logger.warn({ err, busDir: this.busDir }, 'RolloutEventBus: failed to prepare bus dir');
+      logger.warn(
+        { err, busDir: this.busDir },
+        'RolloutEventBus: failed to prepare bus dir',
+      );
       return;
     }
 
@@ -262,10 +271,16 @@ export class RolloutEventBus {
         this.readNewBytes(false);
       });
       this.watcher.on('error', (err) => {
-        logger.debug({ err }, 'RolloutEventBus: fs.watch error (falling back to poll)');
+        logger.debug(
+          { err },
+          'RolloutEventBus: fs.watch error (falling back to poll)',
+        );
       });
     } catch (err) {
-      logger.debug({ err }, 'RolloutEventBus: fs.watch unavailable (using poll)');
+      logger.debug(
+        { err },
+        'RolloutEventBus: fs.watch unavailable (using poll)',
+      );
     }
 
     this.pollTimer = setInterval(() => {
