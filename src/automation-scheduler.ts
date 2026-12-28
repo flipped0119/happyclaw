@@ -297,6 +297,8 @@ export interface AutomationEngineOptions {
   now?: () => Date;
   /** Snapshot taken before any runner can start in this process. */
   acknowledgedAtStartup?: ReadonlySet<string>;
+  /** True while a session is still actively owned by a draining peer slot. */
+  isPeerOwnedSession?: (sessionJid: string) => boolean;
   /** Check the exact account used by sendMessage, including transport health. */
   isChannelAvailableForJid?: (routeJid: string) => boolean;
   /** No-output watchdog for scripts; CONTAINER_TIMEOUT by default. */
@@ -333,6 +335,8 @@ export class AutomationEngine implements AutomationScheduler {
   /** Cancellable checks, scripts and startup connection waits, by run id. */
   private readonly commands = new Map<string, AbortController>();
   private readonly inFlight = new Set<Promise<void>>();
+  /** Live runs skipped during startup recovery while owned by a draining peer. */
+  private readonly deferredPeerRunIds = new Set<string>();
   readonly now: () => Date;
   private readonly scriptIdleTimeoutMs: () => number;
 
@@ -361,6 +365,7 @@ export class AutomationEngine implements AutomationScheduler {
   async stop(): Promise<void> {
     this.stopped = true;
     this.started = false;
+    this.deferredPeerRunIds.clear();
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     // Kill commands; the restart marks their runs interrupted.
@@ -420,18 +425,33 @@ export class AutomationEngine implements AutomationScheduler {
     if (this.started && !this.stopped) this.arm();
   }
 
-  /**
-   * Startup: settle runs whose input is gone, record one `missed` run per
-   * recurring automation that came due while the service was down (a due
-   * `once` still runs, as a backfill), and give automations without a next
-   * fire (migrated ones) one computed from now.
-   */
-  private recover(): void {
-    const acknowledged =
-      this.options.acknowledgedAtStartup ??
-      new Set(listAcknowledgedAutomationRuns().map(({ id }) => id));
+  /** Reconcile startup-deferred live runs whose peer slot released ownership. */
+  reconcileReleasedPeerRuns(
+    isReleasedSession: (sessionJid: string) => boolean,
+    acknowledgedRunIds: ReadonlySet<string>,
+  ): void {
+    if (!this.started || this.stopped || this.deferredPeerRunIds.size === 0)
+      return;
+    this.reconcileLiveRuns(acknowledgedRunIds, (run) => {
+      if (
+        !this.deferredPeerRunIds.has(run.id) ||
+        !run.sessionJid ||
+        !isReleasedSession(run.sessionJid)
+      ) {
+        return false;
+      }
+      this.deferredPeerRunIds.delete(run.id);
+      return true;
+    });
+  }
+
+  private reconcileLiveRuns(
+    acknowledged: ReadonlySet<string>,
+    include: (run: AutomationRun) => boolean,
+  ): void {
     const liveRuns = listLiveAutomationRuns();
     for (const run of liveRuns) {
+      if (!include(run)) continue;
       if (acknowledged.has(run.id)) {
         this.finishRun(run.id, 'success');
         continue;
@@ -451,6 +471,27 @@ export class AutomationEngine implements AutomationScheduler {
         });
       }
     }
+  }
+
+  /**
+   * Startup: settle runs whose input is gone, record one `missed` run per
+   * recurring automation that came due while the service was down (a due
+   * `once` still runs, as a backfill), and give automations without a next
+   * fire (migrated ones) one computed from now.
+   */
+  private recover(): void {
+    const acknowledged =
+      this.options.acknowledgedAtStartup ??
+      new Set(listAcknowledgedAutomationRuns().map(({ id }) => id));
+    const isPeerOwned = this.options.isPeerOwnedSession;
+    this.deferredPeerRunIds.clear();
+    this.reconcileLiveRuns(acknowledged, (run) => {
+      if (run.sessionJid && isPeerOwned?.(run.sessionJid)) {
+        this.deferredPeerRunIds.add(run.id);
+        return false;
+      }
+      return true;
+    });
 
     const now = this.now();
     const nowIso = now.toISOString();

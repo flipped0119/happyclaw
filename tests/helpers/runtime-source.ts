@@ -154,6 +154,7 @@ function automationDefaults(): Record<string, unknown> {
     rolloutRuntimeActivated: true,
     getRolloutRole: () => 'active',
     isPeerDrainingSessionJid: () => false,
+    isIpcAgentOwnedByThisSlot: () => true,
   };
 }
 

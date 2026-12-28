@@ -318,4 +318,9 @@ export interface AutomationScheduler {
   idle(): Promise<void>;
   /** Recompute the wake-up after a change. */
   poke(): void;
+  /** Reconcile live runs whose peer slot released ownership during handover. */
+  reconcileReleasedPeerRuns(
+    isReleasedSession: (sessionJid: string) => boolean,
+    acknowledgedRunIds: ReadonlySet<string>,
+  ): void;
 }

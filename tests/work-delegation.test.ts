@@ -202,6 +202,8 @@ const admitModes: (string | undefined)[] = [];
 let admission: 'started' | 'queued' | 'steered' = 'started';
 /** Every admission throws: a delegation fails half way. */
 let failAdmissions = false;
+/** Whether the current slot may resume a blocked worker (false while draining). */
+let canResumeWorkerAllowed = true;
 /** Runs once, as the next session is created. */
 let duringSessionCreation: (() => void) | null = null;
 
@@ -214,6 +216,7 @@ function installHooks(): void {
     },
     wake,
     resumeWorker,
+    canResumeWorker: () => canResumeWorkerAllowed,
     workerAnswerCancelled: vi.fn(),
     cancelReleasedWorkerAnswers: host.cancelReleasedWorkerAnswers,
     broadcastNewMessage: vi.fn(),
@@ -419,6 +422,7 @@ beforeEach(() => {
   laneMessages.length = 0;
   billingAllowed = true;
   failAdmissions = false;
+  canResumeWorkerAllowed = true;
   admission = 'started';
   db.setWorkspaceWorkMode(FOLDER, 'multi');
   createSessionWorktree.mockClear();
@@ -1888,6 +1892,41 @@ describe('followupWorkItem', () => {
     expect(() => send(team.id)).toThrow(
       expect.objectContaining({ status: 400, message: '仅支持对派发任务跟进' }),
     );
+  });
+
+  test('draining slot defers blocked worker resumption until active slot resumes pending workers', async () => {
+    vi.stubEnv('DELEGATED_OPEN_PER_SESSION', '1');
+    vi.stubEnv('DELEGATED_OPEN_PER_WORKSPACE', '1');
+    try {
+      const blocked = await delegateOk();
+      await report(blocked, 'blocked', '继续吗？');
+      const running = await delegateOk();
+
+      // Capacity is full while `running` holds the only slot; answer parks queued.
+      const res = service.followupWorkItem(blocked.id, actor, {
+        message: '继续',
+        steer: false,
+      });
+      expect(res.delivery).toBe('queued');
+      expect(store.getWorkItem(blocked.id)?.lastReport).toBe('blocked');
+
+      // Draining slot finishes `running`: must NOT promote or release `blocked`.
+      canResumeWorkerAllowed = false;
+      await report(running, 'ready');
+      expect(store.getWorkItem(blocked.id)?.lastReport).toBe('blocked');
+      expect(resumeWorker).not.toHaveBeenCalled();
+      expect(db.listQueuedFollowUps(laneOf(blocked.agentId))).toHaveLength(1);
+
+      // Active slot takes over after peer drain release and resumes pending workers.
+      canResumeWorkerAllowed = true;
+      service.resumePendingDelegatedWorkers();
+      expect(store.getWorkItem(blocked.id)?.lastReport).toBe('progress');
+      expect(resumeWorker).toHaveBeenCalledExactlyOnceWith(
+        laneOf(blocked.agentId),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

@@ -2311,6 +2311,12 @@ export function isBlockedDelegatedWorker(laneJid: string): boolean {
  * or await. An already open item never needs a second open/request slot. */
 function resumeWorker(item: WorkItem): boolean {
   if (!originSessionOf(item) || !hasWorkerSession(item)) return false;
+  if (
+    getWorkItemRuntimeHooks().canResumeWorker?.(
+      laneJidOf(item.workspaceJid, item.agentId),
+    ) === false
+  )
+    return false;
   broadcast(patchItem(item, { lastReport: 'progress', attention: null }));
   return true;
 }
@@ -3412,6 +3418,22 @@ function briefReason(text: string): string {
   const line = [...(text.trim().split('\n')[0] ?? '')];
   if (line.length === 0) return '未知错误';
   return line.length > 200 ? `${line.slice(0, 200).join('')}…` : line.join('');
+}
+
+/** Re-attempt waking any blocked delegated workers whose answers are queued
+ * across all workspaces (e.g. after a draining peer slot releases a worker). */
+export function resumePendingDelegatedWorkers(): void {
+  const waiting = new Set<string>();
+  for (const item of listOpenDelegatedWorkItems()) {
+    if (
+      hasWorkerSession(item) &&
+      originSessionOf(item) &&
+      (item.lastReport === 'blocked' || restoreUnansweredQuestion(item))
+    ) {
+      waiting.add(item.workspaceJid);
+    }
+  }
+  for (const workspaceJid of waiting) resumeAnsweredWorkers(workspaceJid);
 }
 
 /**

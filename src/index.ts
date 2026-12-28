@@ -713,6 +713,7 @@ import {
   reconcileTeamGroup,
   resolveTeamGroup,
   resolveTeamRole,
+  resumePendingDelegatedWorkers,
   resumePendingTeamReplies,
   runnerWorkMode,
   teamLaneOf,
@@ -2626,6 +2627,12 @@ function releaseQueuedFollowUpsToColdReader(
 ): boolean {
   if (!rolloutRuntimeActivated && getRolloutRole() === 'standby') {
     return false;
+  }
+  if (getRolloutRole() === 'draining') {
+    const agentId = agentIdOfJid(chatJid);
+    if (!agentId || !isIpcAgentOwnedByThisSlot(agentId)) {
+      return false;
+    }
   }
   // A usage-limit reset replays the parked turn itself, not a new answer.
   // Take a slot now or keep the existing queue for the next release.
@@ -16302,8 +16309,20 @@ async function recoverStuckPendingGroups(): Promise<void> {
 /** A proactive final was acknowledged just before a crash. Fence its input
  * before any reader starts, and close its exact channel Turn before generic
  * recovery treats delivered effects as uncertain. Notices wait for IM startup. */
-function repairDeliveredAutomationInputs(): Set<string> {
-  const replies = listAcknowledgedAutomationRuns();
+function repairDeliveredAutomationInputs(options?: {
+  skipAgentIds?: ReadonlySet<string>;
+  onlyAgentIds?: ReadonlySet<string>;
+}): Set<string> {
+  const replies = listAcknowledgedAutomationRuns().filter((reply) => {
+    const agentId = reply.sessionJid ? agentIdOfJid(reply.sessionJid) : null;
+    if (options?.onlyAgentIds) {
+      return !!agentId && options.onlyAgentIds.has(agentId);
+    }
+    if (options?.skipAgentIds && agentId && options.skipAgentIds.has(agentId)) {
+      return false;
+    }
+    return true;
+  });
   const recovered = new Set<string>();
   if (!replies.length) return recovered;
   const byInput = new Map(replies.map((reply) => [reply.inputId, reply]));
@@ -19919,10 +19938,12 @@ async function main(): Promise<void> {
     const withdrawnTurnCardCleanups = handover
       ? []
       : repairWithdrawnChannelTurnsOnStartup();
+    for (const runId of repairDeliveredAutomationInputs(
+      handover ? { skipAgentIds: new Set(peerActiveSessionIds) } : undefined,
+    )) {
+      acknowledgedAtStartup.add(runId);
+    }
     if (!handover) {
-      for (const runId of repairDeliveredAutomationInputs()) {
-        acknowledgedAtStartup.add(runId);
-      }
       const interruptedLanes = resetInterruptedSessions();
       return { withdrawnTurnCardCleanups, interruptedLanes };
     }
@@ -20730,6 +20751,7 @@ async function main(): Promise<void> {
     }),
     {
       acknowledgedAtStartup,
+      isPeerOwnedSession: (sessionJid) => isPeerDrainingSessionJid(sessionJid),
       isChannelAvailableForJid: (jid) =>
         imManager.isChannelAvailableForJid(jid),
       scriptIdleTimeoutMs: () => getSystemSettings().containerTimeout,
@@ -20745,6 +20767,10 @@ async function main(): Promise<void> {
     wake: (workspaceJid, agentId) =>
       buildOnAgentMessage()(workspaceJid, agentId),
     resumeWorker: resumeDelegatedWorkerQueue,
+    canResumeWorker: (laneJid) =>
+      rolloutRuntimeActivated &&
+      getRolloutRole() !== 'draining' &&
+      !isPeerDrainingSessionJid(laneJid),
     workerAnswerCancelled: settleCancelledFollowUp,
     broadcastNewMessage: (laneJid, message) => {
       broadcastNewMessage(laneJid, message);
@@ -21384,6 +21410,19 @@ async function main(): Promise<void> {
       'Rollout: updated peer draining session exclusions',
     );
 
+    if (releasedAgentIds.size > 0) {
+      const recoveredAutomationRuns = repairDeliveredAutomationInputs({
+        onlyAgentIds: releasedAgentIds,
+      });
+      for (const runId of recoveredAutomationRuns) {
+        acknowledgedAtStartup.add(runId);
+      }
+      automationScheduler?.reconcileReleasedPeerRuns((sessionJid) => {
+        const agentId = agentIdOfJid(sessionJid);
+        return !!agentId && releasedAgentIds.has(agentId);
+      }, recoveredAutomationRuns);
+    }
+
     for (const [agentId, laneJid] of releasedDeferred) {
       rolloutDeferredPeerLanes.delete(agentId);
       if (getUsageLimitWait(laneJid)?.state === 'waiting') continue;
@@ -21401,6 +21440,7 @@ async function main(): Promise<void> {
           onlyAgentIds: releasedAgentIds,
         });
       }
+      resumePendingDelegatedWorkers();
     }
   };
   applyPeerDrainingSessionsRef = applyPeerDrainingSessions;
