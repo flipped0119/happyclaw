@@ -1007,7 +1007,7 @@ describe("a delegated item's worker over IPC", () => {
     ).toBe(4000);
     expect(
       (schema.properties.summary as { description?: string }).description,
-    ).toContain('写进工作目录里的文件');
+    ).toMatch(/3000 字以内.*4000 字.*写进工作目录里的文件/);
     expect(schema.properties.state.enum).toEqual([
       'progress',
       'ready',

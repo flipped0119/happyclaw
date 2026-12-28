@@ -516,6 +516,8 @@ export const DELEGATED_REPORT_STATES = [
 
 /** A `work_report.summary`, in characters. */
 export const WORK_SUMMARY_CHAR_LIMIT = 4000;
+/** The length asked for: models overshoot, and a longer summary is refused. */
+export const WORK_SUMMARY_CHAR_TARGET = 3000;
 
 /**
  * Default of the DELEGATED_OPEN_PER_SESSION variable: active (non-blocked)

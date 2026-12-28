@@ -9,6 +9,10 @@ import {
   SESSION_PROMPTS,
 } from '../container/agent-runner/src/prompt-plan.js';
 import { sessionKind } from '../container/agent-runner/src/session-kind.js';
+import {
+  WORK_SUMMARY_CHAR_LIMIT,
+  WORK_SUMMARY_CHAR_TARGET,
+} from '../container/agent-runner/src/work-items.js';
 
 describe('HappyClaw PromptPlan', () => {
   test('keeps identity first and includes only capabilities that are active', () => {
@@ -271,6 +275,8 @@ describe('session kinds and their prompts', () => {
     expect(multi).toContain('steer: true');
     expect(worker).toMatch(/用 `blocked`.*然后结束本轮/);
     expect(worker).toContain('宿主只提醒你一次');
+    expect(worker).toContain(`写在 ${WORK_SUMMARY_CHAR_TARGET} 字以内`);
+    expect(worker).toContain(`硬上限 ${WORK_SUMMARY_CHAR_LIMIT} 字`);
   });
 
   test("the delegated worker's section is the session's output contract", () => {
