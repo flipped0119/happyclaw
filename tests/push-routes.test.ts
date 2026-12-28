@@ -67,6 +67,7 @@ vi.mock('web-push', async (importOriginal) => {
 const db = await import('../src/db.js');
 const routes = (await import('../src/routes/push.js')).default;
 const store = await import('../src/web-push-store.js');
+const apnsStore = await import('../src/apns-push-store.js');
 const push = await import('../src/web-push.js');
 const {
   MAX_PUSH_SUBSCRIPTIONS_PER_USER,
@@ -547,11 +548,17 @@ describe('/api/push/apns protocol v2', () => {
       status: 409,
       body: { code: 'push_subscription_conflict' },
     });
+    // Aligned with Web Push: cross-account conflict drops the old account's row immediately.
+    login('legacy');
+    expect((await call('GET', base + 'status')).body.device_count).toBe(0);
+    // Re-registering on the new account now succeeds cleanly.
+    login('intruder');
+    expect((await post('register', { device_token: token })).status).toBe(200);
+    expect((await call('GET', base + 'status')).body.device_count).toBe(1);
     expect((await post('unregister', { device_token: token })).status).toBe(
       200,
     );
-    login('legacy');
-    expect((await call('GET', base + 'status')).body.device_count).toBe(1);
+    expect((await call('GET', base + 'status')).body.device_count).toBe(0);
   });
 
   test('owner transfer rejects stale sessions, resets prefs and retains epoch after logout', async () => {
@@ -593,6 +600,16 @@ describe('/api/push/apns protocol v2', () => {
         })
       ).body.code,
     ).toBe('push_subscription_conflict');
+    // Old account's subscription and device session are revoked on cross-account token conflict,
+    // while owner_epoch high watermark is preserved.
+    expect(
+      apnsStore.getApnsPushSubscription(register.device_token),
+    ).toBeUndefined();
+    expect(apnsStore.getDevice(id)).toMatchObject({
+      session_id: null,
+      hide_preview: 1,
+      owner_epoch: 1,
+    });
     const b = await post('register', { ...register, owner_epoch: 2 });
     expect(b.body).toMatchObject({
       hide_preview: true,

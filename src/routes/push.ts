@@ -367,7 +367,7 @@ pushRoutes.post('/apns/register', async (c) => {
     await c.req.json().catch(() => null),
   );
   if (!body.success) return c.json(invalid, 400);
-  const { device, previous } = registerDevice(
+  const { conflict, device, previous } = registerDevice(
     c.get('user')!.id,
     c.get('sessionId'),
     body.data,
@@ -375,6 +375,15 @@ pushRoutes.post('/apns/register', async (c) => {
     MAX_PUSH_SUBSCRIPTIONS_PER_USER,
   );
   deviceChanged(previous, true);
+  if (conflict) {
+    return c.json(
+      {
+        error: 'push_subscription_conflict',
+        code: 'push_subscription_conflict',
+      },
+      409,
+    );
+  }
   const status = getApnsStatus();
   return c.json({
     success: true,

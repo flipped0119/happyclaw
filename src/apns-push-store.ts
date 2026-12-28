@@ -210,8 +210,25 @@ export function registerDevice(
     )
       throw new ApnsError('device_session_mismatch');
     const sub = getApnsPushSubscription(token);
-    if (sub && sub.user_id !== user && !(takeover && sub.device_id === id))
-      throw new ApnsError('push_subscription_conflict');
+    if (sub && sub.user_id !== user && !(takeover && sub.device_id === id)) {
+      // Align with Web Push: drop the old account's subscription (and revoke its device)
+      // before returning 409 so the previous account can never keep pushing previews here.
+      db()
+        .prepare('DELETE FROM apns_push_subscriptions WHERE device_token=?')
+        .run(token);
+      const oldSubDevice = sub.device_id ? getDevice(sub.device_id) : undefined;
+      let revokedPrevious: ApnsDevice | undefined;
+      if (oldSubDevice && oldSubDevice.user_id === sub.user_id) {
+        db()
+          .prepare(
+            `UPDATE apns_devices SET session_id=NULL,hide_preview=1,
+      full_preview_lease_until_ms=NULL,push_to_start_token=NULL,${clearActivity} WHERE device_id=?`,
+          )
+          .run(oldSubDevice.device_id);
+        revokedPrevious = oldSubDevice;
+      }
+      return { conflict: true as const, previous: revokedPrevious };
+    }
 
     if (id) {
       // Re-insert inside the same write transaction so every owner-scoped field resets to its DDL default.
@@ -268,6 +285,7 @@ export function registerDevice(
       )
       .run(user, limit);
     return {
+      conflict: false as const,
       device: id ? getDevice(id) : undefined,
       previous: takeover ? old : undefined,
     };
