@@ -1,0 +1,25 @@
+{
+  "limit": 1500,
+  "growth": {
+    "container/agent-runner/src/stream-processor.ts": 17,
+    "shared/model-providers.ts": 50,
+    "src/background-tasks.ts": 22,
+    "src/container-runner.ts": 55,
+    "src/db.ts": 162,
+    "src/feishu-streaming-card.ts": 7,
+    "src/group-queue.ts": 94,
+    "src/index.ts": 680,
+    "src/memory-store.ts": 105,
+    "src/routes/admin.ts": 3,
+    "src/routes/config.ts": 1,
+    "src/routes/groups.ts": 33,
+    "src/runtime-config.ts": 33,
+    "src/schemas.ts": 32,
+    "src/web.ts": 511,
+    "src/work-item-service.ts": 245,
+    "web/src/components/chat/ChatView.tsx": 137,
+    "web/src/components/layout/sidebar/WorkspaceTree.tsx": 581,
+    "web/src/pages/MemoryPage.tsx": 32,
+    "web/src/stores/chat.ts": 62
+  }
+}

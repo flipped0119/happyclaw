@@ -1043,6 +1043,11 @@ make check               # 格式、审计、共享副本、类型、测试、�
 PR 的「验证」一节写明 `make check` 在哪个提交上通过；没跑的步骤（如 `CHECK_SKIP_E2E=1`）写明原因。
 合并前必须在最终提交上跑过。
 
+`npm run lines:check`（`make check` 的一步）不让大文件变长：超过 1500 行的源码文件只能保持「所基于的
+上游提交里的行数 + `scripts/line-ratchet-baseline.json` 记录的增量」，新逻辑写进独立模块。合并上游
+不需要改基线；文件变短后运行 `npm run lines:tighten` 收紧，不要手工调高。它要求已 fetch 上游
+remote。
+
 改动 Runner Prompt、`systemPrompt`、工具或 MCP 的 PR 须附改动前后的
 `cache_read_input_tokens` 占比（真实或脚本化运行，见 PR 模板）。
 

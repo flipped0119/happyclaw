@@ -16,6 +16,8 @@
     "format": "prettier --write \"src/**/*.ts\"",
     "format:check": "node scripts/check-format-changed.mjs",
     "format:changed": "node scripts/check-format-changed.mjs --write",
+    "lines:check": "node scripts/check-line-ratchet.mjs",
+    "lines:tighten": "node scripts/check-line-ratchet.mjs --tighten",
     "docs:check": "node scripts/check-docs.mjs",
     "test": "vitest",
     "test:real-model": "tsx scripts/test-real-model-smoke.ts",

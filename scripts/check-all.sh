@@ -28,6 +28,7 @@ run_step() {
 }
 
 run_step "Changed-file formatting" npm run -s format:check
+run_step "Large files did not grow" npm run -s lines:check
 run_step "Production dependency audit" npm run -s audit:prod
 # Checked before typecheck, which runs sync-types first and would hide drift.
 run_step "Shared file copies are in sync" ./scripts/check-stream-event-sync.sh
