@@ -199,6 +199,7 @@ import {
   wsResumeBuffer,
   type BufferedWsFrame,
   type WsFrameScope,
+  type WsResumeAck,
   type WsResumeRequest,
 } from './ws-resume-buffer.js';
 import { recordRunContextSnapshot } from './run-context-snapshot.js';
@@ -1673,6 +1674,12 @@ function setupWebSocket(server: any): WebSocketServer {
       );
     }
 
+    // The normal close handler is registered after the handshake.
+    const abortHandshake = () => {
+      wsClients.delete(ws);
+      ws.terminate();
+    };
+
     // Push an authoritative logical-run snapshot on every connection. A warm
     // agent process may be active while no query is running, so process
     // lifecycle (`active`) is not sufficient for restoring the composer and
@@ -1752,24 +1759,39 @@ function setupWebSocket(server: any): WebSocketServer {
           } satisfies WsMessageOut),
         );
       } catch {
-        /* client not ready */
+        if (resumeRequest) return abortHandshake();
       }
     }
 
-    // Resume handshake, for a client that asked for it: what it missed, then
-    // exactly one ws_resume_ack. All in this tick, so no live frame comes
-    // in between.
+    // Replay, required snapshots and ack all go out in this tick, so no
+    // live frame can come between them.
+    let pendingAck: WsResumeAck | undefined;
+    let resumedStreamId: string | undefined;
     if (connSession && resumeRequest) {
+      const userId = connSession.user_id;
+      const mayReplay = replayFilterFor(userId);
       const { frames, ack } = wsResumeBuffer.resume(
-        connSession.user_id,
+        userId,
         resumeRequest,
-        replayFilterFor(connSession.user_id),
+        mayReplay,
       );
+      // A client can advance past frames withheld on replay. If access
+      // returns, it needs a snapshot even with no further stream events.
+      // Include runs still preparing (only run_started so far).
+      for (const [jid, run] of activeLogicalRuns) {
+        if (run.coveredStreams.get(userId) !== ack.streamId) continue;
+        if (!mayReplay({ adminOnly: false, scope: { chatJid: jid } })) {
+          run.coveredStreams.delete(userId);
+        }
+      }
       try {
         for (const frame of frames) ws.send(frame.json);
-        ws.send(JSON.stringify(ack satisfies WsMessageOut));
       } catch {
-        /* client not ready */
+        return abortHandshake();
+      }
+      pendingAck = ack;
+      if (resumeRequest.afterSeq !== null && !ack.gap) {
+        resumedStreamId = ack.streamId;
       }
     }
 
@@ -1783,6 +1805,15 @@ function setupWebSocket(server: any): WebSocketServer {
         if (Date.now() - snap.updatedAt > 30 * 60 * 1000) {
           streamingSnapshots.delete(jid);
           if (!activeLogicalRuns.has(jid)) streamingFullTexts.delete(jid);
+          continue;
+        }
+        // A gap-free replay covers only numbered frames. A late grant or
+        // a stream started mid-run can leave earlier events unnumbered.
+        if (
+          resumedStreamId &&
+          activeLogicalRuns.get(jid)?.coveredStreams.get(userId) ===
+            resumedStreamId
+        ) {
           continue;
         }
         // Skip empty or unowned snapshots. Every live query projection must
@@ -1803,8 +1834,18 @@ function setupWebSocket(server: any): WebSocketServer {
             } satisfies WsMessageOut),
           );
         } catch {
-          /* client not ready */
+          if (pendingAck) return abortHandshake();
         }
+      }
+    }
+
+    // A new device may share another device's stream. Only let it commit
+    // latestSeq once its own baseline has gone out on this socket.
+    if (pendingAck) {
+      try {
+        ws.send(JSON.stringify(pendingAck satisfies WsMessageOut));
+      } catch {
+        return abortHandshake();
       }
     }
 
@@ -2502,7 +2543,9 @@ function receivesBroadcast(
  * sent before a grant was withdrawn, a workspace changed hands or an admin was
  * demoted does not come back.
  */
-function replayFilterFor(userId: string): (frame: BufferedWsFrame) => boolean {
+function replayFilterFor(
+  userId: string,
+): (frame: Pick<BufferedWsFrame, 'adminOnly' | 'scope'>) => boolean {
   const role = getUserById(userId)?.role;
   const byScope = new Map<string, boolean>();
   return ({ adminOnly, scope }) => {
@@ -2586,7 +2629,11 @@ function applyPeerRolloutBusRecord(record: RolloutBusRecord): void {
   if (record.kind === 'run_seed' && record.seed) {
     const { chatJid, runId, startedAt, snapshot } = record.seed;
     if (!activeLogicalRuns.has(chatJid)) {
-      activeLogicalRuns.set(chatJid, { runId, startedAt });
+      activeLogicalRuns.set(chatJid, {
+        runId,
+        startedAt,
+        coveredStreams: new Map(),
+      });
       peerRolloutLogicalRuns.set(chatJid, runId);
       streamRunFence.start(chatJid, runId);
       snapshotTombstones.delete(chatJid);
@@ -2600,6 +2647,7 @@ function applyPeerRolloutBusRecord(record: RolloutBusRecord): void {
         updateStreamingSnapshot(
           chatJid,
           { eventType: 'text_delta', text: snap.partialText },
+          undefined,
           runId,
         );
       }
@@ -2610,6 +2658,7 @@ function applyPeerRolloutBusRecord(record: RolloutBusRecord): void {
         updateStreamingSnapshot(
           chatJid,
           { eventType: 'thinking_delta', text: snap.thinkingText },
+          undefined,
           runId,
         );
       }
@@ -2627,6 +2676,7 @@ function applyPeerRolloutBusRecord(record: RolloutBusRecord): void {
     activeLogicalRuns.set(msg.chatJid, {
       runId: msg.runId,
       startedAt: startedMs,
+      coveredStreams: new Map(),
     });
     peerRolloutLogicalRuns.set(msg.chatJid, msg.runId);
     streamRunFence.start(msg.chatJid, msg.runId);
@@ -2635,7 +2685,7 @@ function applyPeerRolloutBusRecord(record: RolloutBusRecord): void {
     const snapshotJid = msg.agentId
       ? `${msg.chatJid}#agent:${msg.agentId}`
       : msg.chatJid;
-    updateStreamingSnapshot(snapshotJid, msg.event, msg.runId);
+    updateStreamingSnapshot(snapshotJid, msg.event, undefined, msg.runId);
   } else if (msg.type === 'run_finished') {
     const current = activeLogicalRuns.get(msg.chatJid);
     if (current?.runId === msg.runId) {
@@ -2812,9 +2862,9 @@ function safeBroadcast(
   adminOnly: boolean,
   allowedUserIds: Set<string> | null | undefined,
   scope: WsFrameScope | null,
-): void {
-  if (msg.type === 'fleet_snapshot') return;
-  safeBroadcastLocal(msg, adminOnly, allowedUserIds, scope);
+): ReadonlyMap<string, string> {
+  if (msg.type === 'fleet_snapshot') return new Map();
+  const numbered = safeBroadcastLocal(msg, adminOnly, allowedUserIds, scope);
   if (
     allowedUserIds !== null &&
     getRolloutRole() === 'draining' &&
@@ -2827,6 +2877,7 @@ function safeBroadcast(
       scope,
     });
   }
+  return numbered;
 }
 
 function safeBroadcastLocal(
@@ -2834,8 +2885,8 @@ function safeBroadcastLocal(
   adminOnly: boolean,
   allowedUserIds: Set<string> | null | undefined,
   scope: WsFrameScope | null,
-): void {
-  if (msg.type === 'fleet_snapshot') return;
+): ReadonlyMap<string, string> {
+  if (msg.type === 'fleet_snapshot') return new Map();
   const data = JSON.stringify(msg);
   // Users with a resume stream get the frame numbered, connected or not; one
   // seq per user, however many sockets they have. Only a frame the user may
@@ -2916,6 +2967,7 @@ function safeBroadcastLocal(
       wsClients.delete(client);
     }
   }
+  return numbered;
 }
 
 /**
@@ -2988,30 +3040,35 @@ function frameScopeOf(chatJid: string): WsFrameScope {
  * Send a chat's event to its owner and, as `guestMsg`, to the guests watching
  * it: the same message by default, a trimmed copy, or nothing (null) for
  * data REST also withholds from guests (token usage and cost, worktree
- * details).
+ * details). Returns the numbered recipients of the original message only.
  */
 function broadcastToGroupAudience(
   aclJid: string,
   msg: WsMessageOut,
   adminOnly: boolean,
   guestMsg: WsMessageOut | null = msg,
-): void {
+): ReadonlyMap<string, string> | undefined {
   const audience = getGroupAudience(aclJid);
   // Unresolvable ownership: nobody, admins included.
   if (!audience) return;
   const { ownerId, guestIds } = audience;
   const scope = frameScopeOf(aclJid);
   if (guestMsg === msg) {
-    safeBroadcast(msg, adminOnly, new Set([ownerId, ...guestIds]), scope);
-    return;
+    return safeBroadcast(
+      msg,
+      adminOnly,
+      new Set([ownerId, ...guestIds]),
+      scope,
+    );
   }
-  safeBroadcast(msg, adminOnly, new Set([ownerId]), {
+  const numbered = safeBroadcast(msg, adminOnly, new Set([ownerId]), {
     ...scope,
     ownerOnly: true,
   });
   if (guestMsg && guestIds.length > 0) {
     safeBroadcast(guestMsg, adminOnly, new Set(guestIds), scope);
   }
+  return numbered;
 }
 
 export function broadcastToWebClients(chatJid: string, text: string): void {
@@ -3342,7 +3399,12 @@ const MAX_SNAPSHOT_PROGRESS = 20;
  * stay warm while no query is active. */
 const activeLogicalRuns = new Map<
   string,
-  { runId: string; startedAt: number }
+  {
+    runId: string;
+    startedAt: number;
+    /** User → stream that numbered run_started and every snapshot input. */
+    coveredStreams: Map<string, string>;
+  }
 >();
 const streamRunFence = new RunStreamFence();
 /** runner idle 后的墓碑标记：阻止迟到 stream 事件重建已清理的快照。
@@ -3747,6 +3809,7 @@ export function getSessionLiveActivity(
 function updateStreamingSnapshot(
   normalizedJid: string,
   event: StreamEvent,
+  numbered: ReadonlyMap<string, string> | undefined,
   runId?: string,
 ): void {
   // Context audits are operator diagnostics. They must not enter user-facing
@@ -3780,6 +3843,15 @@ function updateStreamingSnapshot(
   // `web:folder#agent:id`，其迟到事件才能被自己的 tombstone 拦住。
   if (snapshotTombstones.has(normalizedJid)) return;
 
+  // An event withheld by the ACL never takes a seq, even if access
+  // returns before reconnect. Only streams covering every input qualify.
+  const run = activeLogicalRuns.get(normalizedJid);
+  if (run) {
+    for (const userId of run.coveredStreams.keys()) {
+      if (!numbered?.has(userId)) run.coveredStreams.delete(userId);
+    }
+  }
+
   let snap = streamingSnapshots.get(normalizedJid);
 
   // Reset on new turn
@@ -3796,7 +3868,7 @@ function updateStreamingSnapshot(
       ),
       // A burst that arrives whole after silent reasoning started at the
       // model request, or at the run's start for the first one.
-      clock: new ThinkingClock(activeLogicalRuns.get(normalizedJid)?.startedAt),
+      clock: new ThinkingClock(run?.startedAt),
       activeTools: [],
       recentEvents: [],
       traceEvents: [],
@@ -4129,7 +4201,7 @@ export function broadcastStreamEvent(
       };
   // Token usage and cost (the run's `usage` event and its live totals)
   // stay with the owner.
-  broadcastToGroupAudience(
+  const numbered = broadcastToGroupAudience(
     chatJid,
     msg,
     isHostGroupJid(chatJid),
@@ -4139,7 +4211,7 @@ export function broadcastStreamEvent(
   );
 
   // Accumulate snapshot for both main and agent streams.
-  updateStreamingSnapshot(snapshotJid, event, decision.runId);
+  updateStreamingSnapshot(snapshotJid, event, numbered, decision.runId);
 
   // Trigger Fleet Live Activity refresh strictly on coarse lifecycle events
   // (never on text_delta / thinking_delta / tool_progress).
@@ -4437,12 +4509,13 @@ export function broadcastRunStarted(
   const baseJid = stripVirtualJidSuffix(chatJid);
   const jid = normalizeRuntimeJid(chatJid);
   const allowedUserIds = getGroupAllowedUserIds(baseJid);
-  activeLogicalRuns.set(jid, { runId, startedAt });
+  const coveredStreams = new Map<string, string>();
+  activeLogicalRuns.set(jid, { runId, startedAt, coveredStreams });
   streamRunFence.start(jid, runId);
   registerSessionBackgroundTaskRun(jid, runId);
   // New exact attempt supersedes the previous attempt's late-event tombstone.
   snapshotTombstones.delete(jid);
-  safeBroadcast(
+  const numbered = safeBroadcast(
     {
       type: 'run_started',
       chatJid: jid,
@@ -4457,6 +4530,12 @@ export function broadcastRunStarted(
   const ownerId = getRegisteredGroup(baseJid)?.created_by;
   if (ownerId) {
     notifyFleetDirty(ownerId, { highPriority: true });
+  }
+  // A superseded attempt may still contribute text to this projection.
+  if (streamingSnapshots.has(jid) || streamingFullTexts.has(jid)) return;
+  for (const userId of numbered.keys()) {
+    const streamId = wsResumeBuffer.streamIdFor(userId);
+    if (streamId) coveredStreams.set(userId, streamId);
   }
 }
 
