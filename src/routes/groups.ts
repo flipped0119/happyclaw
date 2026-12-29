@@ -3152,7 +3152,6 @@ groupRoutes.get('/:jid/messages', authMiddleware, async (c) => {
     const rows = getMessagesAfter(virtualJid, after, limit + 1, afterSequence);
     const hasMoreAfter = rows.length > limit;
     const messages = await present(hasMoreAfter ? rows.slice(0, limit) : rows);
-    // Older iOS clients detect delta support by the absence of hasMore.
     return c.json({ messages, hasMoreAfter });
   }
   const rows = getMessagesPage(virtualJid, before, limit + 1, beforeSequence);

@@ -11,6 +11,10 @@ import { useFileStore } from './files';
 import { useAuthStore } from './auth';
 import { captureUserScope, registerUserScopedReset } from './user-scope';
 import {
+  catchUpAgentMessageDeltas,
+  messageSequenceBoundary,
+} from './chat-delta';
+import {
   showToast,
   notifyIfHidden,
   shouldEmitBackgroundTaskNotice,
@@ -670,26 +674,6 @@ export function mergeMessagesChronologically(
     });
   }
   return result;
-}
-
-const MAX_REFRESH_PAGES = 4;
-
-function messageSequenceBoundary(
-  messages: Message[],
-  direction: 'min' | 'max',
-): number | undefined {
-  let boundary: number | undefined;
-  for (const message of messages) {
-    const sequence = message.ingest_sequence;
-    if (!Number.isSafeInteger(sequence) || sequence === undefined) continue;
-    boundary =
-      boundary === undefined
-        ? sequence
-        : direction === 'min'
-          ? Math.min(boundary, sequence)
-          : Math.max(boundary, sequence);
-  }
-  return boundary;
 }
 
 /**
@@ -5550,39 +5534,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     };
 
-    let sequence = messageSequenceBoundary(existing, 'max');
-    const canRefresh = () =>
-      currentScope() && !get().clearing[jid] && !!get().agentMessages[agentId];
     try {
-      for (let page = 0; page < MAX_REFRESH_PAGES; page++) {
-        const params = new URLSearchParams({ limit: '50', agentId });
-        if (sequence !== undefined) {
-          params.set('afterSequence', String(sequence));
-        } else if (existing.length) {
-          params.set('after', existing[existing.length - 1].timestamp);
-        }
-        const data = await readHistory(
-          runtimeJid,
-          api.get<{ messages: Message[]; hasMoreAfter?: boolean }>(
-            `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
-          ),
-        );
-        if (!canRefresh()) return;
-        applyPage(data);
-        if (data.hasMoreAfter !== true || !canRefresh()) return;
-
-        // A concurrent WS announcement may be ahead of unread pages.
-        const next = messageSequenceBoundary(data.messages, 'max');
-        if (
-          next === undefined ||
-          (sequence !== undefined && next <= sequence)
-        ) {
-          break;
-        }
-        sequence = next;
-      }
-      // Stalled cursor or too far behind. Re-anchor on the newest page.
-      await get().loadAgentMessages(jid, agentId);
+      await catchUpAgentMessageDeltas({
+        jid,
+        agentId,
+        existing,
+        sequenceOf: (msgs) => messageSequenceBoundary(msgs, 'max'),
+        readPage: (req) => readHistory(runtimeJid, req),
+        canRefresh: () =>
+          currentScope() &&
+          !get().clearing[jid] &&
+          !!get().agentMessages[agentId],
+        applyPage,
+        fallbackReload: () => get().loadAgentMessages(jid, agentId),
+      });
     } catch (err) {
       if (currentScope()) set({ error: extractErrorMessage(err) });
     }
