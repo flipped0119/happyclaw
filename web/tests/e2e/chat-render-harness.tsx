@@ -608,6 +608,7 @@ const filesHistory: Message[] = [
     true,
     [
       '- 大表格：[wide.csv](exports/wide.csv)',
+      '- HTML 报告：[dashboard.html](reports/dashboard.html)',
       '- 压缩包：[bundle.zip](dist/bundle.zip)',
       '- 已删除：[gone.png](outputs/gone.png)、[gone.pdf](outputs/gone.pdf)、[gone.mp4](outputs/gone.mp4)、[gone.mp3](outputs/gone.mp3)',
     ].join('\n'),
@@ -666,6 +667,31 @@ if (scenario === 'files') {
       '  return { fileName, previewable: !fileName.endsWith(".zip") };',
       '}',
     ].join('\n'),
+    'reports/dashboard.html': [
+      '<!DOCTYPE html>',
+      '<html>',
+      '<head>',
+      '<meta charset="utf-8">',
+      '<link rel="stylesheet" href="./theme.css">',
+      '</head>',
+      '<body>',
+      '<h1 id="title">Q4 可视化报告</h1>',
+      '<p id="status">静态初始内容</p>',
+      '<p id="origin"></p>',
+      '<script src="./app.js"></script>',
+      '</body>',
+      '</html>',
+    ].join('\n'),
+  };
+  const mockDownloadAssets: Record<string, { body: string; type: string }> = {
+    'reports/theme.css': {
+      body: '#title { color: rgb(220, 38, 38); }',
+      type: 'text/css',
+    },
+    'reports/app.js': {
+      body: 'document.getElementById("status").textContent = "脚本已运行"; document.getElementById("origin").textContent = String(window.origin);',
+      type: 'text/javascript',
+    },
   };
   window.fetch = async (input, init) => {
     const url =
@@ -689,6 +715,14 @@ if (scenario === 'files') {
       });
     }
     if (url.includes('/files/download/')) {
+      const rel = decodePathFromUrl(url, '/files/download/');
+      const asset = mockDownloadAssets[rel];
+      if (asset) {
+        return new Response(new Blob([asset.body], { type: asset.type }), {
+          status: 200,
+          headers: { 'Content-Type': asset.type },
+        });
+      }
       return new Response(new Blob(['HappyClaw mock file payload\n']), {
         status: 200,
         headers: { 'Content-Type': 'application/octet-stream' },

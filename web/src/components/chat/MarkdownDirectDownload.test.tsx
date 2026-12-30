@@ -485,4 +485,63 @@ describe('FileAttachmentCard', () => {
     });
     expect(document.body.textContent).toContain('hello cached world');
   });
+
+  test('previews workspace HTML files in a sandboxed iframe with policy toggles and source view', async () => {
+    const htmlBody =
+      '<!DOCTYPE html><html><body><h1>报告</h1><script>window.x=1</script></body></html>';
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ content: htmlBody }),
+    });
+
+    await renderMarkdown('[交互报告](reports/dashboard.html)');
+    const link = container!.querySelector('a')!;
+    await act(async () => {
+      link.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true }),
+      );
+    });
+
+    // Wait for lazy HtmlFilePreview chunk to settle.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    const iframe = document.body.querySelector<HTMLIFrameElement>(
+      '[data-hc-html-preview] iframe',
+    );
+    expect(iframe).toBeTruthy();
+    expect(iframe!.getAttribute('sandbox')).not.toContain('allow-same-origin');
+    expect(iframe!.getAttribute('sandbox')).not.toContain('allow-scripts');
+    expect(iframe!.getAttribute('srcdoc')).toContain("script-src 'none'");
+
+    // Banner offers one-click script enablement.
+    const enableBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('启用脚本'),
+    );
+    expect(enableBtn).toBeTruthy();
+    await act(async () => {
+      enableBtn!.click();
+    });
+
+    const updatedIframe = document.body.querySelector<HTMLIFrameElement>(
+      '[data-hc-html-preview] iframe',
+    );
+    expect(updatedIframe!.getAttribute('sandbox')).toContain('allow-scripts');
+    expect(updatedIframe!.getAttribute('sandbox')).not.toContain(
+      'allow-same-origin',
+    );
+
+    // Switch to source view.
+    const sourceBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('源码'),
+    );
+    expect(sourceBtn).toBeTruthy();
+    await act(async () => {
+      sourceBtn!.click();
+    });
+    expect(document.body.querySelector('[data-hc-html-preview]')).toBeNull();
+    expect(document.body.querySelector('[data-hc-code-preview]')).toBeTruthy();
+  });
 });

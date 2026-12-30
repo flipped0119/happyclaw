@@ -66,6 +66,12 @@ const LazyMarkdownRenderer = lazy(() =>
   })),
 );
 
+const LazyHtmlFilePreview = lazy(() =>
+  import('./HtmlFilePreview').then((m) => ({
+    default: m.HtmlFilePreview,
+  })),
+);
+
 const PREVIEW_HEADER_CLASS =
   'grid shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2 border-b border-surface-border px-3 py-2 sm:flex sm:h-12 sm:justify-between sm:gap-2 sm:px-4 sm:py-0';
 const PREVIEW_FOOTER_CLASS =
@@ -268,7 +274,10 @@ function RichTextFilePreview({
   baseJid: string;
   filePath: string;
   fileName: string;
-  kind: Extract<FilePreviewKind, 'markdown' | 'csv' | 'json' | 'code' | 'text'>;
+  kind: Extract<
+    FilePreviewKind,
+    'html' | 'markdown' | 'csv' | 'json' | 'code' | 'text'
+  >;
   agentId?: string;
   downloading?: boolean;
   onClose: () => void;
@@ -331,7 +340,7 @@ function RichTextFilePreview({
   const language = highlightLanguageForFile(fileName);
 
   const toggleOptions =
-    kind === 'markdown'
+    kind === 'markdown' || kind === 'html'
       ? MARKDOWN_VIEW_OPTIONS
       : kind === 'csv'
         ? CSV_VIEW_OPTIONS
@@ -344,7 +353,10 @@ function RichTextFilePreview({
       ? jsonResult.formatted
       : (deferredContent ?? '');
   const showsSource =
-    deferredViewMode === 'raw' || (kind !== 'markdown' && kind !== 'csv');
+    deferredViewMode === 'raw' ||
+    (kind !== 'markdown' && kind !== 'csv' && kind !== 'html');
+  const showsHtmlFrame =
+    kind === 'html' && !loading && !error && deferredViewMode === 'rich';
   const source = useMemo(
     () => (showsSource ? clipSource(displayedText) : { text: '' }),
     [showsSource, displayedText],
@@ -461,77 +473,98 @@ function RichTextFilePreview({
         </div>
 
         {/* Body */}
-        <div className="relative min-h-0 flex-1">
-          <div
-            ref={scrollRef}
-            data-testid="workspace-file-preview-scroll"
-            className="hc-scroll-pane h-full overflow-auto p-4 sm:p-5"
-          >
-            {showsSource && source.notice && (
-              <p className="mb-3 text-caption text-muted-foreground">
-                {source.notice}
-              </p>
-            )}
-            {loading ? (
-              <div className="flex h-full items-center justify-center gap-2 text-body text-muted-foreground">
-                <Loader2 className="size-5 animate-spin" aria-hidden="true" />
-                <span>正在加载预览...</span>
-              </div>
-            ) : error ? (
-              <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
-                <PreviewNotice message={error} onDownload={onDownload} />
-              </div>
-            ) : kind === 'markdown' && deferredViewMode === 'rich' ? (
-              <div data-preview-select-root data-hc-markdown-preview="">
+        {showsHtmlFrame ? (
+          <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+            <Suspense
+              fallback={
+                <div className="flex h-full items-center justify-center gap-2 text-body text-muted-foreground">
+                  <Loader2 className="size-5 animate-spin" aria-hidden="true" />
+                  <span>正在加载预览...</span>
+                </div>
+              }
+            >
+              <LazyHtmlFilePreview
+                html={deferredContent ?? ''}
+                fileName={fileName}
+                baseJid={baseJid}
+                filePath={filePath}
+                agentId={agentId}
+              />
+            </Suspense>
+          </div>
+        ) : (
+          <div className="relative min-h-0 flex-1">
+            <div
+              ref={scrollRef}
+              data-testid="workspace-file-preview-scroll"
+              className="hc-scroll-pane h-full overflow-auto p-4 sm:p-5"
+            >
+              {showsSource && source.notice && (
+                <p className="mb-3 text-caption text-muted-foreground">
+                  {source.notice}
+                </p>
+              )}
+              {loading ? (
+                <div className="flex h-full items-center justify-center gap-2 text-body text-muted-foreground">
+                  <Loader2 className="size-5 animate-spin" aria-hidden="true" />
+                  <span>正在加载预览...</span>
+                </div>
+              ) : error ? (
+                <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
+                  <PreviewNotice message={error} onDownload={onDownload} />
+                </div>
+              ) : kind === 'markdown' && deferredViewMode === 'rich' ? (
+                <div data-preview-select-root data-hc-markdown-preview="">
+                  <Suspense
+                    fallback={
+                      <pre className="font-mono text-body whitespace-pre-wrap text-foreground">
+                        {deferredContent}
+                      </pre>
+                    }
+                  >
+                    <LazyMarkdownRenderer
+                      content={deferredContent ?? ''}
+                      groupJid={baseJid}
+                      variant="docs"
+                    />
+                  </Suspense>
+                </div>
+              ) : kind === 'csv' && deferredViewMode === 'rich' ? (
+                <CsvTablePreview
+                  raw={deferredContent ?? ''}
+                  tsv={isTsvFile(fileName)}
+                />
+              ) : kind !== 'text' ? (
                 <Suspense
                   fallback={
-                    <pre className="font-mono text-body whitespace-pre-wrap text-foreground">
-                      {deferredContent}
+                    <pre className="font-mono text-label whitespace-pre text-foreground">
+                      {source.text}
                     </pre>
                   }
                 >
-                  <LazyMarkdownRenderer
-                    content={deferredContent ?? ''}
-                    groupJid={baseJid}
-                    variant="docs"
+                  <HighlightedCodeBlock
+                    content={source.text}
+                    language={
+                      kind === 'markdown'
+                        ? 'markdown'
+                        : kind === 'json'
+                          ? 'json'
+                          : language
+                    }
                   />
                 </Suspense>
-              </div>
-            ) : kind === 'csv' && deferredViewMode === 'rich' ? (
-              <CsvTablePreview
-                raw={deferredContent ?? ''}
-                tsv={isTsvFile(fileName)}
-              />
-            ) : kind !== 'text' ? (
-              <Suspense
-                fallback={
-                  <pre className="font-mono text-label whitespace-pre text-foreground">
-                    {source.text}
-                  </pre>
-                }
-              >
-                <HighlightedCodeBlock
-                  content={source.text}
-                  language={
-                    kind === 'markdown'
-                      ? 'markdown'
-                      : kind === 'json'
-                        ? 'json'
-                        : language
-                  }
-                />
-              </Suspense>
-            ) : (
-              <pre
-                data-preview-select-root
-                className="font-mono text-body break-words whitespace-pre-wrap text-foreground"
-              >
-                {source.text}
-              </pre>
-            )}
+              ) : (
+                <pre
+                  data-preview-select-root
+                  className="font-mono text-body break-words whitespace-pre-wrap text-foreground"
+                >
+                  {source.text}
+                </pre>
+              )}
+            </div>
+            <ScrollEdgeAffordance scrollRef={scrollRef} />
           </div>
-          <ScrollEdgeAffordance scrollRef={scrollRef} />
-        </div>
+        )}
 
         <div className={PREVIEW_FOOTER_CLASS}>
           <span className="truncate">{filePath}</span>
@@ -802,6 +835,7 @@ export function WorkspaceFilePreview({
   }
 
   if (
+    kind === 'html' ||
     kind === 'markdown' ||
     kind === 'csv' ||
     kind === 'json' ||

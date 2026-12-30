@@ -4,6 +4,7 @@ export type FilePreviewKind =
   | 'image'
   | 'pdf'
   | 'office'
+  | 'html'
   | 'markdown'
   | 'csv'
   | 'json'
@@ -30,6 +31,8 @@ const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'avi', 'mkv']);
 const AUDIO_EXTS = new Set(['mp3', 'wav', 'ogg', 'aac', 'm4a', 'flac']);
 
 const MARKDOWN_EXTS = new Set(['md', 'markdown', 'mdx']);
+
+const HTML_EXTS = new Set(['html', 'htm']);
 
 const CSV_EXTS = new Set(['csv', 'tsv']);
 
@@ -113,6 +116,7 @@ export function classifyFilePreview(name: string): FilePreviewKind {
   if (IMAGE_EXTS.has(ext)) return 'image';
   if (ext === 'pdf') return 'pdf';
   if (OFFICE_EXTENSIONS.has(ext)) return 'office';
+  if (HTML_EXTS.has(ext)) return 'html';
   if (MARKDOWN_EXTS.has(ext)) return 'markdown';
   if (CSV_EXTS.has(ext)) return 'csv';
   if (ext === 'json') return 'json';

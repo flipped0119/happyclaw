@@ -13,6 +13,8 @@ describe('classifyFilePreview', () => {
     expect(classifyFilePreview('diagram.svg')).toBe('image');
     expect(classifyFilePreview('report.pdf')).toBe('pdf');
     expect(classifyFilePreview('sheet.xlsx')).toBe('office');
+    expect(classifyFilePreview('report.html')).toBe('html');
+    expect(classifyFilePreview('page.htm')).toBe('html');
     expect(classifyFilePreview('README.md')).toBe('markdown');
     expect(classifyFilePreview('data.csv')).toBe('csv');
     expect(classifyFilePreview('data.tsv')).toBe('csv');

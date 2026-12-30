@@ -210,4 +210,50 @@ test.describe('file preview and direct download E2E', () => {
     });
     expect(covered).toEqual([]);
   });
+
+  test('HTML file renders in an opaque-origin sandbox with sibling CSS/JS inlining, script toggle, and source view', async ({
+    page,
+  }) => {
+    await page.goto(HARNESS);
+    await page
+      .getByRole('link', { name: 'dashboard.html', exact: true })
+      .click();
+
+    const dialog = page.getByRole('dialog', { name: 'dashboard.html' });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator('[data-hc-html-preview]')).toContainText(
+      '已内联 2 个本地资源',
+    );
+
+    const iframeEl = dialog.locator('[data-hc-html-preview] iframe');
+    await expect(iframeEl).toBeVisible();
+    const initialSandbox = (await iframeEl.getAttribute('sandbox')) ?? '';
+    expect(initialSandbox).not.toContain('allow-same-origin');
+    expect(initialSandbox).not.toContain('allow-scripts');
+
+    // Sibling CSS is inlined and applied; script is blocked by default.
+    const frame = dialog.frameLocator('[data-hc-html-preview] iframe');
+    await expect(frame.locator('#title')).toHaveText('Q4 可视化报告');
+    await expect(frame.locator('#title')).toHaveCSS(
+      'color',
+      'rgb(220, 38, 38)',
+    );
+    await expect(frame.locator('#status')).toHaveText('静态初始内容');
+
+    // Enabling scripts recreates the sandboxed iframe (still opaque null origin) and runs the inlined sibling JS.
+    await dialog.getByRole('button', { name: '启用脚本' }).click();
+    const activeSandbox = (await iframeEl.getAttribute('sandbox')) ?? '';
+    expect(activeSandbox).toContain('allow-scripts');
+    expect(activeSandbox).not.toContain('allow-same-origin');
+
+    await expect(frame.locator('#status')).toHaveText('脚本已运行');
+    await expect(frame.locator('#origin')).toHaveText('null');
+
+    // Switching to source view shows syntax-highlighted HTML source.
+    await dialog.getByRole('button', { name: '源码' }).click();
+    await expect(dialog.locator('[data-hc-html-preview]')).toHaveCount(0);
+    await expect(dialog.locator('[data-hc-code-preview]')).toContainText(
+      'Q4 可视化报告',
+    );
+  });
 });
