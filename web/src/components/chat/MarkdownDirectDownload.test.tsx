@@ -8,7 +8,6 @@ import { toBase64Url, useFileStore } from '../../stores/files';
 import { DownloadError } from '../../utils/download';
 import { FileAttachmentCard } from './FileAttachmentCard';
 import { MarkdownRenderer } from './MarkdownRenderer';
-import { clearTextPreviewCache } from './WorkspaceFilePreview';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -62,7 +61,6 @@ afterEach(async () => {
   root = null;
   container = null;
   useFileStore.setState({ fileScope: {} });
-  clearTextPreviewCache();
   vi.unstubAllGlobals();
 });
 
@@ -91,6 +89,7 @@ describe('MarkdownLink direct download button & enhanced preview', () => {
     expect(downloadFromUrlMock).toHaveBeenCalledWith(
       new URL(expectedDownload, window.location.href).href,
       '季度报告.pdf',
+      expect.objectContaining({ nativeAttachment: true }),
     );
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
   });
@@ -113,6 +112,7 @@ describe('MarkdownLink direct download button & enhanced preview', () => {
     expect(downloadFromUrlMock).toHaveBeenCalledWith(
       new URL(expectedDownload, window.location.href).href,
       'data.csv',
+      expect.objectContaining({ nativeAttachment: true }),
     );
   });
 
@@ -376,6 +376,7 @@ describe('FileAttachmentCard', () => {
     expect(downloadFromUrlMock).toHaveBeenCalledWith(
       new URL(expectedDownload, window.location.href).href,
       '100% 报告.pdf',
+      expect.objectContaining({ nativeAttachment: true }),
     );
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
 
@@ -433,57 +434,8 @@ describe('FileAttachmentCard', () => {
     expect(downloadFromUrlMock).toHaveBeenCalledWith(
       new URL(expectedDownload, window.location.href).href,
       'report.zip',
+      expect.objectContaining({ nativeAttachment: true }),
     );
-  });
-
-  test('caches text preview by ETag and revalidates with If-None-Match (304) on reopen', async () => {
-    fetchMock
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ content: 'hello cached world' }), {
-          status: 200,
-          headers: {
-            'Content-Type': 'application/json',
-            ETag: 'W/"12-abc"',
-          },
-        }),
-      )
-      .mockResolvedValueOnce(
-        new Response(null, {
-          status: 304,
-          headers: { ETag: 'W/"12-abc"' },
-        }),
-      );
-
-    await renderMarkdown('[说明](notes/readme.txt)');
-    const link = container!.querySelector('a')!;
-
-    // First open populates ETag cache.
-    await act(async () => {
-      link.dispatchEvent(
-        new MouseEvent('click', { bubbles: true, cancelable: true }),
-      );
-    });
-    expect(document.body.textContent).toContain('hello cached world');
-
-    // Close preview.
-    const closeBtn = document.body.querySelector<HTMLButtonElement>(
-      'button[aria-label="关闭预览"]',
-    )!;
-    await act(async () => {
-      closeBtn.click();
-    });
-
-    // Second open sends If-None-Match and keeps cached content on 304.
-    await act(async () => {
-      link.dispatchEvent(
-        new MouseEvent('click', { bubbles: true, cancelable: true }),
-      );
-    });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[1][1]).toMatchObject({
-      headers: { 'If-None-Match': 'W/"12-abc"' },
-    });
-    expect(document.body.textContent).toContain('hello cached world');
   });
 
   test('previews workspace HTML files in a sandboxed iframe with policy toggles and source view', async () => {

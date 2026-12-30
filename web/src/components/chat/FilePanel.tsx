@@ -884,7 +884,7 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
     const encoded = toBase64Url(item.path);
     const url = workspaceFilesUrl(groupJid, `files/download/${encoded}`);
     setDownloadingPaths((prev) => new Set(prev).add(item.path));
-    downloadFromUrl(url, item.name)
+    downloadFromUrl(url, item.name, { nativeAttachment: true })
       .catch((err) => {
         console.error('Download failed:', err);
         showToast('下载失败', downloadErrorMessage(err));

@@ -30,7 +30,6 @@ import { ScrollEdgeAffordance } from '@/components/common/ScrollEdgeAffordance';
 import { useMediaFailure } from '@/hooks/useMediaFailure';
 import { useScrollIsolation } from '@/hooks/useScrollIsolation';
 import { useWorkspaceFileScope, type FileEntry } from '../../stores/files';
-import { registerUserScopedReset } from '../../stores/user-scope';
 import { workspaceJidOf } from '../../lib/session-jid';
 import {
   classifyFilePreview,
@@ -108,47 +107,12 @@ const TEXT_PREVIEW_ERRORS: Record<number, string> = {
   413: '文件超过 10 MB，无法在线预览，请下载后查看',
 };
 
-const TEXT_PREVIEW_CACHE_MAX_ENTRIES = 20;
-const TEXT_PREVIEW_CACHE_MAX_CHARS = 2 * 1024 * 1024;
-
-interface CachedTextPreview {
-  etag: string;
-  content: string;
-}
-
-const textPreviewCache = new Map<string, CachedTextPreview>();
-
-export function clearTextPreviewCache(): void {
-  textPreviewCache.clear();
-}
-
-registerUserScopedReset(clearTextPreviewCache);
-
-function getCachedTextPreview(url: string): CachedTextPreview | undefined {
-  const hit = textPreviewCache.get(url);
-  if (!hit) return undefined;
-  // Refresh LRU order.
-  textPreviewCache.delete(url);
-  textPreviewCache.set(url, hit);
-  return hit;
-}
-
-function setCachedTextPreview(url: string, entry: CachedTextPreview): void {
-  if (entry.content.length > TEXT_PREVIEW_CACHE_MAX_CHARS) return;
-  textPreviewCache.delete(url);
-  textPreviewCache.set(url, entry);
-  if (textPreviewCache.size > TEXT_PREVIEW_CACHE_MAX_ENTRIES) {
-    const oldest = textPreviewCache.keys().next().value;
-    if (oldest !== undefined) textPreviewCache.delete(oldest);
-  }
-}
-
 /**
  * A file's text from `/files/content/`, which caps the size. There is no
  * falling back to `/files/preview/`: it streams a file of any size.
- * Responses with an ETag are kept in a small LRU and revalidated via
- * `If-None-Match` so reopening a file renders immediately without re-sending
- * unchanged megabytes.
+ * The server returns `Cache-Control: private, no-cache` + weak `ETag`, so the
+ * browser's native HTTP cache handles `If-None-Match` / `304` revalidation
+ * without showing stale content.
  */
 async function fetchTextForPreview(
   baseJid: string,
@@ -156,33 +120,14 @@ async function fetchTextForPreview(
   agentId: string | undefined,
   signal: AbortSignal,
 ): Promise<string> {
-  const url = buildWorkspaceFileUrl('content', filePath, baseJid, agentId);
-  const cached = getCachedTextPreview(url);
   let status = 0;
   try {
-    const init: RequestInit = cached
-      ? {
-          credentials: 'include',
-          signal,
-          headers: { 'If-None-Match': cached.etag },
-        }
-      : { credentials: 'include', signal };
-    const res = await fetch(url, init);
-    if (res.status === 304 && cached) {
-      return cached.content;
-    }
-    if (res.ok) {
-      const content = ((await res.json()) as { content: string }).content;
-      const etag = res.headers?.get('etag');
-      if (etag) {
-        setCachedTextPreview(url, { etag, content });
-      }
-      return content;
-    }
+    const res = await fetch(
+      buildWorkspaceFileUrl('content', filePath, baseJid, agentId),
+      { credentials: 'include', signal },
+    );
+    if (res.ok) return ((await res.json()) as { content: string }).content;
     status = res.status;
-    if (cached && status >= 400) {
-      textPreviewCache.delete(url);
-    }
   } catch {
     // No answer, or one cut off midway.
   }
@@ -283,15 +228,8 @@ function RichTextFilePreview({
   onClose: () => void;
   onDownload: () => void;
 }) {
-  const contentUrl = buildWorkspaceFileUrl(
-    'content',
-    filePath,
-    baseJid,
-    agentId,
-  );
-  const initialCached = getCachedTextPreview(contentUrl)?.content ?? null;
-  const [content, setContent] = useState<string | null>(initialCached);
-  const [loading, setLoading] = useState(initialCached === null);
+  const [content, setContent] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'rich' | 'raw'>('rich');
   const [copied, setCopied] = useState(false);
@@ -302,10 +240,9 @@ function RichTextFilePreview({
 
   useEffect(() => {
     const controller = new AbortController();
-    const cached = getCachedTextPreview(contentUrl)?.content ?? null;
-    setLoading(cached === null);
+    setLoading(true);
     setError(null);
-    setContent(cached);
+    setContent(null);
     setViewMode('rich');
 
     fetchTextForPreview(baseJid, filePath, agentId, controller.signal)
@@ -317,13 +254,12 @@ function RichTextFilePreview({
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
-        setContent(null);
         setError(err instanceof Error ? err.message : '加载文件内容失败');
         setLoading(false);
       });
 
     return () => controller.abort();
-  }, [baseJid, filePath, agentId, contentUrl]);
+  }, [baseJid, filePath, agentId]);
 
   const deferredContent = useDeferredValue(content);
   const deferredViewMode = useDeferredValue(viewMode);

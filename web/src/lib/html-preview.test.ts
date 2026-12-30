@@ -106,16 +106,47 @@ describe('html-preview security & policy helpers', () => {
     ).toBe(true);
   });
 
-  test('resolves relative workspace paths and rejects traversal outside root', () => {
+  test('confines relative asset resolution to the HTML directory and blocks dotfiles/secrets', () => {
     expect(
       resolveWorkspaceAssetPath('reports/q4/index.html', './chart.png?v=1'),
     ).toBe('reports/q4/chart.png');
+    // Nested stylesheet inside the HTML folder can reference sibling folder inside the same HTML folder.
+    expect(
+      resolveWorkspaceAssetPath(
+        'reports/q4/css/main.css',
+        '../img/logo.png',
+        'reports/q4/index.html',
+      ),
+    ).toBe('reports/q4/img/logo.png');
+    // Escaping above the HTML file's own directory is forbidden even inside the workspace.
     expect(
       resolveWorkspaceAssetPath('reports/q4/index.html', '../shared/style.css'),
-    ).toBe('reports/shared/style.css');
-    expect(
-      resolveWorkspaceAssetPath('reports/index.html', '../../etc/passwd'),
     ).toBeNull();
+    expect(
+      resolveWorkspaceAssetPath('reports/q4/index.html', '../.env'),
+    ).toBeNull();
+    expect(
+      resolveWorkspaceAssetPath(
+        'reports/q4/css/main.css',
+        '../../.env',
+        'reports/q4/index.html',
+      ),
+    ).toBeNull();
+    // Sensitive / dot files in the same directory are never inlined.
+    for (const blocked of [
+      './.env',
+      './.env.local',
+      './.git/config',
+      './server.key',
+      './cert.pem',
+      './credentials.json',
+      './id_ed25519',
+      './logs/run.log',
+    ]) {
+      expect(
+        resolveWorkspaceAssetPath('reports/index.html', blocked),
+      ).toBeNull();
+    }
     expect(
       resolveWorkspaceAssetPath('index.html', 'https://example.com/a.js'),
     ).toBeNull();
@@ -173,5 +204,37 @@ describe('html-preview security & policy helpers', () => {
     expect(result.html).toContain('window.ok = "<\\/script>";');
     expect(result.html).toContain('href="about:srcdoc#sec1"');
     expect(result.html).toContain('target="_self"');
+  });
+
+  test('preserves CSS @import layer, supports, and media conditions and ignores parent/secret refs', async () => {
+    const files: Record<string, Blob> = {
+      'reports/theme.css': new Blob(
+        ['@import "./base.css" layer(theme) supports(display: grid) screen;'],
+        { type: 'text/css' },
+      ),
+      'reports/base.css': new Blob(['.grid { display: grid; }'], {
+        type: 'text/css',
+      }),
+      '.env': new Blob(['SECRET=1'], { type: 'text/plain' }),
+    };
+    const readFile = vi.fn(async (rel: string) => files[rel] ?? null);
+    const raw =
+      '<!DOCTYPE html><html><head><link rel="stylesheet" href="./theme.css"></head><body><img src="../.env"><img src="./.env"></body></html>';
+
+    const result = await inlineWorkspaceSiblings(
+      raw,
+      'reports/index.html',
+      readFile,
+    );
+
+    expect(readFile).not.toHaveBeenCalledWith('.env', expect.any(Number));
+    expect(readFile).not.toHaveBeenCalledWith(
+      'reports/.env',
+      expect.any(Number),
+    );
+    expect(result.html).toContain('@media screen');
+    expect(result.html).toContain('@supports (display: grid)');
+    expect(result.html).toContain('@layer theme');
+    expect(result.html).toContain('.grid { display: grid; }');
   });
 });

@@ -738,25 +738,6 @@ if (scenario === 'files') {
       type: 'image/png',
     },
   };
-  let etagNote = {
-    content: '# 缓存验证 v1\n\n首次读取内容。',
-    etag: 'W/"etag-note-v1"',
-  };
-  const etagRequests: Array<{ ifNoneMatch: string | null; status: number }> =
-    [];
-  (
-    window as unknown as {
-      __setEtagNote?: (content: string, etag: string) => void;
-      __etagRequests?: typeof etagRequests;
-    }
-  ).__setEtagNote = (content: string, etag: string) => {
-    etagNote = { content, etag };
-  };
-  (
-    window as unknown as {
-      __etagRequests?: typeof etagRequests;
-    }
-  ).__etagRequests = etagRequests;
   window.fetch = async (input, init) => {
     const url =
       typeof input === 'string'
@@ -766,30 +747,9 @@ if (scenario === 'files') {
           : input.url;
     if (url.includes('/files/content/')) {
       const rel = decodePathFromUrl(url, '/files/content/');
+      // Let Playwright page.route() test real browser HTTP ETag/304 caching.
       if (rel === 'outputs/etag-notes.md') {
-        const headers = new Headers(init?.headers);
-        const inm = headers.get('if-none-match');
-        if (inm === etagNote.etag) {
-          etagRequests.push({ ifNoneMatch: inm, status: 304 });
-          return new Response(null, {
-            status: 304,
-            headers: { ETag: etagNote.etag },
-          });
-        }
-        etagRequests.push({ ifNoneMatch: inm, status: 200 });
-        return new Response(
-          JSON.stringify({
-            content: etagNote.content,
-            size: etagNote.content.length,
-          }),
-          {
-            status: 200,
-            headers: {
-              'Content-Type': 'application/json',
-              ETag: etagNote.etag,
-            },
-          },
-        );
+        return realFetch(input, init);
       }
       const content = mockTextFiles[rel];
       if (content !== undefined) {

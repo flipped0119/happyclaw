@@ -8,7 +8,6 @@ import {
   downloadFromUrl,
   fetchImageFile,
   saveImageFile,
-  subscribeDownloadProgress,
   type DownloadProgress,
 } from './download';
 import {
@@ -172,7 +171,17 @@ describe('saveImageFile', () => {
 });
 
 describe('downloadFromUrl', () => {
-  test('desktop same-origin attachment preflights with HEAD and triggers native download without GET', async () => {
+  test('default call issues a single GET without HEAD (safe for dynamic SQL CSV exports)', async () => {
+    serve([65, 44, 66], 'text/csv; charset=utf-8');
+
+    await downloadFromUrl('/api/usage/export.csv?days=7', 'usage.csv');
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][1]?.method).toBeUndefined();
+    expect(downloads).toEqual(['usage.csv']);
+  });
+
+  test('desktop same-origin nativeAttachment preflights with HEAD and triggers native download without GET', async () => {
     fetchMock.mockResolvedValueOnce(
       new Response(null, {
         status: 200,
@@ -191,7 +200,9 @@ describe('downloadFromUrl', () => {
       downloads.push(this.download);
     });
 
-    await downloadFromUrl('/api/groups/w/files/download/abc', 'bundle.zip');
+    await downloadFromUrl('/api/groups/w/files/download/abc', 'bundle.zip', {
+      nativeAttachment: true,
+    });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][1]).toMatchObject({
@@ -208,6 +219,7 @@ describe('downloadFromUrl', () => {
     const err = await downloadFromUrl(
       '/api/groups/w/files/download/missing',
       'missing.zip',
+      { nativeAttachment: true },
     ).catch((e: unknown) => e);
 
     expect(err).toBeInstanceOf(DownloadError);
@@ -216,7 +228,7 @@ describe('downloadFromUrl', () => {
     expect(downloads).toEqual([]);
   });
 
-  test('falls back to streaming GET with progress when HEAD lacks attachment disposition', async () => {
+  test('falls back to streaming GET with onProgress when HEAD lacks attachment disposition', async () => {
     const chunk1 = new Uint8Array([1, 2, 3, 4]);
     const chunk2 = new Uint8Array([5, 6, 7, 8]);
     fetchMock
@@ -241,18 +253,14 @@ describe('downloadFromUrl', () => {
       );
 
     const events: DownloadProgress[] = [];
-    const unsub = subscribeDownloadProgress(
+    await downloadFromUrl(
       '/api/groups/w/files/download/streamed',
-      (p) => events.push(p),
+      'streamed.bin',
+      {
+        nativeAttachment: true,
+        onProgress: (p) => events.push(p),
+      },
     );
-    try {
-      await downloadFromUrl(
-        '/api/groups/w/files/download/streamed',
-        'streamed.bin',
-      );
-    } finally {
-      unsub();
-    }
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls[0][1]?.method).toBe('HEAD');
@@ -261,11 +269,13 @@ describe('downloadFromUrl', () => {
     expect(events.at(-1)).toEqual({ loaded: 8, total: 8, percent: 100 });
   });
 
-  test('iOS skips HEAD and streams directly via GET + Blob', async () => {
+  test('iOS skips HEAD even with nativeAttachment and streams directly via GET + Blob', async () => {
     stubShare(undefined, { iOS: true });
     serve([1, 2, 3], 'application/octet-stream');
 
-    await downloadFromUrl('/api/groups/w/files/download/ios', 'doc.pdf');
+    await downloadFromUrl('/api/groups/w/files/download/ios', 'doc.pdf', {
+      nativeAttachment: true,
+    });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][1]?.method).toBeUndefined();

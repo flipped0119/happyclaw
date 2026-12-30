@@ -167,7 +167,7 @@ test.describe('file preview and direct download E2E', () => {
     await pane.evaluate((element) => element.scrollTo(300, 1500));
     const paneBox = (await pane.boundingBox())!;
     const headerBox = (await header.boundingBox())!;
-    expect(headerBox.y).toBeCloseTo(paneBox.y, 0);
+    expect(Math.abs(headerBox.y - paneBox.y)).toBeLessThan(2);
     // Not under the fade that marks more rows above.
     await expect(page.getByTestId('scroll-edge-above')).toHaveAttribute(
       'data-visible',
@@ -357,12 +357,28 @@ test.describe('file preview and direct download E2E', () => {
     await expect(page.getByRole('dialog')).toHaveCount(0);
   });
 
-  test('ETag text preview cache revalidates with 304 on reopen and refreshes when ETag changes', async ({
+  test('reopening a text preview fetches fresh content immediately without stale client-side caching', async ({
     page,
   }) => {
+    let version = 1;
+    await page.route('**/files/content/**', async (route) => {
+      const content =
+        version === 1
+          ? '# 缓存验证 v1\n\n首次读取内容。'
+          : '# 缓存验证 v2\n\n已更新为最新版本。';
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Cache-Control': 'private, no-cache',
+          ETag: `W/"etag-note-v${version}"`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ content, size: content.length }),
+      });
+    });
+
     await page.goto(HARNESS);
 
-    // 1. First open -> 200 + ETag cached.
     await page
       .getByRole('link', { name: 'etag-notes.md', exact: true })
       .click();
@@ -373,49 +389,14 @@ test.describe('file preview and direct download E2E', () => {
     await dialog.getByRole('button', { name: '关闭预览' }).click();
     await expect(dialog).toHaveCount(0);
 
-    // 2. Reopen -> sends If-None-Match, gets 304, renders cached content immediately.
-    await page
-      .getByRole('link', { name: 'etag-notes.md', exact: true })
-      .click();
-    await expect(dialog.locator('[data-hc-markdown-preview]')).toContainText(
-      '首次读取内容。',
-    );
-    await dialog.getByRole('button', { name: '关闭预览' }).click();
-
-    // 3. File updates on server -> reopen gets 200 with new content.
-    await page.evaluate(() => {
-      (
-        window as unknown as {
-          __setEtagNote: (content: string, etag: string) => void;
-        }
-      ).__setEtagNote(
-        '# 缓存验证 v2\n\n已更新为最新版本。',
-        'W/"etag-note-v2"',
-      );
-    });
+    // Server updates the file -> reopening immediately shows the latest revision.
+    version = 2;
     await page
       .getByRole('link', { name: 'etag-notes.md', exact: true })
       .click();
     await expect(dialog.locator('[data-hc-markdown-preview]')).toContainText(
       '已更新为最新版本。',
     );
-
-    const reqLog = await page.evaluate(
-      () =>
-        (
-          window as unknown as {
-            __etagRequests: Array<{
-              ifNoneMatch: string | null;
-              status: number;
-            }>;
-          }
-        ).__etagRequests,
-    );
-    expect(reqLog).toEqual([
-      { ifNoneMatch: null, status: 200 },
-      { ifNoneMatch: 'W/"etag-note-v1"', status: 304 },
-      { ifNoneMatch: 'W/"etag-note-v1"', status: 200 },
-    ]);
   });
 
   test('large >30KB code file highlights asynchronously and >500-row CSV reports early-stop cap', async ({

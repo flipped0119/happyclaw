@@ -1,13 +1,16 @@
 /**
  * Reliable file download utilities.
  *
- * - Desktop browsers (same-origin, non-standalone) preflight with HEAD to
- *   preserve structured error toasts, then hand `Content-Disposition: attachment`
- *   URLs straight to the browser's native streaming download manager (instant
- *   start, native progress/speed/resume, zero RAM buffering).
- * - iOS Safari / standalone PWA (where `<a download>` and attachment navigations
- *   are unreliable) and non-attachment endpoints stream via `fetch` +
- *   `ReadableStream` with live progress updates before saving the Blob.
+ * - By default, fetches via `fetch` + `Blob` so dynamic endpoints (such as CSV
+ *   exports) are never queried twice and errors surface as structured
+ *   `DownloadError` instances.
+ * - Callers targeting static file endpoints with a cheap `HEAD` handler (such
+ *   as workspace file downloads) can opt into `nativeAttachment: true`: desktop
+ *   same-origin browsers preflight with `HEAD` and hand `Content-Disposition:
+ *   attachment` URLs straight to the browser's native streaming downloader
+ *   (instant start, native progress/speed/resume, zero RAM buffering).
+ * - iOS Safari / standalone PWA and fallback paths stream via `ReadableStream`
+ *   with optional progress callbacks before saving the Blob.
  */
 
 import { isIOSDevice, isStandaloneMode, withBasePath } from './url';
@@ -18,45 +21,14 @@ export interface DownloadProgress {
   percent: number | null;
 }
 
-type ProgressListener = (progress: DownloadProgress) => void;
-
-const progressListeners = new Map<string, Set<ProgressListener>>();
-
-function normalizeDownloadKey(url: string): string {
-  const fullUrl = url.startsWith('http') ? url : withBasePath(url);
-  if (typeof window === 'undefined') return fullUrl;
-  try {
-    return new URL(fullUrl, window.location.href).href;
-  } catch {
-    return fullUrl;
-  }
-}
-
-export function subscribeDownloadProgress(
-  url: string,
-  listener: ProgressListener,
-): () => void {
-  const key = normalizeDownloadKey(url);
-  let set = progressListeners.get(key);
-  if (!set) {
-    set = new Set();
-    progressListeners.set(key, set);
-  }
-  set.add(listener);
-  return () => {
-    const current = progressListeners.get(key);
-    if (!current) return;
-    current.delete(listener);
-    if (current.size === 0) progressListeners.delete(key);
-  };
-}
-
-function emitDownloadProgress(key: string, progress: DownloadProgress): void {
-  const listeners = progressListeners.get(key);
-  if (!listeners || listeners.size === 0) return;
-  for (const listener of listeners) {
-    listener(progress);
-  }
+export interface DownloadFromUrlOptions {
+  /**
+   * Opt into `HEAD` preflight + browser native attachment download on desktop.
+   * Only enable for endpoints with a cheap `HEAD` handler (never dynamic SQL
+   * exports).
+   */
+  nativeAttachment?: boolean;
+  onProgress?: (progress: DownloadProgress) => void;
 }
 
 export class DownloadError extends Error {
@@ -157,10 +129,9 @@ export function downloadTextFile(
 
 async function readResponseBlobWithProgress(
   res: Response,
-  progressKey: string,
+  onProgress?: (progress: DownloadProgress) => void,
 ): Promise<Blob> {
-  const hasListeners = (progressListeners.get(progressKey)?.size ?? 0) > 0;
-  if (!hasListeners || !res.body || typeof res.body.getReader !== 'function') {
+  if (!onProgress || !res.body || typeof res.body.getReader !== 'function') {
     return res.blob();
   }
 
@@ -187,7 +158,7 @@ async function readResponseBlobWithProgress(
       const now = Date.now();
       if (now - lastEmitAt >= 80) {
         lastEmitAt = now;
-        emitDownloadProgress(progressKey, {
+        onProgress({
           loaded,
           total,
           percent: total
@@ -200,7 +171,7 @@ async function readResponseBlobWithProgress(
     reader.releaseLock();
   }
 
-  emitDownloadProgress(progressKey, {
+  onProgress({
     loaded,
     total: total ?? loaded,
     percent: 100,
@@ -213,19 +184,20 @@ async function readResponseBlobWithProgress(
 
 /**
  * Download a file from an API endpoint (or any same-origin URL).
- * Uses credentials so auth cookies are always included. On desktop browsers,
- * preflights with HEAD and hands attachment URLs directly to the browser's
- * native streaming downloader; falls back to streaming fetch + Blob on iOS,
- * standalone PWA, or endpoints without an attachment Content-Disposition.
+ * Uses credentials so auth cookies are always included. When
+ * `options.nativeAttachment` is enabled on desktop browsers, preflights with
+ * `HEAD` and hands attachment URLs directly to the browser's native streaming
+ * downloader; falls back to streaming fetch + Blob on iOS, standalone PWA, or
+ * endpoints without an attachment Content-Disposition.
  */
 export async function downloadFromUrl(
   url: string,
   filename: string,
+  options?: DownloadFromUrlOptions,
 ): Promise<void> {
   const fullUrl = url.startsWith('http') ? url : withBasePath(url);
-  const progressKey = normalizeDownloadKey(fullUrl);
 
-  if (canUseNativeAttachmentDownload(fullUrl)) {
+  if (options?.nativeAttachment && canUseNativeAttachmentDownload(fullUrl)) {
     const head = await fetch(fullUrl, {
       method: 'HEAD',
       credentials: 'include',
@@ -247,7 +219,7 @@ export async function downloadFromUrl(
   if (!res.ok) {
     throw new DownloadError(res.status, await readDownloadErrorMessage(res));
   }
-  const blob = await readResponseBlobWithProgress(res, progressKey);
+  const blob = await readResponseBlobWithProgress(res, options?.onProgress);
   triggerBlobDownload(blob, filename);
 }
 

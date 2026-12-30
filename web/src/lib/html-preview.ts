@@ -110,31 +110,81 @@ export function isRelativeAssetRef(url: string): boolean {
 }
 
 /**
- * Resolve a relative asset path from `pagePath` within the workspace root.
- * Returns `null` if the reference escapes above the workspace root (`..`).
+ * Names never inlined into a sandboxed HTML preview even for workspace owners:
+ * dot-entries (`.env*`, `.git`, `.ssh`, `.npmrc` …), key/credential files, and
+ * runner logs/archives (aligned with `src/guest-access.ts`).
+ */
+const HIDDEN_INLINE_NAMES: ReadonlySet<string> = new Set([
+  'logs',
+  'conversations',
+  'credentials.json',
+]);
+const HIDDEN_INLINE_SUFFIXES = ['.pem', '.key', '.p12', '.pfx', '.keystore'];
+const HIDDEN_INLINE_PREFIXES = ['id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519'];
+
+export function isSensitiveAssetPath(relativePath: string): boolean {
+  return relativePath
+    .replace(/\\/g, '/')
+    .split('/')
+    .some((segment) => {
+      if (!segment || segment === '.') return false;
+      const lower = segment.toLowerCase();
+      return (
+        lower.startsWith('.') ||
+        HIDDEN_INLINE_NAMES.has(lower) ||
+        HIDDEN_INLINE_SUFFIXES.some((suffix) => lower.endsWith(suffix)) ||
+        HIDDEN_INLINE_PREFIXES.some((prefix) => lower.startsWith(prefix))
+      );
+    });
+}
+
+function parentDirSegments(filePath: string): string[] {
+  const normalized = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const slash = normalized.lastIndexOf('/');
+  return slash > 0 ? normalized.slice(0, slash).split('/').filter(Boolean) : [];
+}
+
+/**
+ * Resolve a relative asset path from `baseFilePath`, confined to `scopeRootFilePath`'s
+ * directory (default: `baseFilePath` itself) and rejecting any dot-entries or
+ * credential/key filenames.
+ *
+ * This allows a nested stylesheet (`reports/css/main.css`) to reference
+ * `../img/logo.png` (`reports/img/logo.png`) while preventing any HTML page
+ * from traversing above its own directory (`../.env`, `../secret.txt`) to
+ * exfiltrate workspace files when scripts + network are enabled.
  */
 export function resolveWorkspaceAssetPath(
-  pagePath: string,
+  baseFilePath: string,
   ref: string,
+  scopeRootFilePath: string = baseFilePath,
 ): string | null {
   if (!isRelativeAssetRef(ref)) return null;
   const clean = decodeURIComponentSafe(ref.trim().replace(/[?#].*$/, ''));
   if (!clean) return null;
 
-  const normalizedPage = pagePath.replace(/\\/g, '/').replace(/^\/+/, '');
-  const slash = normalizedPage.lastIndexOf('/');
-  const parts = slash > 0 ? normalizedPage.slice(0, slash).split('/') : [];
+  const scopeParts = parentDirSegments(scopeRootFilePath);
+  const parts = parentDirSegments(baseFilePath);
 
   for (const segment of clean.replace(/\\/g, '/').split('/')) {
     if (segment === '' || segment === '.') continue;
     if (segment === '..') {
-      if (parts.length === 0) return null;
+      if (parts.length <= scopeParts.length) return null;
       parts.pop();
       continue;
     }
     parts.push(segment);
   }
-  return parts.length > 0 ? parts.join('/') : null;
+  if (parts.length <= scopeParts.length) return null;
+  for (let i = 0; i < scopeParts.length; i += 1) {
+    if (parts[i] !== scopeParts[i]) return null;
+  }
+
+  const resolved = parts.join('/');
+  // Check only the portion inside the page directory (plus every segment of the
+  // resolved path) so sensitive/dot files are never inlined into srcDoc.
+  if (isSensitiveAssetPath(resolved)) return null;
+  return resolved;
 }
 
 function cssImportTargets(css: string): string[] {
@@ -248,6 +298,47 @@ async function rewriteCssUrls(
     cursor = match.index + match[0].length;
   }
   return result + css.slice(cursor);
+}
+
+function wrapImportConditions(body: string, rawCond: string): string {
+  let rest = rawCond.trim();
+  if (!body || !rest) return body;
+  let hasLayer = false;
+  let layerName = '';
+  const layerFn = /^layer\(\s*([^)]*?)\s*\)\s*/i.exec(rest);
+  if (layerFn) {
+    hasLayer = true;
+    layerName = layerFn[1].trim();
+    rest = rest.slice(layerFn[0].length);
+  } else {
+    const bareLayer = /^layer(?![a-z0-9_-])\s*/i.exec(rest);
+    if (bareLayer) {
+      hasLayer = true;
+      rest = rest.slice(bareLayer[0].length);
+    }
+  }
+  let supportsCond = '';
+  if (/^supports\(/i.test(rest)) {
+    let depth = 0;
+    let close = -1;
+    for (let i = 8; i < rest.length; i += 1) {
+      if (rest[i] === '(') depth += 1;
+      else if (rest[i] === ')' && --depth === 0) {
+        close = i;
+        break;
+      }
+    }
+    if (close > 8) {
+      supportsCond = rest.slice(9, close).trim();
+      rest = rest.slice(close + 1).trim();
+    }
+  }
+  const mediaCond = rest.trim();
+  let out = body;
+  if (hasLayer) out = `@layer${layerName ? ` ${layerName}` : ''} {\n${out}\n}`;
+  if (supportsCond) out = `@supports (${supportsCond}) {\n${out}\n}`;
+  if (mediaCond) out = `@media ${mediaCond} {\n${out}\n}`;
+  return out;
 }
 
 function escapeStyleText(css: string): string {
@@ -368,7 +459,7 @@ export async function inlineWorkspaceSiblings(
 
   const rewriteSegmentUrls = (segment: string, basePath: string) =>
     rewriteCssUrls(segment, (u) => {
-      const target = resolveWorkspaceAssetPath(basePath, u);
+      const target = resolveWorkspaceAssetPath(basePath, u, pagePath);
       return target ? asDataUrl(target) : null;
     });
 
@@ -390,14 +481,11 @@ export async function inlineWorkspaceSiblings(
             css.slice(cursor, m.index!),
             basePath,
           );
-          const target = resolveWorkspaceAssetPath(basePath, imp);
+          const target = resolveWorkspaceAssetPath(basePath, imp, pagePath);
           const text = target ? await asText(target) : null;
           if (text !== null && target) {
-            const mediaCond = (m[6] ?? '').trim();
             const inlined = await inlineStylesheet(text, target, depth + 1);
-            rebuilt += mediaCond
-              ? `@media ${mediaCond} {\n${inlined}\n}`
-              : inlined;
+            rebuilt += wrapImportConditions(inlined, m[6] ?? '');
           }
           cursor = m.index! + m[0].length;
         }

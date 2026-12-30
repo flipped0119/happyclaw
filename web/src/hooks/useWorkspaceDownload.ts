@@ -2,11 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 
 import { downloadErrorMessage } from '../lib/file-errors';
-import {
-  downloadFromUrl,
-  subscribeDownloadProgress,
-  type DownloadProgress,
-} from '../utils/download';
+import { downloadFromUrl, type DownloadProgress } from '../utils/download';
 
 /** Download a workspace file, one request at a time, and say why it failed. */
 export function useWorkspaceDownload(url: string | undefined, name: string) {
@@ -26,16 +22,19 @@ export function useWorkspaceDownload(url: string | undefined, name: string) {
     const resolvedUrl = new URL(url, window.location.href).href;
     setDownloading(true);
     setProgress(null);
-    const unsubscribe = subscribeDownloadProgress(resolvedUrl, (next) => {
-      if (mountedRef.current) setProgress(next);
-    });
-    // iOS and an installed app ignore a link's `download`.
-    void downloadFromUrl(resolvedUrl, name)
+    // Workspace download endpoints have a cheap HEAD handler, so desktop
+    // browsers can hand attachment URLs straight to the native downloader;
+    // iOS and installed PWAs stream via fetch with live progress.
+    void downloadFromUrl(resolvedUrl, name, {
+      nativeAttachment: true,
+      onProgress: (next) => {
+        if (mountedRef.current) setProgress(next);
+      },
+    })
       .catch((err: unknown) => {
         toast.error(downloadErrorMessage(err));
       })
       .finally(() => {
-        unsubscribe();
         if (mountedRef.current) {
           setDownloading(false);
           setProgress(null);
