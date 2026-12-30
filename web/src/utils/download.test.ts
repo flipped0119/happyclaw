@@ -5,8 +5,11 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
   CrossOriginImageError,
   DownloadError,
+  downloadFromUrl,
   fetchImageFile,
   saveImageFile,
+  subscribeDownloadProgress,
+  type DownloadProgress,
 } from './download';
 import {
   PNG,
@@ -165,5 +168,107 @@ describe('saveImageFile', () => {
       name: 'DataError',
     });
     expect(downloads).toEqual([]);
+  });
+});
+
+describe('downloadFromUrl', () => {
+  test('desktop same-origin attachment preflights with HEAD and triggers native download without GET', async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, {
+        status: 200,
+        headers: {
+          'Content-Disposition': 'attachment; filename="bundle.zip"',
+          'Content-Length': '10485760',
+        },
+      }),
+    );
+
+    const clickedHrefs: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      clickedHrefs.push(this.getAttribute('href') ?? '');
+      downloads.push(this.download);
+    });
+
+    await downloadFromUrl('/api/groups/w/files/download/abc', 'bundle.zip');
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({
+      method: 'HEAD',
+      credentials: 'include',
+    });
+    expect(downloads).toEqual(['bundle.zip']);
+    expect(clickedHrefs).toEqual(['/api/groups/w/files/download/abc']);
+  });
+
+  test('desktop HEAD failure throws DownloadError without issuing GET or triggering anchor', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+
+    const err = await downloadFromUrl(
+      '/api/groups/w/files/download/missing',
+      'missing.zip',
+    ).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(DownloadError);
+    expect(err).toMatchObject({ status: 404 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(downloads).toEqual([]);
+  });
+
+  test('falls back to streaming GET with progress when HEAD lacks attachment disposition', async () => {
+    const chunk1 = new Uint8Array([1, 2, 3, 4]);
+    const chunk2 = new Uint8Array([5, 6, 7, 8]);
+    fetchMock
+      .mockResolvedValueOnce(new Response(null, { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(chunk1);
+              controller.enqueue(chunk2);
+              controller.close();
+            },
+          }),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': '8',
+            },
+          },
+        ),
+      );
+
+    const events: DownloadProgress[] = [];
+    const unsub = subscribeDownloadProgress(
+      '/api/groups/w/files/download/streamed',
+      (p) => events.push(p),
+    );
+    try {
+      await downloadFromUrl(
+        '/api/groups/w/files/download/streamed',
+        'streamed.bin',
+      );
+    } finally {
+      unsub();
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('HEAD');
+    expect(fetchMock.mock.calls[1][1]?.method).toBeUndefined();
+    expect(downloads).toEqual(['streamed.bin']);
+    expect(events.at(-1)).toEqual({ loaded: 8, total: 8, percent: 100 });
+  });
+
+  test('iOS skips HEAD and streams directly via GET + Blob', async () => {
+    stubShare(undefined, { iOS: true });
+    serve([1, 2, 3], 'application/octet-stream');
+
+    await downloadFromUrl('/api/groups/w/files/download/ios', 'doc.pdf');
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][1]?.method).toBeUndefined();
+    expect(downloads).toEqual(['doc.pdf']);
   });
 });

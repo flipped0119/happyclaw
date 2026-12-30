@@ -1,23 +1,46 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 
 import { downloadErrorMessage } from '../lib/file-errors';
-import { downloadFromUrl } from '../utils/download';
+import {
+  downloadFromUrl,
+  subscribeDownloadProgress,
+  type DownloadProgress,
+} from '../utils/download';
 
 /** Download a workspace file, one request at a time, and say why it failed. */
 export function useWorkspaceDownload(url: string | undefined, name: string) {
   const [downloading, setDownloading] = useState(false);
+  const [progress, setProgress] = useState<DownloadProgress | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const download = () => {
     if (!url || downloading) return;
+    const resolvedUrl = new URL(url, window.location.href).href;
     setDownloading(true);
+    setProgress(null);
+    const unsubscribe = subscribeDownloadProgress(resolvedUrl, (next) => {
+      if (mountedRef.current) setProgress(next);
+    });
     // iOS and an installed app ignore a link's `download`.
-    void downloadFromUrl(new URL(url, window.location.href).href, name)
+    void downloadFromUrl(resolvedUrl, name)
       .catch((err: unknown) => {
         toast.error(downloadErrorMessage(err));
       })
       .finally(() => {
-        setDownloading(false);
+        unsubscribe();
+        if (mountedRef.current) {
+          setDownloading(false);
+          setProgress(null);
+        }
       });
   };
-  return { downloading, download };
+  return { downloading, progress, download };
 }

@@ -1,4 +1,12 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  lazy,
+  Suspense,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   Check,
   Code,
@@ -22,6 +30,7 @@ import { ScrollEdgeAffordance } from '@/components/common/ScrollEdgeAffordance';
 import { useMediaFailure } from '@/hooks/useMediaFailure';
 import { useScrollIsolation } from '@/hooks/useScrollIsolation';
 import { useWorkspaceFileScope, type FileEntry } from '../../stores/files';
+import { registerUserScopedReset } from '../../stores/user-scope';
 import { workspaceJidOf } from '../../lib/session-jid';
 import {
   classifyFilePreview,
@@ -82,6 +91,7 @@ export interface WorkspaceFilePreviewProps {
   filePath: string;
   fileName: string;
   agentId?: string;
+  downloading?: boolean;
   onClose: () => void;
   onDownload: () => void;
 }
@@ -92,9 +102,47 @@ const TEXT_PREVIEW_ERRORS: Record<number, string> = {
   413: '文件超过 10 MB，无法在线预览，请下载后查看',
 };
 
+const TEXT_PREVIEW_CACHE_MAX_ENTRIES = 20;
+const TEXT_PREVIEW_CACHE_MAX_CHARS = 2 * 1024 * 1024;
+
+interface CachedTextPreview {
+  etag: string;
+  content: string;
+}
+
+const textPreviewCache = new Map<string, CachedTextPreview>();
+
+export function clearTextPreviewCache(): void {
+  textPreviewCache.clear();
+}
+
+registerUserScopedReset(clearTextPreviewCache);
+
+function getCachedTextPreview(url: string): CachedTextPreview | undefined {
+  const hit = textPreviewCache.get(url);
+  if (!hit) return undefined;
+  // Refresh LRU order.
+  textPreviewCache.delete(url);
+  textPreviewCache.set(url, hit);
+  return hit;
+}
+
+function setCachedTextPreview(url: string, entry: CachedTextPreview): void {
+  if (entry.content.length > TEXT_PREVIEW_CACHE_MAX_CHARS) return;
+  textPreviewCache.delete(url);
+  textPreviewCache.set(url, entry);
+  if (textPreviewCache.size > TEXT_PREVIEW_CACHE_MAX_ENTRIES) {
+    const oldest = textPreviewCache.keys().next().value;
+    if (oldest !== undefined) textPreviewCache.delete(oldest);
+  }
+}
+
 /**
  * A file's text from `/files/content/`, which caps the size. There is no
  * falling back to `/files/preview/`: it streams a file of any size.
+ * Responses with an ETag are kept in a small LRU and revalidated via
+ * `If-None-Match` so reopening a file renders immediately without re-sending
+ * unchanged megabytes.
  */
 async function fetchTextForPreview(
   baseJid: string,
@@ -102,14 +150,33 @@ async function fetchTextForPreview(
   agentId: string | undefined,
   signal: AbortSignal,
 ): Promise<string> {
+  const url = buildWorkspaceFileUrl('content', filePath, baseJid, agentId);
+  const cached = getCachedTextPreview(url);
   let status = 0;
   try {
-    const res = await fetch(
-      buildWorkspaceFileUrl('content', filePath, baseJid, agentId),
-      { credentials: 'include', signal },
-    );
-    if (res.ok) return ((await res.json()) as { content: string }).content;
+    const init: RequestInit = cached
+      ? {
+          credentials: 'include',
+          signal,
+          headers: { 'If-None-Match': cached.etag },
+        }
+      : { credentials: 'include', signal };
+    const res = await fetch(url, init);
+    if (res.status === 304 && cached) {
+      return cached.content;
+    }
+    if (res.ok) {
+      const content = ((await res.json()) as { content: string }).content;
+      const etag = res.headers?.get('etag');
+      if (etag) {
+        setCachedTextPreview(url, { etag, content });
+      }
+      return content;
+    }
     status = res.status;
+    if (cached && status >= 400) {
+      textPreviewCache.delete(url);
+    }
   } catch {
     // No answer, or one cut off midway.
   }
@@ -194,6 +261,7 @@ function RichTextFilePreview({
   fileName,
   kind,
   agentId,
+  downloading = false,
   onClose,
   onDownload,
 }: {
@@ -202,11 +270,19 @@ function RichTextFilePreview({
   fileName: string;
   kind: Extract<FilePreviewKind, 'markdown' | 'csv' | 'json' | 'code' | 'text'>;
   agentId?: string;
+  downloading?: boolean;
   onClose: () => void;
   onDownload: () => void;
 }) {
-  const [content, setContent] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const contentUrl = buildWorkspaceFileUrl(
+    'content',
+    filePath,
+    baseJid,
+    agentId,
+  );
+  const initialCached = getCachedTextPreview(contentUrl)?.content ?? null;
+  const [content, setContent] = useState<string | null>(initialCached);
+  const [loading, setLoading] = useState(initialCached === null);
   const [error, setError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'rich' | 'raw'>('rich');
   const [copied, setCopied] = useState(false);
@@ -217,9 +293,10 @@ function RichTextFilePreview({
 
   useEffect(() => {
     const controller = new AbortController();
-    setLoading(true);
+    const cached = getCachedTextPreview(contentUrl)?.content ?? null;
+    setLoading(cached === null);
     setError(null);
-    setContent(null);
+    setContent(cached);
     setViewMode('rich');
 
     fetchTextForPreview(baseJid, filePath, agentId, controller.signal)
@@ -231,17 +308,23 @@ function RichTextFilePreview({
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
+        setContent(null);
         setError(err instanceof Error ? err.message : '加载文件内容失败');
         setLoading(false);
       });
 
     return () => controller.abort();
-  }, [baseJid, filePath, agentId]);
+  }, [baseJid, filePath, agentId, contentUrl]);
+
+  const deferredContent = useDeferredValue(content);
+  const deferredViewMode = useDeferredValue(viewMode);
 
   const jsonResult = useMemo(
     () =>
-      kind === 'json' && content !== null ? formatJsonPretty(content) : null,
-    [kind, content],
+      kind === 'json' && deferredContent !== null
+        ? formatJsonPretty(deferredContent)
+        : null,
+    [kind, deferredContent],
   );
 
   const badge = fileFormatBadge(fileName);
@@ -257,17 +340,24 @@ function RichTextFilePreview({
           : null;
 
   const displayedText =
-    kind === 'json' && viewMode === 'rich' && jsonResult?.valid
+    kind === 'json' && deferredViewMode === 'rich' && jsonResult?.valid
       ? jsonResult.formatted
-      : (content ?? '');
+      : (deferredContent ?? '');
   const showsSource =
-    viewMode === 'raw' || (kind !== 'markdown' && kind !== 'csv');
-  const source = useMemo(() => clipSource(displayedText), [displayedText]);
+    deferredViewMode === 'raw' || (kind !== 'markdown' && kind !== 'csv');
+  const source = useMemo(
+    () => (showsSource ? clipSource(displayedText) : { text: '' }),
+    [showsSource, displayedText],
+  );
 
   const handleCopy = async () => {
     if (content === null) return;
     try {
-      await copyToClipboard(displayedText);
+      const textToCopy =
+        kind === 'json' && viewMode === 'rich' && jsonResult?.valid
+          ? jsonResult.formatted
+          : content;
+      await copyToClipboard(textToCopy);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
@@ -352,11 +442,19 @@ function RichTextFilePreview({
                 type="button"
                 size="sm"
                 onClick={onDownload}
+                disabled={downloading}
                 aria-label="下载原文件"
                 className="pointer-coarse:min-h-10"
               >
-                <Download className="size-3.5" aria-hidden="true" />
-                <span>下载</span>
+                {downloading ? (
+                  <Loader2
+                    className="size-3.5 animate-spin"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <Download className="size-3.5" aria-hidden="true" />
+                )}
+                <span>{downloading ? '下载中' : '下载'}</span>
               </Button>
             </div>
           </div>
@@ -383,24 +481,27 @@ function RichTextFilePreview({
               <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
                 <PreviewNotice message={error} onDownload={onDownload} />
               </div>
-            ) : kind === 'markdown' && viewMode === 'rich' ? (
+            ) : kind === 'markdown' && deferredViewMode === 'rich' ? (
               <div data-preview-select-root data-hc-markdown-preview="">
                 <Suspense
                   fallback={
                     <pre className="font-mono text-body whitespace-pre-wrap text-foreground">
-                      {content}
+                      {deferredContent}
                     </pre>
                   }
                 >
                   <LazyMarkdownRenderer
-                    content={content ?? ''}
+                    content={deferredContent ?? ''}
                     groupJid={baseJid}
                     variant="docs"
                   />
                 </Suspense>
               </div>
-            ) : kind === 'csv' && viewMode === 'rich' ? (
-              <CsvTablePreview raw={content ?? ''} tsv={isTsvFile(fileName)} />
+            ) : kind === 'csv' && deferredViewMode === 'rich' ? (
+              <CsvTablePreview
+                raw={deferredContent ?? ''}
+                tsv={isTsvFile(fileName)}
+              />
             ) : kind !== 'text' ? (
               <Suspense
                 fallback={
@@ -511,6 +612,7 @@ export function WorkspaceFilePreview({
   filePath,
   fileName,
   agentId,
+  downloading = false,
   onClose,
   onDownload,
 }: WorkspaceFilePreviewProps) {
@@ -609,11 +711,16 @@ export function WorkspaceFilePreview({
             type="button"
             size="sm"
             onClick={onDownload}
+            disabled={downloading}
             aria-label="下载原文件"
             className="pointer-coarse:min-h-11"
           >
-            <Download className="size-4" aria-hidden="true" />
-            下载
+            {downloading ? (
+              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Download className="size-4" aria-hidden="true" />
+            )}
+            {downloading ? '下载中' : '下载'}
           </Button>
         }
       >
@@ -679,10 +786,15 @@ export function WorkspaceFilePreview({
             variant="outline"
             size="sm"
             onClick={onDownload}
+            disabled={downloading}
             className="w-full pointer-coarse:min-h-11"
           >
-            <Download className="size-4" aria-hidden="true" />
-            下载原文件
+            {downloading ? (
+              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Download className="size-4" aria-hidden="true" />
+            )}
+            {downloading ? '下载中' : '下载原文件'}
           </Button>
         </div>
       </PreviewDialog>
@@ -703,6 +815,7 @@ export function WorkspaceFilePreview({
         fileName={fileName}
         kind={kind}
         agentId={effectiveAgentId}
+        downloading={downloading}
         onClose={onClose}
         onDownload={onDownload}
       />
