@@ -124,7 +124,9 @@ test.describe('file preview and direct download E2E', () => {
 
   test('system back closes the open preview and stays in the chat', async ({
     page,
+    isMobile,
   }) => {
+    test.skip(!isMobile, 'useBackDismiss is phone-only');
     await page.goto(HARNESS);
     const url = page.url();
     for (const name of ['2026-Q4-复盘.md', 'Q4-指标汇总表.xlsx']) {
@@ -194,7 +196,9 @@ test.describe('file preview and direct download E2E', () => {
 
   test('nothing covers the download button of a file that has no preview', async ({
     page,
+    isMobile,
   }) => {
+    test.skip(!isMobile, 'Desktop opens non-previewable links directly');
     await page.goto(HARNESS);
     await page.getByRole('link', { name: 'bundle.zip', exact: true }).click();
     const button = page
@@ -255,5 +259,189 @@ test.describe('file preview and direct download E2E', () => {
     await expect(dialog.locator('[data-hc-code-preview]')).toContainText(
       'Q4 可视化报告',
     );
+  });
+
+  test('HTML preview inlines local images, reports missing assets, preserves hash anchors, and unlocks scripts+network', async ({
+    page,
+  }) => {
+    await page.goto(HARNESS);
+    await page
+      .getByRole('link', { name: 'rich-report.html', exact: true })
+      .click();
+
+    const dialog = page.getByRole('dialog', { name: 'rich-report.html' });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator('[data-hc-html-preview]')).toContainText(
+      '已内联 1 个本地资源',
+    );
+    await expect(dialog.locator('[data-hc-html-preview]')).toContainText(
+      '1 个未找到',
+    );
+
+    const iframeEl = dialog.locator('[data-hc-html-preview] iframe');
+    await expect(iframeEl).toBeVisible();
+    const initialSrcDoc = (await iframeEl.getAttribute('srcdoc')) ?? '';
+    expect(initialSrcDoc).toContain('Content-Security-Policy');
+
+    const frame = dialog.frameLocator('[data-hc-html-preview] iframe');
+    const logo = frame.locator('#logo');
+    await expect(logo).toHaveAttribute('src', /^data:image\/png;base64,/);
+    expect(
+      await logo.evaluate(
+        (img: HTMLImageElement) => img.complete && img.naturalWidth === 1,
+      ),
+    ).toBe(true);
+
+    // Hash anchor stays in-frame rather than opening a blank tab under <base target="_blank">.
+    const tocLink = frame.locator('#toc-link');
+    await expect(tocLink).toHaveAttribute('href', 'about:srcdoc#sec-bottom');
+    await expect(tocLink).toHaveAttribute('target', '_self');
+
+    // Combined scripts + CDN banner unlocks both in one click while keeping opaque origin.
+    await dialog.getByRole('button', { name: '启用脚本并联网' }).click();
+    const unlockedSandbox = (await iframeEl.getAttribute('sandbox')) ?? '';
+    expect(unlockedSandbox).toContain('allow-scripts');
+    expect(unlockedSandbox).not.toContain('allow-same-origin');
+    const unlockedSrcDoc = (await iframeEl.getAttribute('srcdoc')) ?? '';
+    expect(unlockedSrcDoc).not.toContain('Content-Security-Policy');
+
+    await expect(frame.locator('#rich-status')).toHaveText('rich-script-ran');
+    await expect(frame.locator('#rich-origin')).toHaveText('null');
+  });
+
+  test('native attachment download preflights with HEAD and streams via browser without GET fetch', async ({
+    page,
+  }) => {
+    const payload = Buffer.from('HAPPYCLAW-NATIVE-STREAM-PAYLOAD-1234567890');
+    const seen: Array<{ method: string; resourceType: string }> = [];
+
+    await page.route('**/files/download/**', async (route) => {
+      const req = route.request();
+      seen.push({ method: req.method(), resourceType: req.resourceType() });
+      const headers = {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': 'attachment; filename="native-stream.bin"',
+        'Content-Length': String(payload.byteLength),
+      };
+      if (req.method() === 'HEAD') {
+        await route.fulfill({ status: 200, headers, body: '' });
+        return;
+      }
+      await route.fulfill({ status: 200, headers, body: payload });
+    });
+
+    await page.goto(HARNESS);
+    const downloadPromise = page.waitForEvent('download');
+    await page
+      .getByRole('button', { name: '直接下载 native-stream.bin' })
+      .click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe('native-stream.bin');
+    // Native streaming download uses the server URL directly (never a blob: URL).
+    expect(download.url()).toContain('/files/download/');
+    expect(download.url().startsWith('blob:')).toBe(false);
+
+    // Only the HEAD preflight ran through JS fetch; GET was handed to the browser.
+    expect(seen).toEqual([{ method: 'HEAD', resourceType: 'fetch' }]);
+  });
+
+  test('downloading a deleted file shows Chinese error toast without navigating away', async ({
+    page,
+  }) => {
+    await page.goto(HARNESS);
+    const beforeUrl = page.url();
+    await page.getByRole('button', { name: '直接下载 gone.pdf' }).click();
+
+    await expect(page.getByText('文件不存在或已被移除')).toBeVisible();
+    expect(page.url()).toBe(beforeUrl);
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+  });
+
+  test('ETag text preview cache revalidates with 304 on reopen and refreshes when ETag changes', async ({
+    page,
+  }) => {
+    await page.goto(HARNESS);
+
+    // 1. First open -> 200 + ETag cached.
+    await page
+      .getByRole('link', { name: 'etag-notes.md', exact: true })
+      .click();
+    const dialog = page.getByRole('dialog', { name: 'etag-notes.md' });
+    await expect(dialog.locator('[data-hc-markdown-preview]')).toContainText(
+      '首次读取内容。',
+    );
+    await dialog.getByRole('button', { name: '关闭预览' }).click();
+    await expect(dialog).toHaveCount(0);
+
+    // 2. Reopen -> sends If-None-Match, gets 304, renders cached content immediately.
+    await page
+      .getByRole('link', { name: 'etag-notes.md', exact: true })
+      .click();
+    await expect(dialog.locator('[data-hc-markdown-preview]')).toContainText(
+      '首次读取内容。',
+    );
+    await dialog.getByRole('button', { name: '关闭预览' }).click();
+
+    // 3. File updates on server -> reopen gets 200 with new content.
+    await page.evaluate(() => {
+      (
+        window as unknown as {
+          __setEtagNote: (content: string, etag: string) => void;
+        }
+      ).__setEtagNote(
+        '# 缓存验证 v2\n\n已更新为最新版本。',
+        'W/"etag-note-v2"',
+      );
+    });
+    await page
+      .getByRole('link', { name: 'etag-notes.md', exact: true })
+      .click();
+    await expect(dialog.locator('[data-hc-markdown-preview]')).toContainText(
+      '已更新为最新版本。',
+    );
+
+    const reqLog = await page.evaluate(
+      () =>
+        (
+          window as unknown as {
+            __etagRequests: Array<{
+              ifNoneMatch: string | null;
+              status: number;
+            }>;
+          }
+        ).__etagRequests,
+    );
+    expect(reqLog).toEqual([
+      { ifNoneMatch: null, status: 200 },
+      { ifNoneMatch: 'W/"etag-note-v1"', status: 304 },
+      { ifNoneMatch: 'W/"etag-note-v1"', status: 200 },
+    ]);
+  });
+
+  test('large >30KB code file highlights asynchronously and >500-row CSV reports early-stop cap', async ({
+    page,
+  }) => {
+    await page.goto(HARNESS);
+
+    // >30KB TypeScript file -> deferred highlight settles to code.hljs with tail content.
+    await page
+      .getByRole('link', { name: 'large-module.ts', exact: true })
+      .click();
+    const codeDialog = page.getByRole('dialog', { name: 'large-module.ts' });
+    await expect(codeDialog.locator('code.hljs')).toContainText(
+      'deferred-highlight-ready',
+    );
+    await codeDialog.getByRole('button', { name: '关闭预览' }).click();
+    await expect(codeDialog).toHaveCount(0);
+
+    // 650-row CSV -> caps rendered rows at 500 while reporting exact total row count.
+    await page
+      .getByRole('link', { name: 'big-report.csv', exact: true })
+      .click();
+    const csvDialog = page.getByRole('dialog', { name: 'big-report.csv' });
+    await expect(csvDialog.locator('[data-hc-csv-preview]')).toContainText(
+      '已显示前 500 行（共 650 行），完整数据请下载原文件。',
+    );
+    expect(await csvDialog.locator('tbody tr').count()).toBe(500);
   });
 });

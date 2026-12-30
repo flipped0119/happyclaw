@@ -607,9 +607,10 @@ const filesHistory: Message[] = [
     4,
     true,
     [
-      '- 大表格：[wide.csv](exports/wide.csv)',
-      '- HTML 报告：[dashboard.html](reports/dashboard.html)',
-      '- 压缩包：[bundle.zip](dist/bundle.zip)',
+      '- 大表格：[wide.csv](exports/wide.csv)、[big-report.csv](exports/big-report.csv)',
+      '- 大代码与缓存：[large-module.ts](src/large-module.ts)、[etag-notes.md](outputs/etag-notes.md)',
+      '- HTML 报告：[dashboard.html](reports/dashboard.html)、[rich-report.html](reports/rich-report.html)',
+      '- 压缩包与原生下载：[bundle.zip](dist/bundle.zip)、[native-stream.bin](dist/native-stream.bin)',
       '- 已删除：[gone.png](outputs/gone.png)、[gone.pdf](outputs/gone.pdf)、[gone.mp4](outputs/gone.mp4)、[gone.mp3](outputs/gone.mp3)',
     ].join('\n'),
   ),
@@ -655,6 +656,13 @@ if (scenario === 'files') {
         row === 0 ? `column ${column + 1}` : `value ${row}-${column + 1}`,
       ).join(','),
     ).join('\n'),
+    'exports/big-report.csv': [
+      'id,metric,value',
+      ...Array.from(
+        { length: 650 },
+        (_, i) => `${i + 1},metric_${i + 1},${(i + 1) * 10}`,
+      ),
+    ].join('\n'),
     'outputs/metrics.json':
       '{"quarter":"2026-Q4","preview":{"markdown":true,"csvTable":true,"jsonPretty":true,"codeHighlight":true},"downloads":{"direct":true}}',
     'src/preview-sample.ts': [
@@ -666,6 +674,15 @@ if (scenario === 'files') {
       'export function describe(fileName: string): PreviewSummary {',
       '  return { fileName, previewable: !fileName.endsWith(".zip") };',
       '}',
+    ].join('\n'),
+    'src/large-module.ts': [
+      '// >30KB TypeScript fixture to exercise deferred syntax highlighting',
+      ...Array.from(
+        { length: 420 },
+        (_, i) =>
+          `export function computeMetric_${i}(input: number): number { return input * ${i + 1} + ${i % 7}; }`,
+      ),
+      'export const LARGE_MODULE_SENTINEL = "deferred-highlight-ready";',
     ].join('\n'),
     'reports/dashboard.html': [
       '<!DOCTYPE html>',
@@ -682,8 +699,32 @@ if (scenario === 'files') {
       '</body>',
       '</html>',
     ].join('\n'),
+    'reports/rich-report.html': [
+      '<!DOCTYPE html>',
+      '<html>',
+      '<head>',
+      '<meta charset="utf-8">',
+      '<link rel="stylesheet" href="https://cdn.example.invalid/report.css">',
+      '</head>',
+      '<body>',
+      '<a id="toc-link" href="#sec-bottom">跳到底部</a>',
+      '<img id="logo" src="./logo.png" alt="logo">',
+      '<img id="missing" src="./missing.png" alt="missing">',
+      '<p id="rich-status">waiting</p>',
+      '<p id="rich-origin"></p>',
+      '<section id="sec-bottom">Bottom Section</section>',
+      '<script>document.getElementById("rich-status").textContent="rich-script-ran";document.getElementById("rich-origin").textContent=String(window.origin);</script>',
+      '</body>',
+      '</html>',
+    ].join('\n'),
   };
-  const mockDownloadAssets: Record<string, { body: string; type: string }> = {
+  const tinyPngBytes = Uint8Array.from(
+    atob(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==',
+    ),
+    (ch) => ch.charCodeAt(0),
+  );
+  const mockDownloadAssets: Record<string, { body: BlobPart; type: string }> = {
     'reports/theme.css': {
       body: '#title { color: rgb(220, 38, 38); }',
       type: 'text/css',
@@ -692,7 +733,30 @@ if (scenario === 'files') {
       body: 'document.getElementById("status").textContent = "脚本已运行"; document.getElementById("origin").textContent = String(window.origin);',
       type: 'text/javascript',
     },
+    'reports/logo.png': {
+      body: tinyPngBytes,
+      type: 'image/png',
+    },
   };
+  let etagNote = {
+    content: '# 缓存验证 v1\n\n首次读取内容。',
+    etag: 'W/"etag-note-v1"',
+  };
+  const etagRequests: Array<{ ifNoneMatch: string | null; status: number }> =
+    [];
+  (
+    window as unknown as {
+      __setEtagNote?: (content: string, etag: string) => void;
+      __etagRequests?: typeof etagRequests;
+    }
+  ).__setEtagNote = (content: string, etag: string) => {
+    etagNote = { content, etag };
+  };
+  (
+    window as unknown as {
+      __etagRequests?: typeof etagRequests;
+    }
+  ).__etagRequests = etagRequests;
   window.fetch = async (input, init) => {
     const url =
       typeof input === 'string'
@@ -702,6 +766,31 @@ if (scenario === 'files') {
           : input.url;
     if (url.includes('/files/content/')) {
       const rel = decodePathFromUrl(url, '/files/content/');
+      if (rel === 'outputs/etag-notes.md') {
+        const headers = new Headers(init?.headers);
+        const inm = headers.get('if-none-match');
+        if (inm === etagNote.etag) {
+          etagRequests.push({ ifNoneMatch: inm, status: 304 });
+          return new Response(null, {
+            status: 304,
+            headers: { ETag: etagNote.etag },
+          });
+        }
+        etagRequests.push({ ifNoneMatch: inm, status: 200 });
+        return new Response(
+          JSON.stringify({
+            content: etagNote.content,
+            size: etagNote.content.length,
+          }),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json',
+              ETag: etagNote.etag,
+            },
+          },
+        );
+      }
       const content = mockTextFiles[rel];
       if (content !== undefined) {
         return new Response(JSON.stringify({ content, size: content.length }), {
@@ -716,6 +805,16 @@ if (scenario === 'files') {
     }
     if (url.includes('/files/download/')) {
       const rel = decodePathFromUrl(url, '/files/download/');
+      // Let Playwright's page.route() intercept real HTTP HEAD+attachment download tests.
+      if (rel === 'dist/native-stream.bin') {
+        return realFetch(input, init);
+      }
+      if (rel.includes('/gone.') || rel.includes('/missing.')) {
+        return new Response(JSON.stringify({ error: 'File not found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       const asset = mockDownloadAssets[rel];
       if (asset) {
         return new Response(new Blob([asset.body], { type: asset.type }), {
