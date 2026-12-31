@@ -244,6 +244,58 @@ describe('files the Web previews', () => {
       content: '# v2 updated',
       size: 12,
     });
+
+    // Same-length atomic replacement preserving original mtime still invalidates ETag via inode/ctime.
+    const etag2 = updated.headers.get('ETag')!;
+    const origMtime = fs.statSync(file).mtime;
+    const tmp = path.join(workspaceDir, 'report.md.tmp');
+    fs.writeFileSync(tmp, '# v3 updated');
+    fs.utimesSync(tmp, origMtime, origMtime);
+    fs.renameSync(tmp, file);
+
+    const replaced = await routes.request(url, {
+      headers: { 'If-None-Match': etag2 },
+    });
+    expect(replaced.status).toBe(200);
+    expect(replaced.headers.get('ETag')).not.toBe(etag2);
+    expect(await replaced.json()).toEqual({
+      content: '# v3 updated',
+      size: 12,
+    });
+  });
+
+  test('content rejects torn reads with 409 when file mutates on every read attempt', async () => {
+    const file = path.join(workspaceDir, 'mutating.txt');
+    fs.writeFileSync(file, 'initial-body');
+    const url = `http://localhost/web%3Apreview/files/content/${Buffer.from('mutating.txt').toString('base64url')}`;
+
+    const realOpen = fs.promises.open.bind(fs.promises);
+    const openSpy = vi
+      .spyOn(fs.promises, 'open')
+      .mockImplementation(async (...args) => {
+        const handle = await realOpen(...args);
+        const origStat = handle.stat.bind(handle);
+        let tick = 0n;
+        vi.spyOn(handle, 'stat').mockImplementation((async (opts?: any) => {
+          const st = await origStat(opts);
+          if (opts?.bigint) {
+            tick += 1n;
+            return { ...st, mtimeNs: (st as fs.BigIntStats).mtimeNs + tick };
+          }
+          return st;
+        }) as typeof handle.stat);
+        return handle;
+      });
+
+    try {
+      const res = await routes.request(url);
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({
+        code: 'FILE_MODIFIED_DURING_READ',
+      });
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 
   test('HEAD on download returns attachment headers and Content-Length without body', async () => {
