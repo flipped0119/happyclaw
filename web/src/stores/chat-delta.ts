@@ -21,6 +21,14 @@ export function messageSequenceBoundary(
   return boundary;
 }
 
+export function listMovedPast(
+  messages: Message[],
+  cursor: number | undefined,
+): boolean {
+  const oldest = messageSequenceBoundary(messages, 'min');
+  return cursor !== undefined && oldest !== undefined && oldest > cursor;
+}
+
 export interface DeltaMessagesPage {
   messages: Message[];
   hasMoreAfter?: boolean;
@@ -30,6 +38,7 @@ export async function catchUpAgentMessageDeltas(params: {
   jid: string;
   agentId: string;
   existing: Message[];
+  getCurrentMessages: () => Message[];
   sequenceOf: (messages: Message[]) => number | undefined;
   readPage: (request: Promise<DeltaMessagesPage>) => Promise<DeltaMessagesPage>;
   canRefresh: () => boolean;
@@ -40,6 +49,7 @@ export async function catchUpAgentMessageDeltas(params: {
     jid,
     agentId,
     existing,
+    getCurrentMessages,
     sequenceOf,
     readPage,
     canRefresh,
@@ -60,6 +70,9 @@ export async function catchUpAgentMessageDeltas(params: {
       ),
     );
     if (!canRefresh()) return;
+    // Another refresh fell back to the newest page; the next one goes on from
+    // there.
+    if (listMovedPast(getCurrentMessages(), sequence)) return;
     applyPage(data);
     if (data.hasMoreAfter !== true || !canRefresh()) return;
 

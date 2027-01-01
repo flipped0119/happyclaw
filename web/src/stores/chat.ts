@@ -12,6 +12,7 @@ import { useAuthStore } from './auth';
 import { captureUserScope, registerUserScopedReset } from './user-scope';
 import {
   catchUpAgentMessageDeltas,
+  listMovedPast,
   messageSequenceBoundary,
 } from './chat-delta';
 import {
@@ -5176,8 +5177,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   loadAgentMessages: async (jid, agentId, loadMore = false) => {
     const currentScope = captureUserScope();
-    if (get().clearing[jid]) return false;
     const existing = get().agentMessages[agentId];
+    // A first load goes on during a clear: the clear can fail, and the session
+    // opened meanwhile has nothing else to load it.
+    if (existing && get().clearing[jid]) return false;
     const announced = loadMore
       ? null
       : (announcedDuringLoad.get(agentId) ?? { loads: 0, messages: [] });
@@ -5212,9 +5215,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
           `/api/groups/${encodeURIComponent(jid)}/messages?${params}`,
         ),
       );
-      if (!currentScope() || get().clearing[jid]) return false;
-      // A refresh may be recalibrating a list evicted during this request.
-      if (existing && !get().agentMessages[agentId]) return false;
+      if (!currentScope()) return false;
+      if (existing) {
+        const current = get().agentMessages[agentId];
+        // The list may have been evicted or replaced during this request.
+        if (
+          get().clearing[jid] ||
+          !current ||
+          listMovedPast(current, beforeSequence)
+        ) {
+          return false;
+        }
+      }
       forgetSendsSeenIn(sessionJidOf(jid, agentId), data.messages);
       const sorted = [...data.messages].reverse();
       let snapshotMessages = sorted;
@@ -5375,9 +5387,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
         sender: user?.id || 'web-user',
         sender_name: user?.display_name || user?.username || 'Web',
         content,
-        // The server's timestamp keeps the polling cursor monotonic.
+        // The server's timestamp keeps the polling cursor monotonic. No
+        // ingest_sequence, as for an announced row: messages stored before
+        // this one may still be unread, and the catch-up reads on from the
+        // highest sequence listed.
         timestamp: data.timestamp,
-        ingest_sequence: data.ingestSequence,
         is_from_me: false,
         attachments: normalizedAttachments
           ? JSON.stringify(normalizedAttachments)
@@ -5539,6 +5553,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         jid,
         agentId,
         existing,
+        getCurrentMessages: () => get().agentMessages[agentId] ?? [],
         sequenceOf: (msgs) => messageSequenceBoundary(msgs, 'max'),
         readPage: (req) => readHistory(runtimeJid, req),
         canRefresh: () =>

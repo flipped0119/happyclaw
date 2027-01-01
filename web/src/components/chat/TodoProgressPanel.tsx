@@ -47,7 +47,7 @@ export const TodoProgressPanel = memo(function TodoProgressPanel({
     <div
       data-testid="todo-progress-panel"
       data-folded={String(!expanded)}
-      className="mb-2 overflow-hidden rounded-xl bg-surface-raised font-sans ring-1 ring-surface-border shadow-card"
+      className="mb-2 overflow-hidden rounded-xl border border-surface-border bg-surface-raised font-sans shadow-card"
     >
       <button
         type="button"
